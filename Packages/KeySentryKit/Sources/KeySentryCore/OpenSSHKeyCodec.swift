@@ -72,9 +72,15 @@ public enum OpenSSHKeyCodec {
         try ecdsaMaterial(curve: .p256, scalar: P256.Signing.PrivateKey().rawRepresentation, comment: comment)
     }
 
+    public static func generateECDSAP384(comment: String = "") throws -> ParsedPrivateKeyMaterial {
+        let material = try ecdsaMaterial(curve: .p384, scalar: P384.Signing.PrivateKey().rawRepresentation, comment: comment)
+        try selfTest(material)
+        return material
+    }
+
     public static func generateRSA(bits: Int = 4096, comment: String = "") throws -> ParsedPrivateKeyMaterial {
         guard bits >= 2048 else {
-            throw SSHKeyCodecError.unsupportedKeyType("拒绝生成弱 RSA-\(bits) 密钥，最低要求 2048 位（推荐 4096 位或 Ed25519）")
+            throw SSHKeyCodecError.unsupportedKeyType("拒绝生成弱 RSA-\(bits) 密钥，最低要求 2048 位（推荐 ECDSA P-384 或 RSA-4096）")
         }
         let material = try generateRSAInMemory(bits: bits, comment: comment)
         try selfTest(material)

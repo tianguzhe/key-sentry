@@ -437,8 +437,11 @@ struct RiskAuditView: View {
         case .shredPlaintextFile:
             Button("销毁磁盘明文", role: .destructive) { findingPendingShred = finding }
                 .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
+        case .deleteOrphanedPublicKey:
+            Button("清理残余公钥") { Task { await appState.remediate(finding) } }
+                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
         case .rotateWeakKey:
-            Button("轮换为 Ed25519") { Task { await appState.remediate(finding) } }
+            Button("轮换为 P-384") { Task { await appState.remediate(finding) } }
                 .buttonStyle(WorkspaceButtonStyle())
         case .tightenApprovalPolicy:
             Button("改为每次确认") { Task { await appState.remediate(finding) } }

@@ -40,6 +40,22 @@ public enum SidebarSection: String, CaseIterable, Identifiable {
     }
 }
 
+public struct KeyObservedService: Identifiable, Equatable, Sendable {
+    public var id: String { "\(user)@\(host.lowercased()):\(port)" }
+    public var rawTarget: String
+    public var user: String
+    public var host: String
+    public var port: Int
+    public var isGitService: Bool
+    public var useCount: Int
+    public var lastUsedAt: Date
+
+    public var displayAddress: String {
+        let portSuffix = port == 22 ? "" : ":\(port)"
+        return "\(user)@\(host)\(portSuffix)"
+    }
+}
+
 @MainActor
 @Observable
 public final class AppState {
@@ -382,9 +398,10 @@ public final class AppState {
             do {
                 let material = try await Self.offMainActor {
                     switch kind {
-                    case "ecdsa": return try OpenSSHKeyCodec.generateECDSAP256(comment: comment)
+                    case "ecdsaP384": return try OpenSSHKeyCodec.generateECDSAP384(comment: comment)
                     case "rsa4096": return try OpenSSHKeyCodec.generateRSA(bits: 4096, comment: comment)
-                    default: return try OpenSSHKeyCodec.generateEd25519(comment: comment)
+                    case "ed25519": return try OpenSSHKeyCodec.generateEd25519(comment: comment)
+                    default: return try OpenSSHKeyCodec.generateECDSAP384(comment: comment)
                     }
                 }
                 let safeComment = OpenSSHKeyCodec.sanitizePublicKeyComment(comment)
@@ -512,6 +529,7 @@ public final class AppState {
                 for i in p.hosts.indices where p.hosts[i].keyID == keyID {
                     p.hosts[i].keyID = nil
                 }
+                p.rotationPlans.removeAll { $0.oldKeyID == keyID || $0.newKeyID == keyID }
             }
             if selectedKeyID == keyID { selectedKeyID = payload.keys.first?.id }
             await syncAgentState()
@@ -522,39 +540,458 @@ public final class AppState {
         }
     }
 
-    public func rotateWeakKeyToEd25519(_ keyID: UUID) async {
+    public func rotateWeakKeyToP384(_ keyID: UUID) async {
         clearBanners()
         guard let oldKey = payload.keys.first(where: { $0.id == keyID }) else { return }
+        if let existing = activeRotationPlan(for: keyID) {
+            selectedKeyID = existing.newKeyID
+            statusBanner = "该密钥已有进行中的轮换计划（进度 \(existing.progressText)）"
+            return
+        }
         do {
             let comment = OpenSSHKeyCodec.sanitizePublicKeyComment(
-                oldKey.comment.isEmpty ? "\(oldKey.name)-ed25519" : oldKey.comment
+                oldKey.comment.isEmpty ? "\(oldKey.name)-p384" : oldKey.comment
             )
-            let ed = try await Self.offMainActor {
-                try OpenSSHKeyCodec.generateEd25519(comment: comment)
+            let p384 = try await Self.offMainActor {
+                try OpenSSHKeyCodec.generateECDSAP384(comment: comment)
             }
             let newKey = ManagedSSHKey(
-                name: "\(oldKey.name) (Ed25519)",
+                name: "\(oldKey.name) (P-384)",
                 comment: comment,
                 category: oldKey.category,
                 tags: oldKey.tags,
-                notes: "由弱密钥 \(oldKey.name)（\(oldKey.algorithm.displayName)）轮换生成。请将新公钥部署到关联服务器后再删除旧密钥。",
-                algorithm: ed.algorithm,
-                fingerprintSHA256: ed.fingerprintSHA256,
-                publicKeyLine: ed.publicKeyLine,
-                publicKeyBlob: ed.publicKeyBlob,
-                privateKeyOpenSSH: ed.normalizedOpenSSHPEM,
+                notes: "由 \(oldKey.name)（\(oldKey.algorithm.displayName)）轮换生成。请按轮换清单逐一部署并验证后再删除旧密钥。",
+                algorithm: p384.algorithm,
+                fingerprintSHA256: p384.fingerprintSHA256,
+                publicKeyLine: p384.publicKeyLine,
+                publicKeyBlob: p384.publicKeyBlob,
+                privateKeyOpenSSH: p384.normalizedOpenSSHPEM,
                 approvalPolicy: oldKey.approvalPolicy
             )
+            let initialTargets = buildInitialRotationTargets(oldKey: oldKey, newKey: newKey)
+            let plan = KeyRotationPlan(oldKeyID: oldKey.id, newKeyID: newKey.id, targets: initialTargets)
             try await updateVault { p in
                 p.keys.insert(newKey, at: 0)
+                p.rotationPlans.insert(plan, at: 0)
             }
             selectedKeyID = newKey.id
             await syncAgentState()
             refreshScan()
-            statusBanner = "已生成替代密钥「\(newKey.name)」，请先一键部署到对应服务器再清理旧密钥"
+            statusBanner = "已生成 ECDSA P-384 替代密钥「\(newKey.name)」并创建轮换进度清单（\(plan.progressText)）"
         } catch {
             errorBanner = error.localizedDescription
         }
+    }
+
+    // MARK: - Key Rotation Progress Tracking
+
+    public func activeRotationPlan(for keyID: UUID) -> KeyRotationPlan? {
+        payload.rotationPlans.first { plan in
+            (plan.oldKeyID == keyID || plan.newKeyID == keyID)
+                && payload.keys.contains(where: { $0.id == plan.oldKeyID })
+                && payload.keys.contains(where: { $0.id == plan.newKeyID })
+        }
+    }
+
+    /// Detects an unlinked old/new key pair (e.g. `gh_tianguzhe` and `gh_tianguzhe (P-384)`) so existing rotated
+    /// keys can immediately opt into progress tracking in one click.
+    public func suggestedRotationPair(for key: ManagedSSHKey) -> (oldKey: ManagedSSHKey, newKey: ManagedSSHKey)? {
+        guard activeRotationPlan(for: key.id) == nil else { return nil }
+        let suffixes = [" (P-384)", " (Ed25519)", " (RSA-4096)"]
+        for suffix in suffixes where key.name.hasSuffix(suffix) {
+            let base = String(key.name.dropLast(suffix.count))
+            if let old = payload.keys.first(where: { $0.id != key.id && $0.name == base && activeRotationPlan(for: $0.id) == nil }) {
+                return (old, key)
+            }
+        }
+        if key.algorithm.securityLevel >= .warning {
+            for suffix in suffixes {
+                let candidateName = key.name + suffix
+                if let newer = payload.keys.first(where: { $0.id != key.id && $0.name == candidateName && activeRotationPlan(for: $0.id) == nil }) {
+                    return (key, newer)
+                }
+            }
+        }
+        return nil
+    }
+
+    public func startRotationPlan(oldKeyID: UUID, newKeyID: UUID) async {
+        clearBanners()
+        guard oldKeyID != newKeyID,
+              let oldKey = payload.keys.first(where: { $0.id == oldKeyID }),
+              let newKey = payload.keys.first(where: { $0.id == newKeyID }) else { return }
+        if activeRotationPlan(for: oldKeyID) != nil || activeRotationPlan(for: newKeyID) != nil {
+            statusBanner = "该密钥已在轮换计划中"
+            return
+        }
+        let targets = buildInitialRotationTargets(oldKey: oldKey, newKey: newKey)
+        let plan = KeyRotationPlan(oldKeyID: oldKey.id, newKeyID: newKey.id, targets: targets)
+        do {
+            try await updateVault { p in
+                p.rotationPlans.insert(plan, at: 0)
+            }
+            statusBanner = "已开启轮换进度追踪：\(oldKey.name) → \(newKey.name)（当前 \(plan.progressText)）"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func toggleRotationTarget(planID: UUID, targetID: UUID) async {
+        clearBanners()
+        do {
+            let now = Date()
+            try await updateVault { p in
+                guard let pi = p.rotationPlans.firstIndex(where: { $0.id == planID }),
+                      let ti = p.rotationPlans[pi].targets.firstIndex(where: { $0.id == targetID }) else { return }
+                let next = !p.rotationPlans[pi].targets[ti].isCompleted
+                p.rotationPlans[pi].targets[ti].isCompleted = next
+                p.rotationPlans[pi].targets[ti].completedAt = next ? now : nil
+                if !next { p.rotationPlans[pi].targets[ti].verifiedWithNewKey = false }
+                p.rotationPlans[pi].completedAt = p.rotationPlans[pi].isAllCompleted ? now : nil
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func addRotationTarget(planID: UUID, target: RotationTarget) async {
+        clearBanners()
+        do {
+            let now = Date()
+            try await updateVault { p in
+                guard let pi = p.rotationPlans.firstIndex(where: { $0.id == planID }) else { return }
+                p.rotationPlans[pi].targets.append(target)
+                p.rotationPlans[pi].completedAt = p.rotationPlans[pi].isAllCompleted ? now : nil
+            }
+            statusBanner = "已添加轮换目标「\(target.label)」"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func removeRotationTarget(planID: UUID, targetID: UUID) async {
+        clearBanners()
+        do {
+            let now = Date()
+            try await updateVault { p in
+                guard let pi = p.rotationPlans.firstIndex(where: { $0.id == planID }) else { return }
+                p.rotationPlans[pi].targets.removeAll { $0.id == targetID }
+                p.rotationPlans[pi].completedAt = p.rotationPlans[pi].isAllCompleted ? now : nil
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func switchManagedHostToNewKey(planID: UUID, targetID: UUID) async {
+        clearBanners()
+        guard let plan = payload.rotationPlans.first(where: { $0.id == planID }),
+              let target = plan.targets.first(where: { $0.id == targetID }),
+              let hostID = target.hostID,
+              var host = payload.hosts.first(where: { $0.id == hostID }) else { return }
+        host.keyID = plan.newKeyID
+        let saved = await upsertHost(host)
+        if saved {
+            statusBanner = "已将主机「\(host.alias)」切换为新密钥，并更新轮换进度"
+        }
+    }
+
+    public func verifyRotationTargetWithNewKey(planID: UUID, targetID: UUID) async -> SSHConnectivityResult? {
+        clearBanners()
+        guard let plan = payload.rotationPlans.first(where: { $0.id == planID }),
+              let target = plan.targets.first(where: { $0.id == targetID }),
+              let newKey = payload.keys.first(where: { $0.id == plan.newKeyID }),
+              let host = target.testHost, !host.isEmpty else { return nil }
+        let user = (target.testUser?.isEmpty == false) ? target.testUser! : (target.kind == .gitService ? "git" : "root")
+        do {
+            let result = try await RemoteSSHTools.testKeyAuthentication(
+                key: newKey,
+                user: user,
+                host: host,
+                port: target.testPort,
+                isGitService: target.kind == .gitService
+            )
+            if result.succeeded {
+                let now = Date()
+                try await updateVault { p in
+                    guard let pi = p.rotationPlans.firstIndex(where: { $0.id == planID }),
+                          let ti = p.rotationPlans[pi].targets.firstIndex(where: { $0.id == targetID }) else { return }
+                    p.rotationPlans[pi].targets[ti].isCompleted = true
+                    p.rotationPlans[pi].targets[ti].verifiedWithNewKey = true
+                    p.rotationPlans[pi].targets[ti].completedAt = now
+                    p.rotationPlans[pi].completedAt = p.rotationPlans[pi].isAllCompleted ? now : nil
+                }
+                statusBanner = "新密钥验证「\(target.label)」通过，已自动标记为已完成"
+            } else {
+                errorBanner = "新密钥验证「\(target.label)」未通过：\(result.summary)"
+            }
+            return result
+        } catch {
+            errorBanner = "验证失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    public func dismissRotationPlan(_ planID: UUID) async {
+        clearBanners()
+        do {
+            try await updateVault { p in
+                p.rotationPlans.removeAll { $0.id == planID }
+            }
+            statusBanner = "已结束该轮换进度追踪"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func buildInitialRotationTargets(oldKey: ManagedSSHKey, newKey: ManagedSSHKey) -> [RotationTarget] {
+        var targets: [RotationTarget] = []
+        var seenHostPort = Set<String>()
+        let now = Date()
+
+        func recordKey(host: String, port: Int) -> String {
+            "\(host.lowercased()):\(port)"
+        }
+
+        // 1. Managed hosts bound to oldKey (pending) or already switched to newKey (completed).
+        for host in payload.hosts where host.keyID == oldKey.id || host.keyID == newKey.id {
+            let alreadySwitched = host.keyID == newKey.id
+            let portSuffix = host.port == 22 ? "" : ":\(host.port)"
+            let label = host.alias.lowercased() == host.hostName.lowercased()
+                ? "\(host.alias)\(portSuffix)"
+                : "\(host.alias) (\(host.hostName)\(portSuffix))"
+            targets.append(RotationTarget(
+                label: label,
+                kind: .managedHost,
+                hostID: host.id,
+                testHost: host.hostName,
+                testUser: host.user,
+                testPort: host.port,
+                isCompleted: alreadySwitched,
+                completedAt: alreadySwitched ? now : nil
+            ))
+            seenHostPort.insert(recordKey(host: host.hostName, port: host.port))
+        }
+
+        // 2. Smart Git hosting inference from key name / comment / tags (e.g. `gh_tianguzhe` -> github.com).
+        let hintText = "\(oldKey.name) \(oldKey.comment) \(oldKey.tags.joined(separator: " ")) \(oldKey.notes)".lowercased()
+        let gitHints: [(keywords: [String], label: String, host: String)] = [
+            (["github", "gh_", "gh-"], "GitHub (github.com)", "github.com"),
+            (["codeup", "aliyun"], "阿里云效 Codeup (codeup.aliyun.com)", "codeup.aliyun.com"),
+            (["gitlab"], "GitLab (gitlab.com)", "gitlab.com"),
+            (["gitee"], "Gitee (gitee.com)", "gitee.com"),
+            (["bitbucket"], "Bitbucket (bitbucket.org)", "bitbucket.org"),
+            (["codeberg"], "Codeberg (codeberg.org)", "codeberg.org"),
+        ]
+        var addedGit = false
+        for hint in gitHints where hint.keywords.contains(where: { hintText.contains($0) }) {
+            let dedup = recordKey(host: hint.host, port: 22)
+            guard !seenHostPort.contains(dedup) else { continue }
+            seenHostPort.insert(dedup)
+            targets.append(RotationTarget(
+                label: hint.label,
+                kind: .gitService,
+                testHost: hint.host,
+                testUser: "git",
+                testPort: 22
+            ))
+            addedGit = true
+        }
+
+        // If the key is categorized as Git but didn't match a keyword, suggest Git hosts from ~/.ssh/known_hosts.
+        if oldKey.category == .git && !addedGit {
+            let discoveredGit = RemoteSSHTools.discoverKnownHostTargets(includeConfigOnlyTargets: false)
+                .filter(\.isGitService)
+                .prefix(3)
+            for item in discoveredGit {
+                let dedup = recordKey(host: item.host, port: item.port)
+                guard !seenHostPort.contains(dedup) else { continue }
+                seenHostPort.insert(dedup)
+                targets.append(RotationTarget(
+                    label: item.port == 22 ? item.host : "\(item.host):\(item.port)",
+                    kind: .gitService,
+                    testHost: item.host,
+                    testUser: item.user,
+                    testPort: item.port
+                ))
+            }
+        }
+
+        // 3. External SSH / Git destinations actually accessed with oldKey in signing audit log.
+        for svc in recentExternalServices(for: oldKey.id) {
+            let dedup = recordKey(host: svc.host, port: svc.port)
+            guard !seenHostPort.contains(dedup) else { continue }
+            seenHostPort.insert(dedup)
+            targets.append(RotationTarget(
+                label: svc.displayAddress,
+                kind: svc.isGitService ? .gitService : .server,
+                testHost: svc.host,
+                testUser: svc.user,
+                testPort: svc.port
+            ))
+        }
+
+        return targets
+    }
+
+    // MARK: - Reverse Key -> Hosts / SSH Services Lookup
+
+    public func boundHosts(for keyID: UUID) -> [ManagedHost] {
+        payload.hosts
+            .filter { $0.keyID == keyID }
+            .sorted { $0.alias.localizedCaseInsensitiveCompare($1.alias) == .orderedAscending }
+    }
+
+    /// Aggregates remote SSH / Git targets actually signed with `keyID` from the audit log, excluding hosts
+    /// already explicitly bound to this key (or dismissed by the user) and deduplicating host aliases against IPs.
+    public func recentExternalServices(for keyID: UUID) -> [KeyObservedService] {
+        let bound = boundHosts(for: keyID)
+        let boundTokens = Set(bound.flatMap { [$0.alias.lowercased(), $0.hostName.lowercased()] })
+        let dismissed = Set(payload.keys.first(where: { $0.id == keyID })?.dismissedObservedServices ?? [])
+        let hostByAlias = Dictionary(
+            payload.hosts.map { ($0.alias.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var grouped: [String: KeyObservedService] = [:]
+        for entry in payload.auditLog where entry.keyID == keyID {
+            guard entry.decision == .approvedOnce || entry.decision == .approvedCached || entry.decision == .approvedAuto else {
+                continue
+            }
+            guard let raw = entry.resolvedTargetHost,
+                  var parsed = Self.parseObservedTarget(raw) else { continue }
+            if let matchedManaged = hostByAlias[parsed.host.lowercased()] {
+                parsed.host = matchedManaged.hostName
+                parsed.port = matchedManaged.port
+                if parsed.user.isEmpty { parsed.user = matchedManaged.user }
+            }
+            if boundTokens.contains(parsed.host.lowercased()) { continue }
+
+            let key = "\(parsed.user)@\(parsed.host.lowercased()):\(parsed.port)"
+            if dismissed.contains(key) { continue }
+            if var existing = grouped[key] {
+                existing.useCount += 1
+                if entry.timestamp > existing.lastUsedAt {
+                    existing.lastUsedAt = entry.timestamp
+                }
+                grouped[key] = existing
+            } else {
+                grouped[key] = KeyObservedService(
+                    rawTarget: raw,
+                    user: parsed.user,
+                    host: parsed.host,
+                    port: parsed.port,
+                    isGitService: Self.isGitServiceHost(parsed.host, user: parsed.user),
+                    useCount: 1,
+                    lastUsedAt: entry.timestamp
+                )
+            }
+        }
+        return grouped.values.sorted {
+            if $0.lastUsedAt != $1.lastUsedAt { return $0.lastUsedAt > $1.lastUsedAt }
+            return $0.useCount > $1.useCount
+        }
+    }
+
+    public func dismissObservedService(_ serviceID: String, for keyID: UUID) async {
+        clearBanners()
+        do {
+            try await updateVault { p in
+                guard let idx = p.keys.firstIndex(where: { $0.id == keyID }) else { return }
+                if !p.keys[idx].dismissedObservedServices.contains(serviceID) {
+                    p.keys[idx].dismissedObservedServices.append(serviceID)
+                }
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func dismissAllObservedServices(for keyID: UUID) async {
+        let ids = recentExternalServices(for: keyID).map(\.id)
+        guard !ids.isEmpty else { return }
+        clearBanners()
+        do {
+            try await updateVault { p in
+                guard let idx = p.keys.firstIndex(where: { $0.id == keyID }) else { return }
+                for id in ids where !p.keys[idx].dismissedObservedServices.contains(id) {
+                    p.keys[idx].dismissedObservedServices.append(id)
+                }
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func bindHost(_ hostID: UUID, to keyID: UUID) async {
+        guard var host = payload.hosts.first(where: { $0.id == hostID }) else { return }
+        host.keyID = keyID
+        let saved = await upsertHost(host)
+        if saved, let key = payload.keys.first(where: { $0.id == keyID }) {
+            statusBanner = "已将主机「\(host.alias)」绑定到密钥「\(key.name)」"
+        }
+    }
+
+    public func unbindHost(_ hostID: UUID) async {
+        guard var host = payload.hosts.first(where: { $0.id == hostID }) else { return }
+        host.keyID = nil
+        let saved = await upsertHost(host)
+        if saved {
+            statusBanner = "已解除主机「\(host.alias)」的密钥绑定"
+        }
+    }
+
+    public static func isGitServiceHost(_ host: String, user: String = "") -> Bool {
+        let lower = host.lowercased()
+        return user.lowercased() == "git"
+            || lower.contains("github.com")
+            || lower.contains("gitlab.")
+            || lower.contains("gitee.com")
+            || lower.contains("bitbucket.org")
+            || lower.contains("codeberg.org")
+            || lower.contains("codeup.aliyun.com")
+            || lower.contains("coding.net")
+            || lower.contains("gitcode.")
+            || lower.contains("git.code.tencent.com")
+            || lower.contains("dev.azure.com")
+            || lower.hasPrefix("git.")
+    }
+
+    private static func parseObservedTarget(_ raw: String) -> (user: String, host: String, port: Int)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("<") else { return nil }
+        let user: String
+        let hostPort: String
+        if let atIdx = trimmed.firstIndex(of: "@") {
+            user = String(trimmed[..<atIdx])
+            hostPort = String(trimmed[trimmed.index(after: atIdx)...])
+        } else {
+            user = "root"
+            hostPort = trimmed
+        }
+        guard !hostPort.isEmpty else { return nil }
+        let host: String
+        let port: Int
+        if hostPort.hasPrefix("["), let closeBracket = hostPort.firstIndex(of: "]") {
+            host = String(hostPort[hostPort.index(after: hostPort.startIndex)..<closeBracket])
+            let rest = hostPort[hostPort.index(after: closeBracket)...]
+            if rest.hasPrefix(":"), let p = Int(rest.dropFirst()), (1...65535).contains(p) {
+                port = p
+            } else {
+                port = 22
+            }
+        } else if let colon = hostPort.lastIndex(of: ":"),
+                  hostPort.firstIndex(of: ":") == colon,
+                  let p = Int(hostPort[hostPort.index(after: colon)...]),
+                  (1...65535).contains(p) {
+            host = String(hostPort[..<colon])
+            port = p
+        } else {
+            host = hostPort
+            port = 22
+        }
+        guard !host.isEmpty else { return nil }
+        return (user.isEmpty ? "root" : user, host, port)
     }
 
     // MARK: - Host & SSH Config Takeover
@@ -564,11 +1001,33 @@ public final class AppState {
         clearBanners()
         do {
             try host.validate()
+            let now = Date()
             try await updateVault { p in
                 if let idx = p.hosts.firstIndex(where: { $0.id == host.id }) {
                     p.hosts[idx] = host
                 } else {
                     p.hosts.append(host)
+                }
+                // Auto-sync any active rotation plan whose managedHost target was switched to the new key.
+                for pi in p.rotationPlans.indices {
+                    let plan = p.rotationPlans[pi]
+                    for ti in p.rotationPlans[pi].targets.indices {
+                        let t = p.rotationPlans[pi].targets[ti]
+                        let matchesHost = t.hostID == host.id
+                            || (t.kind == .managedHost && t.testHost?.lowercased() == host.hostName.lowercased() && t.testPort == host.port)
+                        guard matchesHost else { continue }
+                        if host.keyID == plan.newKeyID {
+                            p.rotationPlans[pi].targets[ti].isCompleted = true
+                            if p.rotationPlans[pi].targets[ti].completedAt == nil {
+                                p.rotationPlans[pi].targets[ti].completedAt = now
+                            }
+                        } else if host.keyID == plan.oldKeyID {
+                            p.rotationPlans[pi].targets[ti].isCompleted = false
+                            p.rotationPlans[pi].targets[ti].completedAt = nil
+                            p.rotationPlans[pi].targets[ti].verifiedWithNewKey = false
+                        }
+                    }
+                    p.rotationPlans[pi].completedAt = p.rotationPlans[pi].isAllCompleted ? now : nil
                 }
             }
             selectedHostID = host.id
@@ -692,8 +1151,12 @@ public final class AppState {
                 try OpenSSHKeyCodec.secureDeleteFile(at: URL(fileURLWithPath: path))
                 refreshScan()
                 statusBanner = "已删除本地明文私钥：\(URL(fileURLWithPath: path).lastPathComponent)"
+            case .deleteOrphanedPublicKey(let path):
+                try FileManager.default.removeItem(at: URL(fileURLWithPath: path))
+                refreshScan()
+                statusBanner = "已清理残余本地公钥：\(URL(fileURLWithPath: path).lastPathComponent)"
             case .rotateWeakKey(let keyID):
-                await rotateWeakKeyToEd25519(keyID)
+                await rotateWeakKeyToP384(keyID)
                 selectedSection = .keys
             case .tightenApprovalPolicy(let keyID):
                 if var key = payload.keys.first(where: { $0.id == keyID }) {

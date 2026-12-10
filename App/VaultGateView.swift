@@ -16,10 +16,17 @@ struct VaultGateView: View {
         GeometryReader { geometry in
             ScrollView {
                 VStack(spacing: 24) {
-                    Label("KeySentry", systemImage: "lock.shield.fill")
-                        .font(.ksHeading)
-                        .foregroundStyle(Color.ksAccent)
-                        .accessibilityAddTraits(.isHeader)
+                    VStack(spacing: 10) {
+                        Image(nsImage: NSApp.applicationIconImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 56, height: 56)
+                            .accessibilityHidden(true)
+                        Text("KeySentry")
+                            .font(.ksHeading)
+                            .foregroundStyle(Color.ksInk)
+                            .accessibilityAddTraits(.isHeader)
+                    }
 
                     VStack(alignment: .leading, spacing: 15) {
                         VStack(alignment: .leading, spacing: 6) {

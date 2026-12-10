@@ -64,8 +64,10 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
 
     public var securityLevel: RiskSeverity {
         switch self {
-        case .ed25519, .ecdsaP256, .ecdsaP384, .ecdsaP521:
+        case .ecdsaP384, .ecdsaP521:
             return .safe
+        case .ed25519, .ecdsaP256:
+            return .warning
         case .rsa(let bits):
             if bits < 2048 { return .critical }
             if bits < 3072 { return .warning }
@@ -77,20 +79,26 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
         }
     }
 
+    public var isLegacy256BitCurve: Bool {
+        self == .ed25519 || self == .ecdsaP256
+    }
+
     public var securityReason: String {
         switch self {
         case .ed25519:
-            return "现代椭圆曲线算法，强度高、性能好，推荐首选。"
-        case .ecdsaP256, .ecdsaP384, .ecdsaP521:
-            return "NIST 椭圆曲线算法，安全性良好。"
+            return "Ed25519 属于 256 位椭圆曲线（经典强度约 128-bit）。2026 年 12 月后 OpenSSH 已将默认算法升级为 ECDSA P-384，当前仍可正常登录，建议按计划轮换为 ECDSA P-384 或 RSA-4096。"
+        case .ecdsaP256:
+            return "NIST P-256 属于 256 位椭圆曲线（经典强度约 128-bit）。最新安全公告已不推荐继续新签 256 位曲线，建议轮换为 ECDSA P-384 或 RSA-4096。"
+        case .ecdsaP384, .ecdsaP521:
+            return "NIST 高强度椭圆曲线（\(displayName)），满足 OpenSSH 最新默认标准与高安全余量要求。"
         case .rsa(let bits) where bits < 2048:
-            return "RSA-\(bits) 密钥长度过短，已被现代密码学淘汰，极易被分解破解，建议立即轮换为 Ed25519。"
+            return "RSA-\(bits) 密钥长度过短，已被现代密码学淘汰，极易被分解破解，建议立即轮换为 ECDSA P-384。"
         case .rsa(let bits) where bits < 3072:
-            return "RSA-\(bits) 处于过渡强度，建议新部署升级至 Ed25519 或 RSA-4096。"
+            return "RSA-\(bits) 处于过渡强度，建议新部署升级至 ECDSA P-384 或 RSA-4096。"
         case .rsa(let bits):
-            return "RSA-\(bits) 满足高强度要求。"
+            return "RSA-\(bits) 满足当前高强度过渡标准，且兼容性良好。"
         case .dsa:
-            return "DSA 已被 OpenSSH 彻底废弃（存在随机数泄露与 1024 位上限风险），必须立即替换。"
+            return "DSA 已被 OpenSSH 彻底废弃（存在随机数泄露与 1024 位上限风险），必须立即替换为 ECDSA P-384。"
         case .unknown(let raw):
             return "未识别的密钥类型（\(raw)），请人工核查。"
         }
@@ -203,6 +211,15 @@ public struct ManagedSSHKey: Codable, Sendable, Identifiable, Equatable {
     public var createdAt: Date
     public var updatedAt: Date
     public var lastUsedAt: Date?
+    /// Observed service IDs (`user@host:port`) the user dismissed from this key's reverse-lookup history.
+    public var dismissedObservedServices: [String]
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, comment, category, tags, notes, algorithm
+        case fingerprintSHA256, publicKeyLine, publicKeyBlob, privateKeyOpenSSH
+        case certificate, approvalPolicy, sourcePath
+        case createdAt, updatedAt, lastUsedAt, dismissedObservedServices
+    }
 
     public init(
         id: UUID = UUID(),
@@ -221,7 +238,8 @@ public struct ManagedSSHKey: Codable, Sendable, Identifiable, Equatable {
         sourcePath: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
-        lastUsedAt: Date? = nil
+        lastUsedAt: Date? = nil,
+        dismissedObservedServices: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -240,6 +258,29 @@ public struct ManagedSSHKey: Codable, Sendable, Identifiable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.lastUsedAt = lastUsedAt
+        self.dismissedObservedServices = dismissedObservedServices
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        comment = try c.decode(String.self, forKey: .comment)
+        category = try c.decode(KeyCategory.self, forKey: .category)
+        tags = try c.decode([String].self, forKey: .tags)
+        notes = try c.decode(String.self, forKey: .notes)
+        algorithm = try c.decode(KeyAlgorithm.self, forKey: .algorithm)
+        fingerprintSHA256 = try c.decode(String.self, forKey: .fingerprintSHA256)
+        publicKeyLine = try c.decode(String.self, forKey: .publicKeyLine)
+        publicKeyBlob = try c.decode(Data.self, forKey: .publicKeyBlob)
+        privateKeyOpenSSH = try c.decode(Data.self, forKey: .privateKeyOpenSSH)
+        certificate = try c.decodeIfPresent(CertificateInfo.self, forKey: .certificate)
+        approvalPolicy = try c.decode(ApprovalPolicy.self, forKey: .approvalPolicy)
+        sourcePath = try c.decodeIfPresent(String.self, forKey: .sourcePath)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt)
+        dismissedObservedServices = try c.decodeIfPresent([String].self, forKey: .dismissedObservedServices) ?? []
     }
 
     public var effectiveRisk: RiskSeverity {
@@ -408,6 +449,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var callerChain: String
     public var callerPID: Int32
     public var decision: SigningDecision
+    /// Structured remote destination recorded on newer entries (e.g. `git@github.com`, `root@198.84.116.41:22222`).
+    public var targetHost: String?
 
     public init(
         id: UUID = UUID(),
@@ -419,7 +462,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         callerPath: String,
         callerChain: String,
         callerPID: Int32,
-        decision: SigningDecision
+        decision: SigningDecision,
+        targetHost: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -431,6 +475,137 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         self.callerChain = callerChain
         self.callerPID = callerPID
         self.decision = decision
+        self.targetHost = targetHost
+    }
+
+    /// Returns `targetHost` if stored structurally, or falls back to extracting a `user@host[:port]` token from
+    /// legacy `callerChain` entries persisted before `targetHost` was added.
+    public var resolvedTargetHost: String? {
+        if let raw = targetHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           !raw.contains("<目标主机>") {
+            return raw
+        }
+        for segment in callerChain.components(separatedBy: " · ") {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.contains("@"),
+               !trimmed.contains(" "),
+               !trimmed.contains("<目标主机>"),
+               !trimmed.hasPrefix("SHA256:") {
+                return trimmed
+            }
+        }
+        return nil
+    }
+}
+
+public enum RotationTargetKind: String, Codable, Sendable, CaseIterable, Identifiable {
+    case managedHost
+    case gitService
+    case server
+    case other
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .managedHost: return "托管主机"
+        case .gitService: return "Git 平台"
+        case .server: return "外部服务器"
+        case .other: return "其他目标"
+        }
+    }
+
+    public var icon: String {
+        switch self {
+        case .managedHost: return "server.rack"
+        case .gitService: return "chevron.left.forwardslash.chevron.right"
+        case .server: return "terminal"
+        case .other: return "checklist"
+        }
+    }
+}
+
+public struct RotationTarget: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var label: String
+    public var kind: RotationTargetKind
+    public var hostID: UUID?
+    public var testHost: String?
+    public var testUser: String?
+    public var testPort: Int
+    public var isCompleted: Bool
+    public var completedAt: Date?
+    public var verifiedWithNewKey: Bool
+
+    public init(
+        id: UUID = UUID(),
+        label: String,
+        kind: RotationTargetKind,
+        hostID: UUID? = nil,
+        testHost: String? = nil,
+        testUser: String? = nil,
+        testPort: Int = 22,
+        isCompleted: Bool = false,
+        completedAt: Date? = nil,
+        verifiedWithNewKey: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.kind = kind
+        self.hostID = hostID
+        self.testHost = testHost
+        self.testUser = testUser
+        self.testPort = testPort
+        self.isCompleted = isCompleted
+        self.completedAt = completedAt
+        self.verifiedWithNewKey = verifiedWithNewKey
+    }
+}
+
+public struct KeyRotationPlan: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var oldKeyID: UUID
+    public var newKeyID: UUID
+    public var targets: [RotationTarget]
+    public var createdAt: Date
+    public var completedAt: Date?
+
+    public init(
+        id: UUID = UUID(),
+        oldKeyID: UUID,
+        newKeyID: UUID,
+        targets: [RotationTarget] = [],
+        createdAt: Date = Date(),
+        completedAt: Date? = nil
+    ) {
+        self.id = id
+        self.oldKeyID = oldKeyID
+        self.newKeyID = newKeyID
+        self.targets = targets
+        self.createdAt = createdAt
+        self.completedAt = completedAt
+    }
+
+    public var completedCount: Int {
+        targets.filter(\.isCompleted).count
+    }
+
+    public var totalCount: Int {
+        targets.count
+    }
+
+    public var isAllCompleted: Bool {
+        !targets.isEmpty && completedCount == totalCount
+    }
+
+    public var progressFraction: Double {
+        guard totalCount > 0 else { return 0 }
+        return Double(completedCount) / Double(totalCount)
+    }
+
+    public var progressText: String {
+        totalCount > 0 ? "\(completedCount)/\(totalCount)" : "待添加目标"
     }
 }
 
@@ -439,19 +614,41 @@ public struct VaultPayload: Codable, Sendable, Equatable {
     public var keys: [ManagedSSHKey]
     public var hosts: [ManagedHost]
     public var auditLog: [SigningAuditEntry]
+    public var rotationPlans: [KeyRotationPlan]
     public var updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case keys
+        case hosts
+        case auditLog
+        case rotationPlans
+        case updatedAt
+    }
 
     public init(
         version: Int = 1,
         keys: [ManagedSSHKey] = [],
         hosts: [ManagedHost] = [],
         auditLog: [SigningAuditEntry] = [],
+        rotationPlans: [KeyRotationPlan] = [],
         updatedAt: Date = Date()
     ) {
         self.version = version
         self.keys = keys
         self.hosts = hosts
         self.auditLog = auditLog
+        self.rotationPlans = rotationPlans
         self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        keys = try c.decodeIfPresent([ManagedSSHKey].self, forKey: .keys) ?? []
+        hosts = try c.decodeIfPresent([ManagedHost].self, forKey: .hosts) ?? []
+        auditLog = try c.decodeIfPresent([SigningAuditEntry].self, forKey: .auditLog) ?? []
+        rotationPlans = try c.decodeIfPresent([KeyRotationPlan].self, forKey: .rotationPlans) ?? []
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 }

@@ -85,10 +85,10 @@ final class KeySentryKitTests: XCTestCase {
     // MARK: - 2. Ed25519 / ECDSA / RSA In-Memory Signing & High-Strength OpenSSH bcrypt Export
 
     func testInMemorySigningAndHighStrengthOpenSSHExport() throws {
-        // Ed25519
+        // Ed25519 (256-bit curve: valid for signing, flagged as .warning for upgrade to P-384)
         let ed = try OpenSSHKeyCodec.generateEd25519(comment: "test-ed")
         XCTAssertEqual(ed.algorithm, .ed25519)
-        XCTAssertEqual(ed.algorithm.securityLevel, .safe)
+        XCTAssertEqual(ed.algorithm.securityLevel, .warning)
         let msg = Data("keysentry-ssh-challenge-payload".utf8)
         let edSigBlob = try OpenSSHKeyCodec.signInMemory(unencryptedOpenSSHPEM: ed.normalizedOpenSSHPEM, dataToSign: msg, flags: 0)
         var sr = SSHWireReader(edSigBlob)
@@ -103,13 +103,23 @@ final class KeySentryKitTests: XCTestCase {
         let pubKey = try Curve25519.Signing.PublicKey(rawRepresentation: pubBytes)
         XCTAssertTrue(pubKey.isValidSignature(rawSig, for: msg))
 
-        // ECDSA P-256
+        // ECDSA P-256 (legacy 256-bit curve)
         let ec = try OpenSSHKeyCodec.generateECDSAP256(comment: "test-ec")
         XCTAssertEqual(ec.algorithm, .ecdsaP256)
+        XCTAssertEqual(ec.algorithm.securityLevel, .warning)
         let ecSigBlob = try OpenSSHKeyCodec.signInMemory(unencryptedOpenSSHPEM: ec.normalizedOpenSSHPEM, dataToSign: msg, flags: 0)
         var ecr = SSHWireReader(ecSigBlob)
         XCTAssertEqual(try ecr.readString(), "ecdsa-sha2-nistp256")
         XCTAssertGreaterThan(try ecr.readData().count, 60)
+
+        // ECDSA P-384 (recommended default)
+        let ec384 = try OpenSSHKeyCodec.generateECDSAP384(comment: "test-ec384")
+        XCTAssertEqual(ec384.algorithm, .ecdsaP384)
+        XCTAssertEqual(ec384.algorithm.securityLevel, .safe)
+        let ec384SigBlob = try OpenSSHKeyCodec.signInMemory(unencryptedOpenSSHPEM: ec384.normalizedOpenSSHPEM, dataToSign: msg, flags: 0)
+        var ecr384 = SSHWireReader(ec384SigBlob)
+        XCTAssertEqual(try ecr384.readString(), "ecdsa-sha2-nistp384")
+        XCTAssertGreaterThan(try ecr384.readData().count, 90)
 
         // RSA-2048 in-memory signing (rsa-sha2-256 & rsa-sha2-512)
         let rsa = try OpenSSHKeyCodec.generateRSA(bits: 2048, comment: "test-rsa")
@@ -1535,5 +1545,105 @@ final class KeySentryKitTests: XCTestCase {
         )
         XCTAssertEqual(glued.targetHost, "root@10.0.0.5:2222")
         XCTAssertTrue(glued.intentSummary.contains("连接服务器"))
+    }
+
+    func testRiskScannerFlagsLegacy256BitCurvesAndPassesP384AndRSA4096() throws {
+        let dir = try makeTempDir("p384-policy")
+        let sshDir = dir.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let edMat = try OpenSSHKeyCodec.generateEd25519(comment: "old-ed")
+        let p256Mat = try OpenSSHKeyCodec.generateECDSAP256(comment: "old-p256")
+        let p384Mat = try OpenSSHKeyCodec.generateECDSAP384(comment: "new-p384")
+        let rsa4096Mat = try OpenSSHKeyCodec.generateRSA(bits: 4096, comment: "compat-rsa4096")
+
+        let edKey = ManagedSSHKey(name: "OldEd", algorithm: edMat.algorithm, fingerprintSHA256: edMat.fingerprintSHA256, publicKeyLine: edMat.publicKeyLine, publicKeyBlob: edMat.publicKeyBlob, privateKeyOpenSSH: edMat.normalizedOpenSSHPEM)
+        let p256Key = ManagedSSHKey(name: "OldP256", algorithm: p256Mat.algorithm, fingerprintSHA256: p256Mat.fingerprintSHA256, publicKeyLine: p256Mat.publicKeyLine, publicKeyBlob: p256Mat.publicKeyBlob, privateKeyOpenSSH: p256Mat.normalizedOpenSSHPEM)
+        let p384Key = ManagedSSHKey(name: "NewP384", algorithm: p384Mat.algorithm, fingerprintSHA256: p384Mat.fingerprintSHA256, publicKeyLine: p384Mat.publicKeyLine, publicKeyBlob: p384Mat.publicKeyBlob, privateKeyOpenSSH: p384Mat.normalizedOpenSSHPEM)
+        let rsa4096Key = ManagedSSHKey(name: "CompatRSA", algorithm: rsa4096Mat.algorithm, fingerprintSHA256: rsa4096Mat.fingerprintSHA256, publicKeyLine: rsa4096Mat.publicKeyLine, publicKeyBlob: rsa4096Mat.publicKeyBlob, privateKeyOpenSSH: rsa4096Mat.normalizedOpenSSHPEM)
+
+        let vault = VaultPayload(keys: [edKey, p256Key, p384Key, rsa4096Key])
+        let report = RiskScanner.scan(sshDirectory: sshDir, vaultPayload: vault)
+
+        let algFindings = report.findings.filter { $0.category == .weakAlgorithm }
+        XCTAssertEqual(algFindings.count, 2)
+        XCTAssertTrue(algFindings.contains { $0.keyID == edKey.id && $0.severity == .warning && $0.action == .rotateWeakKey(keyID: edKey.id) })
+        XCTAssertTrue(algFindings.contains { $0.keyID == p256Key.id && $0.severity == .warning && $0.action == .rotateWeakKey(keyID: p256Key.id) })
+        XCTAssertFalse(algFindings.contains { $0.keyID == p384Key.id })
+        XCTAssertFalse(algFindings.contains { $0.keyID == rsa4096Key.id })
+    }
+
+    func testRotationPlanProgressAndBackwardCompatibleVaultDecode() throws {
+        // 1. Legacy VaultPayload JSON without `rotationPlans` decodes cleanly.
+        let legacyJSON = Data("""
+        {
+          "version": 1,
+          "keys": [],
+          "hosts": [],
+          "auditLog": [],
+          "updatedAt": "2026-12-09T00:00:00Z"
+        }
+        """.utf8)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedLegacy = try decoder.decode(VaultPayload.self, from: legacyJSON)
+        XCTAssertTrue(decodedLegacy.rotationPlans.isEmpty)
+
+        // 2. KeyRotationPlan progress tracking round-trips through JSON.
+        let oldID = UUID()
+        let newID = UUID()
+        var plan = KeyRotationPlan(
+            oldKeyID: oldID,
+            newKeyID: newID,
+            targets: [
+                RotationTarget(label: "rn_us_198", kind: .managedHost, testHost: "198.84.116.41", testUser: "root", testPort: 22222, isCompleted: true),
+                RotationTarget(label: "GitHub (github.com)", kind: .gitService, testHost: "github.com", testUser: "git", testPort: 22, isCompleted: false),
+            ],
+            createdAt: Date(timeIntervalSince1970: 1_765_354_436)
+        )
+        XCTAssertEqual(plan.completedCount, 1)
+        XCTAssertEqual(plan.totalCount, 2)
+        XCTAssertEqual(plan.progressText, "1/2")
+        XCTAssertFalse(plan.isAllCompleted)
+        XCTAssertEqual(plan.progressFraction, 0.5, accuracy: 0.001)
+
+        plan.targets[1].isCompleted = true
+        plan.targets[1].verifiedWithNewKey = true
+        XCTAssertTrue(plan.isAllCompleted)
+        XCTAssertEqual(plan.progressText, "2/2")
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let payload = VaultPayload(rotationPlans: [plan])
+        let encoded = try encoder.encode(payload)
+        let roundTripped = try decoder.decode(VaultPayload.self, from: encoded)
+        XCTAssertEqual(roundTripped.rotationPlans, [plan])
+
+        // 3. SigningAuditEntry resolves both structured targetHost and legacy callerChain entries.
+        let structured = SigningAuditEntry(
+            keyID: newID,
+            keyName: "RackNerd-VPS",
+            keyFingerprint: "SHA256:test",
+            callerProcess: "ssh",
+            callerPath: "/usr/bin/ssh",
+            callerChain: "连接服务器 · root@198.84.116.41:22222 · ssh ← zsh",
+            callerPID: 100,
+            decision: .approvedOnce,
+            targetHost: "root@198.84.116.41:22222"
+        )
+        XCTAssertEqual(structured.resolvedTargetHost, "root@198.84.116.41:22222")
+
+        let legacyEntry = SigningAuditEntry(
+            keyID: oldID,
+            keyName: "codeup_rongyi",
+            keyFingerprint: "SHA256:test2",
+            callerProcess: "ssh",
+            callerPath: "/usr/bin/ssh",
+            callerChain: "⬆️ 推送代码 (git push) · git@codeup.aliyun.com · NovelNow.git · ssh ← git ← studio",
+            callerPID: 101,
+            decision: .approvedCached,
+            targetHost: nil
+        )
+        XCTAssertEqual(legacyEntry.resolvedTargetHost, "git@codeup.aliyun.com")
     }
 }

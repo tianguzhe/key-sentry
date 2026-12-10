@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0DC9174E6E340356F94954D8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */; };
 		3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */; };
 		3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0322732D36F496B457CEDB1 /* AppState.swift */; };
 		436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */; };
@@ -21,6 +22,7 @@
 
 /* Begin PBXFileReference section */
 		28D0287FC0E0FC9C2ADF1057 /* KeySentryKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = KeySentryKit; path = Packages/KeySentryKit; sourceTree = SOURCE_ROOT; };
+		2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWorkspaceView.swift; sourceTree = "<group>"; };
 		5BA5514AD759D267933C8FC7 /* VaultGateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultGateView.swift; sourceTree = "<group>"; };
 		600B049C314D7AF526948A4E /* WorkspaceDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceDesign.swift; sourceTree = "<group>"; };
@@ -66,6 +68,7 @@
 			isa = PBXGroup;
 			children = (
 				C0322732D36F496B457CEDB1 /* AppState.swift */,
+				2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */,
 				67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */,
 				B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */,
 				39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */,
@@ -92,6 +95,7 @@
 			buildConfigurationList = 2B096FE03A89848DF157C54C /* Build configuration list for PBXNativeTarget "KeySentry" */;
 			buildPhases = (
 				7871BA78765C65D472558E20 /* Sources */,
+				675295634F580A51B24B903C /* Resources */,
 				26100EBA9F8F0CFD40937DFB /* Frameworks */,
 			);
 			buildRules = (
@@ -143,6 +147,17 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		675295634F580A51B24B903C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0DC9174E6E340356F94954D8 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		7871BA78765C65D472558E20 /* Sources */ = {

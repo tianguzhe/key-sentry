@@ -438,7 +438,7 @@ extension OpenSSHKeyCodec {
 
         switch block.kind {
         case .dsa:
-            throw SSHKeyCodecError.unsupportedKeyType("DSA（已被 OpenSSH 废弃，请改用 Ed25519）")
+            throw SSHKeyCodecError.unsupportedKeyType("DSA（已被 OpenSSH 废弃，请改用 ECDSA P-384）")
 
         case .pkcs8Encrypted:
             guard let passphrase else { throw SSHKeyCodecError.passphraseRequired }

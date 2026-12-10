@@ -34,6 +34,7 @@ public enum FindingAction: Sendable, Equatable {
     case fixPermissions(path: String, targetMode: Int)
     case migrateToVault(path: String)
     case shredPlaintextFile(path: String)
+    case deleteOrphanedPublicKey(path: String)
     case rotateWeakKey(keyID: UUID)
     case tightenApprovalPolicy(keyID: UUID)
 }
@@ -229,13 +230,27 @@ public enum RiskScanner {
                     } else if let text = try? String(contentsOf: url, encoding: .utf8),
                               let parsedPub = try? OpenSSHKeyCodec.parsePublicKeyLine(text),
                               parsedPub.algorithm.securityLevel >= .warning {
+                        let is256 = parsedPub.algorithm.isLegacy256BitCurve
+                        let companionPrivPath = String(url.path.dropLast(4)) // strip ".pub"
+                        let isOrphaned = !fm.fileExists(atPath: companionPrivPath)
+                        let pubFP = SSHFingerprint.sha256(of: parsedPub.blob)
+                        let inVault = vaultFingerprints.contains(pubFP)
                         findings.append(RiskFinding(
                             severity: parsedPub.algorithm.securityLevel,
                             category: .weakAlgorithm,
-                            title: "弱算法公钥：\(name)（\(parsedPub.algorithm.displayName)）",
-                            detail: parsedPub.algorithm.securityReason,
-                            recommendation: "建议替换为 Ed25519 密钥并同步清理远端 authorized_keys。",
-                            targetPath: url.path
+                            title: isOrphaned
+                                ? "残余旧公钥文件：\(name)（\(parsedPub.algorithm.displayName)）"
+                                : (is256
+                                    ? "建议升级 256 位曲线公钥：\(name)（\(parsedPub.algorithm.displayName)）"
+                                    : "弱算法公钥：\(name)（\(parsedPub.algorithm.displayName)）"),
+                            detail: isOrphaned
+                                ? "对应私钥已不在 ~/.ssh/ 中\(inVault ? "（由保险库托管）" : "，且保险库已无此密钥")。KeySentry 实际使用 ~/.keysentry/pub/，此旧 .pub 文件已无用处。\(parsedPub.algorithm.securityReason)"
+                                : parsedPub.algorithm.securityReason,
+                            recommendation: isOrphaned
+                                ? "点击「清理残余公钥」直接删除这个无用的本地 .pub 文件。"
+                                : "建议替换为 ECDSA P-384（或 RSA-4096）密钥并同步更新远端 authorized_keys。",
+                            targetPath: url.path,
+                            action: isOrphaned ? .deleteOrphanedPublicKey(path: url.path) : .none
                         ))
                     }
                     continue
@@ -276,14 +291,19 @@ public enum RiskScanner {
                     ))
                 }
 
-                // Finding: weak algorithm (RSA < 2048, DSA, RSA 2048)
+                // Finding: weak or legacy 256-bit curve algorithm (RSA < 2048, DSA, RSA 2048, Ed25519, P-256)
                 if meta.algorithm.securityLevel >= .warning {
+                    let is256 = meta.algorithm.isLegacy256BitCurve
                     findings.append(RiskFinding(
                         severity: meta.algorithm.securityLevel,
                         category: .weakAlgorithm,
-                        title: "本地弱算法私钥：\(name)（\(meta.algorithm.displayName)）",
+                        title: is256
+                            ? "建议升级本地 256 位曲线私钥：\(name)（\(meta.algorithm.displayName)）"
+                            : "本地弱算法私钥：\(name)（\(meta.algorithm.displayName)）",
                         detail: meta.algorithm.securityReason,
-                        recommendation: "立即在 KeySentry 生成新的 Ed25519 密钥替换该旧密钥，并销毁本地文件。",
+                        recommendation: is256
+                            ? "建议在 KeySentry 生成新的 ECDSA P-384 密钥逐步替换，并销毁本地明文文件。"
+                            : "立即在 KeySentry 生成新的 ECDSA P-384 密钥替换该旧密钥，并销毁本地文件。",
                         targetPath: url.path
                     ))
                 }
@@ -357,12 +377,15 @@ public enum RiskScanner {
 
             for key in vaultPayload.keys {
                 if key.algorithm.securityLevel >= .warning {
+                    let is256 = key.algorithm.isLegacy256BitCurve
                     findings.append(RiskFinding(
                         severity: key.algorithm.securityLevel,
                         category: .weakAlgorithm,
-                        title: "保险库弱算法密钥：\(key.name)（\(key.algorithm.displayName)）",
+                        title: is256
+                            ? "建议升级 256 位曲线密钥：\(key.name)（\(key.algorithm.displayName)）"
+                            : "保险库弱算法密钥：\(key.name)（\(key.algorithm.displayName)）",
                         detail: key.algorithm.securityReason,
-                        recommendation: "点击「轮换为 Ed25519」生成新密钥并重新部署到关联服务器。",
+                        recommendation: "点击「轮换为 P-384」生成新密钥并部署到关联服务器后再清理旧密钥。",
                         keyID: key.id,
                         action: .rotateWeakKey(keyID: key.id)
                     ))
@@ -420,7 +443,7 @@ public enum RiskScanner {
                         category: .keyReuseOrPolicy,
                         title: "Git 专用密钥被复用于多台服务器：\(key.name)",
                         detail: "同一把 Git 密钥同时绑定了 \(boundHosts.count) 个主机配置，建议与普通 VPS 密钥隔离。",
-                        recommendation: "为 VPS 单独使用一把 Ed25519 密钥。",
+                        recommendation: "为 VPS 单独使用一把 ECDSA P-384 密钥。",
                         keyID: key.id
                     ))
                 }

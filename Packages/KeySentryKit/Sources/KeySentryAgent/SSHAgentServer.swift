@@ -359,7 +359,8 @@ public actor SSHAgentCoordinator {
             callerPath: caller.commandLine.isEmpty ? caller.executablePath : caller.commandLine,
             callerChain: detailChain,
             callerPID: caller.pid,
-            decision: decision
+            decision: decision,
+            targetHost: caller.targetHost.isEmpty ? nil : caller.targetHost
         )
         await auditHandler(entry)
     }

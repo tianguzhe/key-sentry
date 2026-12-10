@@ -45,7 +45,8 @@ struct KeySentryApp: App {
             MenuBarContentView(appState: appState)
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: menuBarIconName)
+                Image(nsImage: KeySentryMenuBarIcon.image(for: menuBarState))
+                    .accessibilityLabel(menuBarAccessibilityLabel)
                 if appState.pendingApproval != nil {
                     Text("审批")
                 }
@@ -54,17 +55,125 @@ struct KeySentryApp: App {
         .menuBarExtraStyle(.window)
     }
 
-    private var menuBarIconName: String {
+    private var menuBarState: KeySentryMenuBarIcon.State {
         if appState.pendingApproval != nil {
-            return "exclamationmark.shield.fill"
+            return .pendingApproval
         }
         if !appState.isUnlocked {
-            return "lock.shield"
+            return .locked
         }
         if appState.scanReport.criticalCount > 0 {
-            return "exclamationmark.shield"
+            return .warning
         }
-        return "checkmark.shield.fill"
+        return .unlocked
+    }
+
+    private var menuBarAccessibilityLabel: String {
+        switch menuBarState {
+        case .unlocked: return "KeySentry（已解锁）"
+        case .locked: return "KeySentry（已锁定）"
+        case .pendingApproval: return "KeySentry（等待签名审批）"
+        case .warning: return "KeySentry（存在高危风险）"
+        }
+    }
+}
+
+/// Crisp macOS template menu bar icon echoing KeySentry's SSH terminal (`>_`) + key silhouette.
+enum KeySentryMenuBarIcon {
+    enum State {
+        case unlocked
+        case locked
+        case pendingApproval
+        case warning
+    }
+
+    @MainActor
+    static func image(for state: State) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: true) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.setShouldAntialias(true)
+            ctx.setAllowsAntialiasing(true)
+            let ink = NSColor.black.cgColor
+            ctx.setStrokeColor(ink)
+            ctx.setFillColor(ink)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            // 1. Rounded terminal bezel (cut out bottom-right corner cleanly for the key/lock badge)
+            let frameRect = CGRect(x: 1.5, y: 2.0, width: 13.0, height: 11.5)
+            let framePath = CGPath(roundedRect: frameRect, cornerWidth: 2.6, cornerHeight: 2.6, transform: nil)
+            ctx.saveGState()
+            // Clip out badge cutout so the key/lock breaks across the terminal corner cleanly like the app icon
+            let cutout = CGRect(x: 9.2, y: 7.4, width: 8.8, height: 10.6)
+            let clipPath = CGMutablePath()
+            clipPath.addRect(rect)
+            clipPath.addRoundedRect(in: cutout, cornerWidth: 2.6, cornerHeight: 2.6)
+            ctx.addPath(clipPath)
+            ctx.clip(using: .evenOdd)
+
+            ctx.addPath(framePath)
+            ctx.setLineWidth(1.45)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            // 2. Iconic SSH prompt `>_` inside top-left of terminal
+            ctx.setLineWidth(1.45)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: 4.3, y: 5.1))
+            ctx.addLine(to: CGPoint(x: 6.7, y: 7.1))
+            ctx.addLine(to: CGPoint(x: 4.3, y: 9.1))
+            ctx.strokePath()
+
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: 7.5, y: 9.5))
+            ctx.addLine(to: CGPoint(x: 9.6, y: 9.5))
+            ctx.strokePath()
+
+            // 3. Bottom-right motif by state (key when active, padlock when locked, alert dot when warning)
+            switch state {
+            case .unlocked, .pendingApproval:
+                // Minimalist diagonal key matching the Dock app icon
+                let ringCenter = CGPoint(x: 14.3, y: 10.5)
+                ctx.setLineWidth(1.45)
+                ctx.addEllipse(in: CGRect(x: ringCenter.x - 2.1, y: ringCenter.y - 2.1, width: 4.2, height: 4.2))
+                ctx.strokePath()
+
+                // Key shaft going down-left + 2 crisp teeth
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: 12.7, y: 12.1))
+                ctx.addLine(to: CGPoint(x: 9.5, y: 15.3))
+                ctx.move(to: CGPoint(x: 11.5, y: 13.3))
+                ctx.addLine(to: CGPoint(x: 12.7, y: 14.5))
+                ctx.move(to: CGPoint(x: 10.3, y: 14.5))
+                ctx.addLine(to: CGPoint(x: 11.4, y: 15.6))
+                ctx.strokePath()
+
+            case .locked:
+                // Crisp small padlock at bottom-right when vault is locked
+                let shackle = CGMutablePath()
+                shackle.addArc(center: CGPoint(x: 13.6, y: 11.1), radius: 1.75, startAngle: .pi, endAngle: 0, clockwise: false)
+                ctx.addPath(shackle)
+                ctx.setLineWidth(1.35)
+                ctx.strokePath()
+
+                let body = CGRect(x: 10.8, y: 11.2, width: 5.6, height: 4.6)
+                ctx.addPath(CGPath(roundedRect: body, cornerWidth: 1.2, cornerHeight: 1.2, transform: nil))
+                ctx.fillPath()
+
+            case .warning:
+                // Exclamation badge at bottom-right when critical risks exist
+                ctx.setLineWidth(1.6)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: 13.8, y: 9.2))
+                ctx.addLine(to: CGPoint(x: 13.8, y: 12.8))
+                ctx.strokePath()
+                ctx.fillEllipse(in: CGRect(x: 12.9, y: 14.2, width: 1.8, height: 1.8))
+            }
+            return true
+        }
+        img.isTemplate = true
+        return img
     }
 }
 
