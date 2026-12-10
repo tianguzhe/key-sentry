@@ -1,0 +1,53 @@
+name: KeySentry
+options:
+  minimumXcodeGenVersion: 2.42.0
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+  deploymentTarget:
+    macOS: '14.0'
+packages:
+  KeySentryKit:
+    path: Packages/KeySentryKit
+settings:
+  base:
+    SWIFT_VERSION: '6.0'
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    PRODUCT_NAME: KeySentry
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: '-'
+    ENABLE_HARDENED_RUNTIME: NO
+targets:
+  KeySentry:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+    dependencies:
+      - package: KeySentryKit
+        product: KeySentryCore
+      - package: KeySentryKit
+        product: KeySentryAgent
+      - package: KeySentryKit
+        product: KeySentryAudit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.keysentry.mac
+        INFOPLIST_KEY_CFBundleDisplayName: KeySentry
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        INFOPLIST_KEY_NSHumanReadableCopyright: Copyright © 2026 KeySentry.
+        GENERATE_INFOPLIST_FILE: YES
+    entitlements:
+      path: Config/KeySentry.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+schemes:
+  KeySentry:
+    build:
+      targets:
+        KeySentry: all
+    run:
+      config: Debug
+    archive:
+      config: Release

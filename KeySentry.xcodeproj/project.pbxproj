@@ -1,0 +1,376 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */; };
+		3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0322732D36F496B457CEDB1 /* AppState.swift */; };
+		436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */; };
+		49C45E3C898A4224E819F1E0 /* KeySentryApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */; };
+		4A816F0F5023ABD5F6CA2916 /* MainWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */; };
+		708C6EEB71F8A19D7F23CC7D /* KeySentryCore in Frameworks */ = {isa = PBXBuildFile; productRef = 549F90CB2676E5AE1E39858C /* KeySentryCore */; };
+		8B64F82A940E7A53D785FE3F /* KeySentryAudit in Frameworks */ = {isa = PBXBuildFile; productRef = 475A5630FE4E6541F9952832 /* KeySentryAudit */; };
+		97D1F6169D269559EDE596B7 /* KeySentryAgent in Frameworks */ = {isa = PBXBuildFile; productRef = 13233C9C9AF669E6A2BC7BCD /* KeySentryAgent */; };
+		CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BA5514AD759D267933C8FC7 /* VaultGateView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		28D0287FC0E0FC9C2ADF1057 /* KeySentryKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = KeySentryKit; path = Packages/KeySentryKit; sourceTree = SOURCE_ROOT; };
+		39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWorkspaceView.swift; sourceTree = "<group>"; };
+		5BA5514AD759D267933C8FC7 /* VaultGateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultGateView.swift; sourceTree = "<group>"; };
+		67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeysAndHostsViews.swift; sourceTree = "<group>"; };
+		AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MigrationAndAuditViews.swift; sourceTree = "<group>"; };
+		B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeySentryApp.swift; sourceTree = "<group>"; };
+		C0322732D36F496B457CEDB1 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		CD036994D7803422D46D2F13 /* KeySentry.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KeySentry.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		26100EBA9F8F0CFD40937DFB /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				708C6EEB71F8A19D7F23CC7D /* KeySentryCore in Frameworks */,
+				97D1F6169D269559EDE596B7 /* KeySentryAgent in Frameworks */,
+				8B64F82A940E7A53D785FE3F /* KeySentryAudit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		493F06739CC8A1FC0EBA8BA9 = {
+			isa = PBXGroup;
+			children = (
+				5EF88E59D79BF02CBEA6ABB6 /* App */,
+				5320861AF7267E2C16D2F3AC /* Packages */,
+				8C6EDD4EC5ADB3BA0DC19425 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		5320861AF7267E2C16D2F3AC /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				28D0287FC0E0FC9C2ADF1057 /* KeySentryKit */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
+		5EF88E59D79BF02CBEA6ABB6 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				C0322732D36F496B457CEDB1 /* AppState.swift */,
+				67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */,
+				B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */,
+				39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */,
+				AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */,
+				5BA5514AD759D267933C8FC7 /* VaultGateView.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		8C6EDD4EC5ADB3BA0DC19425 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				CD036994D7803422D46D2F13 /* KeySentry.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		B30B0275226481897D53D681 /* KeySentry */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2B096FE03A89848DF157C54C /* Build configuration list for PBXNativeTarget "KeySentry" */;
+			buildPhases = (
+				7871BA78765C65D472558E20 /* Sources */,
+				26100EBA9F8F0CFD40937DFB /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KeySentry;
+			packageProductDependencies = (
+				549F90CB2676E5AE1E39858C /* KeySentryCore */,
+				13233C9C9AF669E6A2BC7BCD /* KeySentryAgent */,
+				475A5630FE4E6541F9952832 /* KeySentryAudit */,
+			);
+			productName = KeySentry;
+			productReference = CD036994D7803422D46D2F13 /* KeySentry.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		3E98814A50CFE9A2854C4640 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					B30B0275226481897D53D681 = {
+						ProvisioningStyle = Manual;
+					};
+				};
+			};
+			buildConfigurationList = A0C3065F4B4A954128F28749 /* Build configuration list for PBXProject "KeySentry" */;
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				"zh-Hans",
+			);
+			mainGroup = 493F06739CC8A1FC0EBA8BA9;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				39DB771BB21479C973CBD47E /* XCLocalSwiftPackageReference "Packages/KeySentryKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 8C6EDD4EC5ADB3BA0DC19425 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				B30B0275226481897D53D681 /* KeySentry */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		7871BA78765C65D472558E20 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */,
+				49C45E3C898A4224E819F1E0 /* KeySentryApp.swift in Sources */,
+				436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */,
+				4A816F0F5023ABD5F6CA2916 /* MainWorkspaceView.swift in Sources */,
+				3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */,
+				CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		242DE1C0AAB0AACA35769396 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Config/KeySentry.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = KeySentry;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 KeySentry.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.keysentry.mac;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		3FA150A193E87291DC537A2C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = KeySentry;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		B477041F40ABC2C2026CAEFF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Config/KeySentry.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = KeySentry;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 KeySentry.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.keysentry.mac;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		CDE9BD83D9727888E7A79FA6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = KeySentry;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		2B096FE03A89848DF157C54C /* Build configuration list for PBXNativeTarget "KeySentry" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				242DE1C0AAB0AACA35769396 /* Debug */,
+				B477041F40ABC2C2026CAEFF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A0C3065F4B4A954128F28749 /* Build configuration list for PBXProject "KeySentry" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CDE9BD83D9727888E7A79FA6 /* Debug */,
+				3FA150A193E87291DC537A2C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		39DB771BB21479C973CBD47E /* XCLocalSwiftPackageReference "Packages/KeySentryKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/KeySentryKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		13233C9C9AF669E6A2BC7BCD /* KeySentryAgent */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeySentryAgent;
+		};
+		475A5630FE4E6541F9952832 /* KeySentryAudit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeySentryAudit;
+		};
+		549F90CB2676E5AE1E39858C /* KeySentryCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeySentryCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 3E98814A50CFE9A2854C4640 /* Project object */;
+}

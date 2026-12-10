@@ -1,0 +1,742 @@
+import AppKit
+import Foundation
+import KeySentryAgent
+import KeySentryAudit
+import KeySentryCore
+import Observation
+import SwiftUI
+
+public enum SidebarSection: String, CaseIterable, Identifiable {
+    case keys
+    case hosts
+    case migration
+    case audit
+    case logs
+    case backup
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .keys: return "密钥与证书"
+        case .hosts: return "主机托管"
+        case .migration: return "零明文迁移"
+        case .audit: return "安全风险体检"
+        case .logs: return "签名审计日志"
+        case .backup: return "高强度导出与迁移"
+        }
+    }
+
+    public var icon: String {
+        switch self {
+        case .keys: return "key.fill"
+        case .hosts: return "server.rack"
+        case .migration: return "arrow.right.doc.on.clipboard"
+        case .audit: return "shield.lefthalf.filled.badge.checkmark"
+        case .logs: return "list.bullet.rectangle.portrait"
+        case .backup: return "lock.doc.fill"
+        }
+    }
+}
+
+@MainActor
+@Observable
+public final class AppState {
+    public let store = VaultStore()
+    public let agentServer = SSHAgentServer()
+
+    public var isInitialized: Bool = false
+    public var isUnlocked: Bool = false
+    public var isAgentRunning: Bool = false
+    public var isTakeoverEnabled: Bool = false
+
+    public var payload = VaultPayload()
+    public var scanReport: SecurityScanReport = RiskScanner.scan()
+    public var remoteAuditReports: [String: RemoteSSHAuditReport] = [:]
+
+    public var selectedSection: SidebarSection = .keys
+    public var selectedKeyID: UUID?
+    public var selectedHostID: UUID?
+
+    public var pendingApproval: SigningApprovalRequest?
+    public var onPendingApprovalChanged: (@MainActor (SigningApprovalRequest?) -> Void)?
+    private var approvalContinuation: CheckedContinuation<SigningApprovalOutcome, Never>?
+
+    public var statusBanner: String?
+    public var errorBanner: String?
+    public var isBusy: Bool = false
+
+    private var sleepObservers: [NSObjectProtocol] = []
+
+    public init() {
+        Task {
+            await bootstrap()
+        }
+        setupSleepObservers()
+    }
+
+    private func setupSleepObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let obs1 = nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                await self?.lockVault(reason: "系统休眠已自动锁定保险库")
+            }
+        }
+        let obs2 = nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                await self?.lockVault(reason: "屏幕休眠已自动锁定保险库")
+            }
+        }
+        sleepObservers = [obs1, obs2]
+    }
+
+    public func bootstrap() async {
+        isInitialized = await store.isInitialized
+        isTakeoverEnabled = SSHConfigManager.isTakeoverEnabled()
+        await agentServer.coordinator.setHandlers(
+            approval: { [weak self] req in
+                guard let self else { return .deny }
+                return await self.requestUserApproval(req)
+            },
+            audit: { [weak self] entry in
+                guard let self else { return }
+                await self.recordAudit(entry)
+            }
+        )
+        do {
+            try agentServer.start()
+            isAgentRunning = agentServer.isRunning
+        } catch {
+            errorBanner = "本地 SSH Agent 启动失败：\(error.localizedDescription)"
+        }
+        refreshScan()
+    }
+
+    // MARK: - Vault Lifecycle
+
+    public func createVault(masterPassword: String) async {
+        clearBanners()
+        guard masterPassword.count >= 8 else {
+            errorBanner = "主密码长度至少需要 8 位"
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let created = try await store.createNew(masterPassword: masterPassword)
+            payload = created
+            isInitialized = true
+            isUnlocked = true
+            await syncAgentState()
+            refreshScan()
+            statusBanner = "保险库已创建（Argon2id + AES-256-GCM），可以开始零明文迁移"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func unlockVault(masterPassword: String) async {
+        clearBanners()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let opened = try await store.unlock(masterPassword: masterPassword)
+            payload = opened
+            isUnlocked = true
+            await syncAgentState()
+            refreshScan()
+            if selectedKeyID == nil { selectedKeyID = payload.keys.first?.id }
+            if selectedHostID == nil { selectedHostID = payload.hosts.first?.id }
+            statusBanner = "已解锁保险库，共托管 \(payload.keys.count) 把密钥"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func restoreVault(from url: URL, exportPassword: String, newMasterPassword: String) async {
+        clearBanners()
+        guard newMasterPassword.count >= 8 else {
+            errorBanner = "新主密码长度至少需要 8 位"
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let restored = try await store.restoreNewVault(
+                from: url,
+                exportPassword: exportPassword,
+                newMasterPassword: newMasterPassword
+            )
+            payload = restored
+            isInitialized = true
+            isUnlocked = true
+            await syncAgentState()
+            refreshScan()
+            statusBanner = "已从加密迁移包恢复 \(restored.keys.count) 把密钥和 \(restored.hosts.count) 个主机配置"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func lockVault(reason: String? = nil) async {
+        resolvePendingApproval(.deny)
+        await store.lock()
+        await agentServer.coordinator.updateKeys([], unlocked: false)
+        payload = VaultPayload()
+        isUnlocked = false
+        selectedKeyID = nil
+        selectedHostID = nil
+        if let reason { statusBanner = reason }
+    }
+
+    private func syncAgentState() async {
+        await agentServer.coordinator.updateKeys(payload.keys, unlocked: isUnlocked)
+        if isUnlocked && isTakeoverEnabled {
+            try? SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+        }
+    }
+
+    // MARK: - Signing Approval & Audit
+
+    private func requestUserApproval(_ req: SigningApprovalRequest) async -> SigningApprovalOutcome {
+        // Deny any stale request
+        if let existing = approvalContinuation {
+            approvalContinuation = nil
+            existing.resume(returning: .deny)
+        }
+        return await withCheckedContinuation { continuation in
+            self.pendingApproval = req
+            self.approvalContinuation = continuation
+            self.onPendingApprovalChanged?(req)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    public func resolvePendingApproval(_ outcome: SigningApprovalOutcome) {
+        let cont = approvalContinuation
+        approvalContinuation = nil
+        pendingApproval = nil
+        onPendingApprovalChanged?(nil)
+        cont?.resume(returning: outcome)
+    }
+
+    private func recordAudit(_ entry: SigningAuditEntry) async {
+        guard isUnlocked else { return }
+        do {
+            payload = try await store.update { p in
+                p.auditLog.insert(entry, at: 0)
+                if p.auditLog.count > 300 {
+                    p.auditLog = Array(p.auditLog.prefix(300))
+                }
+                if let kid = entry.keyID,
+                   entry.decision == .approvedOnce || entry.decision == .approvedCached || entry.decision == .approvedAuto,
+                   let idx = p.keys.firstIndex(where: { $0.id == kid }) {
+                    p.keys[idx].lastUsedAt = entry.timestamp
+                }
+            }
+        } catch {
+            // Non-fatal
+        }
+    }
+
+    // MARK: - Key CRUD & Certificates
+
+    public func generateKey(
+        name: String,
+        kind: String,
+        category: KeyCategory,
+        comment: String,
+        policy: ApprovalPolicy
+    ) async {
+        clearBanners()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let material: ParsedPrivateKeyMaterial
+            switch kind {
+            case "ecdsa": material = try OpenSSHKeyCodec.generateECDSAP256(comment: comment)
+            case "rsa4096": material = try OpenSSHKeyCodec.generateRSA(bits: 4096, comment: comment)
+            default: material = try OpenSSHKeyCodec.generateEd25519(comment: comment)
+            }
+            let key = ManagedSSHKey(
+                name: name.isEmpty ? "新建 \(material.algorithm.displayName)" : name,
+                comment: comment,
+                category: category,
+                algorithm: material.algorithm,
+                fingerprintSHA256: material.fingerprintSHA256,
+                publicKeyLine: material.publicKeyLine,
+                publicKeyBlob: material.publicKeyBlob,
+                privateKeyOpenSSH: material.normalizedOpenSSHPEM,
+                approvalPolicy: policy
+            )
+            payload = try await store.update { $0.keys.insert(key, at: 0) }
+            selectedKeyID = key.id
+            await syncAgentState()
+            refreshScan()
+            statusBanner = "已生成 \(key.algorithm.displayName) 密钥「\(key.name)」并加密存入保险库"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func importPrivateKeyFile(
+        url: URL,
+        passphrase: String?,
+        name: String,
+        category: KeyCategory,
+        policy: ApprovalPolicy
+    ) async throws -> ManagedSSHKey {
+        let data = try Data(contentsOf: url)
+        let material = try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase)
+
+        var certInfo: CertificateInfo?
+        let companionCert = URL(fileURLWithPath: url.path + "-cert.pub")
+        if FileManager.default.fileExists(atPath: companionCert.path),
+           let certText = try? String(contentsOf: companionCert, encoding: .utf8),
+           let parsedCert = try? OpenSSHKeyCodec.parseCertificateLine(certText),
+           parsedCert.innerPublicKeyBlob == material.publicKeyBlob {
+            certInfo = parsedCert.info
+        }
+
+        if let existing = payload.keys.first(where: { $0.fingerprintSHA256 == material.fingerprintSHA256 }) {
+            return existing
+        }
+
+        let key = ManagedSSHKey(
+            name: name.isEmpty ? url.lastPathComponent : name,
+            comment: material.comment,
+            category: category,
+            algorithm: material.algorithm,
+            fingerprintSHA256: material.fingerprintSHA256,
+            publicKeyLine: material.publicKeyLine,
+            publicKeyBlob: material.publicKeyBlob,
+            privateKeyOpenSSH: material.normalizedOpenSSHPEM,
+            certificate: certInfo,
+            approvalPolicy: policy,
+            sourcePath: url.path
+        )
+        payload = try await store.update { $0.keys.insert(key, at: 0) }
+        selectedKeyID = key.id
+        await syncAgentState()
+        refreshScan()
+        return key
+    }
+
+    public func attachCertificate(to keyID: UUID, certText: String) async {
+        clearBanners()
+        do {
+            let parsed = try OpenSSHKeyCodec.parseCertificateLine(certText)
+            guard let target = payload.keys.first(where: { $0.id == keyID }) else { return }
+            guard parsed.innerPublicKeyBlob == target.publicKeyBlob else {
+                throw SSHKeyCodecError.certificateMismatch
+            }
+            payload = try await store.update { p in
+                if let idx = p.keys.firstIndex(where: { $0.id == keyID }) {
+                    p.keys[idx].certificate = parsed.info
+                    p.keys[idx].updatedAt = Date()
+                }
+            }
+            await syncAgentState()
+            refreshScan()
+            statusBanner = "已关联 OpenSSH CA 证书（Key ID：\(parsed.info.keyID)）"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func updateKey(_ updated: ManagedSSHKey) async {
+        clearBanners()
+        do {
+            payload = try await store.update { p in
+                if let idx = p.keys.firstIndex(where: { $0.id == updated.id }) {
+                    var copy = updated
+                    copy.updatedAt = Date()
+                    p.keys[idx] = copy
+                }
+            }
+            await syncAgentState()
+            refreshScan()
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func deleteKey(_ keyID: UUID) async {
+        clearBanners()
+        do {
+            payload = try await store.update { p in
+                p.keys.removeAll { $0.id == keyID }
+                for i in p.hosts.indices where p.hosts[i].keyID == keyID {
+                    p.hosts[i].keyID = nil
+                }
+            }
+            if selectedKeyID == keyID { selectedKeyID = payload.keys.first?.id }
+            await syncAgentState()
+            refreshScan()
+            statusBanner = "已从保险库删除密钥"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func rotateWeakKeyToEd25519(_ keyID: UUID) async {
+        clearBanners()
+        guard let oldKey = payload.keys.first(where: { $0.id == keyID }) else { return }
+        do {
+            let comment = oldKey.comment.isEmpty ? "\(oldKey.name)-ed25519" : oldKey.comment
+            let ed = try OpenSSHKeyCodec.generateEd25519(comment: comment)
+            let newKey = ManagedSSHKey(
+                name: "\(oldKey.name) (Ed25519)",
+                comment: comment,
+                category: oldKey.category,
+                tags: oldKey.tags,
+                notes: "由弱密钥 \(oldKey.name)（\(oldKey.algorithm.displayName)）轮换生成。请将新公钥部署到关联服务器后再删除旧密钥。",
+                algorithm: ed.algorithm,
+                fingerprintSHA256: ed.fingerprintSHA256,
+                publicKeyLine: ed.publicKeyLine,
+                publicKeyBlob: ed.publicKeyBlob,
+                privateKeyOpenSSH: ed.normalizedOpenSSHPEM,
+                approvalPolicy: oldKey.approvalPolicy
+            )
+            payload = try await store.update { p in
+                p.keys.insert(newKey, at: 0)
+            }
+            selectedKeyID = newKey.id
+            await syncAgentState()
+            refreshScan()
+            statusBanner = "已生成替代密钥「\(newKey.name)」，请先一键部署到对应服务器再清理旧密钥"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    // MARK: - Host & SSH Config Takeover
+
+    public func upsertHost(_ host: ManagedHost) async {
+        clearBanners()
+        do {
+            payload = try await store.update { p in
+                if let idx = p.hosts.firstIndex(where: { $0.id == host.id }) {
+                    p.hosts[idx] = host
+                } else {
+                    p.hosts.append(host)
+                }
+            }
+            selectedHostID = host.id
+            await syncAgentState()
+            statusBanner = "已保存主机「\(host.alias)」配置"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func deleteHost(_ hostID: UUID) async {
+        clearBanners()
+        do {
+            payload = try await store.update { $0.hosts.removeAll { $0.id == hostID } }
+            if selectedHostID == hostID { selectedHostID = payload.hosts.first?.id }
+            await syncAgentState()
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func toggleTakeover(_ enable: Bool) {
+        clearBanners()
+        do {
+            if enable {
+                try SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+                isTakeoverEnabled = true
+                statusBanner = "已启用无侵入 SSH 接管（~/.ssh/config.d/keysentry.conf），所有私钥仅存于保险库"
+            } else {
+                try SSHConfigManager.disableTakeover()
+                isTakeoverEnabled = false
+                statusBanner = "已停用 KeySentry 的 SSH 接管配置（原有 ~/.ssh/config 未受影响）"
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    // MARK: - Risk Scanner & Remediation
+
+    public func refreshScan() {
+        scanReport = RiskScanner.scan(vaultPayload: isUnlocked ? payload : nil)
+        isTakeoverEnabled = SSHConfigManager.isTakeoverEnabled()
+    }
+
+    public func remediate(_ finding: RiskFinding) async {
+        clearBanners()
+        do {
+            switch finding.action {
+            case .fixPermissions(let path, let mode):
+                try RiskScanner.fixPermissions(path: path, mode: mode)
+                refreshScan()
+                statusBanner = "已将 \(URL(fileURLWithPath: path).lastPathComponent) 权限修复为 \(String(format: "%04o", mode))"
+            case .migrateToVault:
+                selectedSection = .migration
+            case .shredPlaintextFile(let path):
+                try OpenSSHKeyCodec.secureDeleteFile(at: URL(fileURLWithPath: path))
+                refreshScan()
+                statusBanner = "已安全覆写并销毁本地明文私钥：\(URL(fileURLWithPath: path).lastPathComponent)"
+            case .rotateWeakKey(let keyID):
+                await rotateWeakKeyToEd25519(keyID)
+                selectedSection = .keys
+            case .tightenApprovalPolicy(let keyID):
+                if var key = payload.keys.first(where: { $0.id == keyID }) {
+                    key.approvalPolicy = .alwaysAsk
+                    await updateKey(key)
+                    statusBanner = "已将「\(key.name)」收紧为「每次弹窗确认」"
+                }
+            case .none:
+                break
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    // MARK: - Zero-Plaintext Migration Wizard Actions
+
+    public func migrateLocalSelection(
+        keys: [DiscoveredLocalKey],
+        customNames: [String: String] = [:],
+        passphrases: [String: String],
+        importHosts: Bool
+    ) async -> (migrated: Int, failed: [String]) {
+        clearBanners()
+        var migratedCount = 0
+        var failures: [String] = []
+        var pathToKeyID: [String: UUID] = [:]
+
+        for item in keys {
+            do {
+                let pass = passphrases[item.fileURL.path]
+                let customName = (customNames[item.fileURL.path] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let finalName = customName.isEmpty ? item.fileName : customName
+                let lower = "\(finalName) \(item.metadata.comment)".lowercased()
+                let cat: KeyCategory = lower.contains("git") ? .git : (lower.contains("work") || lower.contains("prod") ? .work : .vps)
+                let policy: ApprovalPolicy = cat.isHighValue ? .alwaysAsk : .approveForMinutes(5)
+                let imported = try await importPrivateKeyFile(
+                    url: item.fileURL,
+                    passphrase: (pass?.isEmpty == false) ? pass : nil,
+                    name: finalName,
+                    category: cat,
+                    policy: policy
+                )
+                pathToKeyID[item.fileURL.path] = imported.id
+                migratedCount += 1
+            } catch {
+                failures.append("\(item.fileName)：\(error.localizedDescription)")
+            }
+        }
+
+        if importHosts {
+            let parsedHosts = SSHConfigManager.parseExistingHosts()
+            for parsed in parsedHosts {
+                if payload.hosts.contains(where: { $0.alias == parsed.alias }) { continue }
+                let boundKeyID = parsed.identityFile.flatMap { pathToKeyID[$0] }
+                    ?? payload.keys.first(where: { $0.sourcePath == parsed.identityFile })?.id
+                let newHost = ManagedHost(
+                    alias: parsed.alias,
+                    hostName: parsed.hostName,
+                    user: parsed.user,
+                    port: parsed.port,
+                    keyID: boundKeyID,
+                    serverAliveInterval: parsed.serverAliveInterval,
+                    serverAliveCountMax: parsed.serverAliveCountMax
+                )
+                await upsertHost(newHost)
+            }
+        }
+
+        // Automatically enable non-intrusive config.d takeover
+        try? SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+        isTakeoverEnabled = SSHConfigManager.isTakeoverEnabled()
+        refreshScan()
+
+        if failures.isEmpty {
+            statusBanner = "已迁入 \(migratedCount) 把私钥并启用 Agent 接管，请先验证连通再销毁本地明文"
+        } else {
+            errorBanner = "部分私钥迁移失败：" + failures.joined(separator: "；")
+        }
+        return (migratedCount, failures)
+    }
+
+    public func shredMigratedLocalFiles(_ keys: [DiscoveredLocalKey]) {
+        clearBanners()
+        var deleted = 0
+        var errors: [String] = []
+        for item in keys where item.alreadyInVault {
+            do {
+                try OpenSSHKeyCodec.secureDeleteFile(at: item.fileURL)
+                deleted += 1
+            } catch {
+                errors.append("\(item.fileName)：\(error.localizedDescription)")
+            }
+        }
+        refreshScan()
+        if errors.isEmpty {
+            statusBanner = "已安全覆写并销毁 \(deleted) 个本地明文私钥文件！当前 ~/.ssh/ 残余私钥：\(scanReport.localPrivateKeys.count)"
+        } else {
+            errorBanner = errors.joined(separator: "；")
+        }
+    }
+
+    // MARK: - Remote Deploy & Audit
+
+    public func deployPublicKey(
+        key: ManagedSSHKey,
+        user: String,
+        host: String,
+        port: Int,
+        saveAlias: String?
+    ) async {
+        clearBanners()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let msg = try await RemoteSSHTools.deployPublicKey(
+                publicKeyLine: key.publicKeyLine,
+                user: user,
+                host: host,
+                port: port
+            )
+            if let alias = saveAlias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+                let newHost = ManagedHost(alias: alias, hostName: host, user: user, port: port, keyID: key.id)
+                await upsertHost(newHost)
+            }
+            statusBanner = "\(msg)（\(user)@\(host):\(port)）"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func verifyHost(_ host: ManagedHost) async {
+        clearBanners()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let remoteHostname = try await RemoteSSHTools.verifyHostConnectivity(alias: host.alias)
+            statusBanner = "验证通过：通过 KeySentry Agent 成功连接 \(host.alias)（远端主机名：\(remoteHostname)）"
+        } catch {
+            errorBanner = "连通验证失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func testKeyConnectivity(
+        key: ManagedSSHKey?,
+        user: String,
+        host: String,
+        port: Int,
+        isGitService: Bool
+    ) async -> SSHConnectivityResult {
+        clearBanners()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let result: SSHConnectivityResult
+            if let key {
+                result = try await RemoteSSHTools.testKeyAuthentication(
+                    key: key,
+                    user: user,
+                    host: host,
+                    port: port,
+                    isGitService: isGitService
+                )
+            } else {
+                result = try await RemoteSSHTools.autoMatchKeyAuthentication(
+                    keys: payload.keys,
+                    user: user,
+                    host: host,
+                    port: port,
+                    isGitService: isGitService
+                )
+            }
+            if result.succeeded {
+                statusBanner = result.summary
+            } else {
+                errorBanner = "\(result.summary)：\(result.rawOutput)"
+            }
+            return result
+        } catch {
+            let fail = SSHConnectivityResult(
+                succeeded: false,
+                target: "\(user)@\(host):\(port)",
+                keyName: key?.name ?? "自动匹配",
+                summary: "测试执行失败",
+                rawOutput: error.localizedDescription
+            )
+            errorBanner = error.localizedDescription
+            return fail
+        }
+    }
+
+    public func auditRemoteHost(_ host: ManagedHost) async {
+        clearBanners()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let report = try await RemoteSSHTools.auditRemoteSSHD(hostAlias: host.alias)
+            remoteAuditReports[host.alias] = report
+            statusBanner = "已完成 \(host.alias) 远端 sshd 巡检，发现 \(report.findings.count) 项建议"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    // MARK: - Dual-Mode High-Strength Export & Import
+
+    public func exportEncryptedVault(to url: URL, password: String) async {
+        clearBanners()
+        guard password.count >= 8 else {
+            errorBanner = "导出密码至少需要 8 位"
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            try await store.exportEncryptedBundle(to: url, exportPassword: password)
+            statusBanner = "已导出高强度全库加密迁移包：\(url.lastPathComponent)"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func importEncryptedVault(from url: URL, password: String) async {
+        clearBanners()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let res = try await store.importEncryptedBundle(from: url, exportPassword: password)
+            payload = try await store.currentPayload()
+            await syncAgentState()
+            refreshScan()
+            statusBanner = "已合并导入 \(res.addedKeys) 把新密钥与 \(res.addedHosts) 个新主机"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func exportHighStrengthOpenSSHKey(key: ManagedSSHKey, to url: URL, passphrase: String) async {
+        clearBanners()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let encrypted = try OpenSSHKeyCodec.exportHighStrengthOpenSSHPrivateKey(
+                unencryptedOpenSSHPEM: key.privateKeyOpenSSH,
+                passphrase: passphrase,
+                bcryptRounds: 100
+            )
+            FileManager.default.createFile(atPath: url.path, contents: encrypted, attributes: [.posixPermissions: 0o600])
+            statusBanner = "已导出高强度 OpenSSH 私钥（bcrypt 100 轮 + AES-256-GCM）：\(url.lastPathComponent)"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func clearBanners() {
+        statusBanner = nil
+        errorBanner = nil
+    }
+}

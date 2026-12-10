@@ -1,0 +1,268 @@
+import Darwin
+import Foundation
+import KeySentryCore
+
+public struct AgentCallerInfo: Sendable, Equatable {
+    public var pid: Int32
+    public var processName: String
+    public var executablePath: String
+    public var parentChain: [String]
+    public var commandLine: String
+    public var intentSummary: String
+    public var targetHost: String
+    public var targetDetail: String
+
+    public var chainDescription: String {
+        parentChain.isEmpty ? processName : parentChain.joined(separator: " ← ")
+    }
+
+    public init(
+        pid: Int32,
+        processName: String,
+        executablePath: String,
+        parentChain: [String],
+        commandLine: String = "",
+        intentSummary: String = "SSH 签名请求",
+        targetHost: String = "",
+        targetDetail: String = ""
+    ) {
+        self.pid = pid
+        self.processName = processName
+        self.executablePath = executablePath
+        self.parentChain = parentChain
+        self.commandLine = commandLine
+        self.intentSummary = intentSummary
+        self.targetHost = targetHost
+        self.targetDetail = targetDetail
+    }
+}
+
+public enum ProcessInspector {
+    public static func inspect(socketFD: Int32) -> AgentCallerInfo {
+        var pid: pid_t = 0
+        var len = socklen_t(MemoryLayout<pid_t>.size)
+        let rc = getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERPID, &pid, &len)
+        guard rc == 0, pid > 0 else {
+            return AgentCallerInfo(
+                pid: -1,
+                processName: "未知进程",
+                executablePath: "",
+                parentChain: ["未知进程"]
+            )
+        }
+        return inspect(pid: pid)
+    }
+
+    public static func inspect(pid: Int32) -> AgentCallerInfo {
+        let path = executablePath(for: pid)
+        let name = path.isEmpty ? processNameFallback(for: pid) : URL(fileURLWithPath: path).lastPathComponent
+        let argv = processArguments(for: pid)
+
+        var chain: [String] = [name]
+        var cursor = parentPID(of: pid)
+        var hops = 0
+        while cursor > 1 && hops < 4 {
+            let pPath = executablePath(for: cursor)
+            let pName = pPath.isEmpty ? processNameFallback(for: cursor) : URL(fileURLWithPath: pPath).lastPathComponent
+            if !pName.isEmpty {
+                chain.append(pName)
+            }
+            let next = parentPID(of: cursor)
+            if next == cursor { break }
+            cursor = next
+            hops += 1
+        }
+
+        let parsed = parseSSHIntent(argv: argv, parentChain: chain)
+        return AgentCallerInfo(
+            pid: pid,
+            processName: name.isEmpty ? "PID \(pid)" : name,
+            executablePath: path,
+            parentChain: chain,
+            commandLine: argv.joined(separator: " "),
+            intentSummary: parsed.intentSummary,
+            targetHost: parsed.targetHost,
+            targetDetail: parsed.targetDetail
+        )
+    }
+
+    /// Parses ssh argv & parent chain into human-readable intent (git push / git pull / VPS login / SCP / test).
+    public static func parseSSHIntent(
+        argv: [String],
+        parentChain: [String]
+    ) -> (intentSummary: String, targetHost: String, targetDetail: String) {
+        guard !argv.isEmpty else {
+            return ("SSH 签名请求", "", "")
+        }
+
+        // Options in OpenSSH that take a separate argument
+        let optsWithArg: Set<String> = [
+            "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J",
+            "-L", "-l", "-m", "-O", "-o", "-P", "-p", "-Q", "-R", "-S", "-W", "-w",
+        ]
+
+        var loginUserFromFlag: String?
+        var portFromFlag: String?
+        var hasNoTTYFlag = false
+        var positional: [String] = []
+
+        var i = 1
+        while i < argv.count {
+            let arg = argv[i]
+            if arg == "--" {
+                positional.append(contentsOf: argv[(i + 1)...])
+                break
+            } else if arg == "-l", i + 1 < argv.count {
+                loginUserFromFlag = argv[i + 1]
+                i += 2
+                continue
+            } else if arg == "-p", i + 1 < argv.count {
+                portFromFlag = argv[i + 1]
+                i += 2
+                continue
+            } else if optsWithArg.contains(arg) {
+                i += 2
+                continue
+            } else if arg.hasPrefix("-") {
+                if arg.contains("T") { hasNoTTYFlag = true }
+                i += 1
+                continue
+            } else {
+                positional.append(arg)
+                i += 1
+            }
+        }
+
+        var targetHost = positional.first ?? ""
+        if let u = loginUserFromFlag, !targetHost.isEmpty, !targetHost.contains("@") {
+            targetHost = "\(u)@\(targetHost)"
+        }
+        if let p = portFromFlag, p != "22", !targetHost.isEmpty {
+            targetHost += ":\(p)"
+        }
+
+        let remoteCmd = positional.count > 1 ? positional.dropFirst().joined(separator: " ") : ""
+        let lowerCmd = remoteCmd.lowercased()
+        let lowerChain = parentChain.map { $0.lowercased() }
+
+        // 1. Git Push (git-receive-pack)
+        if lowerCmd.contains("git-receive-pack") {
+            let repo = extractGitRepo(from: remoteCmd, command: "git-receive-pack")
+            return ("⬆️ 推送代码 (git push)", targetHost, repo.isEmpty ? remoteCmd : "仓库：\(repo)")
+        }
+
+        // 2. Git Pull / Fetch / Clone (git-upload-pack)
+        if lowerCmd.contains("git-upload-pack") {
+            let repo = extractGitRepo(from: remoteCmd, command: "git-upload-pack")
+            return ("⬇️ 拉取代码 (git pull / fetch)", targetHost, repo.isEmpty ? remoteCmd : "仓库：\(repo)")
+        }
+
+        // 3. File Transfer (scp / sftp / rsync)
+        if lowerChain.contains(where: { $0.contains("scp") || $0.contains("sftp") || $0.contains("rsync") })
+            || lowerCmd.contains("sftp")
+            || lowerCmd.contains("scp ")
+            || lowerCmd.contains("rsync ") {
+            return ("📁 文件传输 (SCP / SFTP / rsync)", targetHost, remoteCmd)
+        }
+
+        // 4. Git connectivity test (ssh -T git@...)
+        if hasNoTTYFlag && remoteCmd.isEmpty && (targetHost.lowercased().hasPrefix("git@") || lowerChain.contains("git")) {
+            return ("🔍 Git SSH 连通测试", targetHost, "")
+        }
+
+        // 5. Generic git parent without explicit pack command
+        if lowerChain.contains("git") {
+            return ("🌿 Git SSH 操作", targetHost, remoteCmd)
+        }
+
+        // 6. VPS / Server SSH login or remote command
+        if !remoteCmd.isEmpty {
+            return ("🖥️ 连接服务器并执行命令 (SSH)", targetHost, remoteCmd)
+        }
+        return ("🖥️ 连接服务器 (SSH 登录)", targetHost, "")
+    }
+
+    /// Parses the login username embedded inside RFC 4252 userauth publickey `dataToSign` blob.
+    public static func extractSSHAuthUsername(from dataToSign: Data) -> String? {
+        var r = SSHWireReader(dataToSign)
+        guard (try? r.readData()) != nil, // session_id
+              let msgType = try? r.readByte(),
+              msgType == 50, // SSH_MSG_USERAUTH_REQUEST
+              let username = try? r.readString(),
+              let service = try? r.readString(),
+              service == "ssh-connection" else {
+            return nil
+        }
+        return username
+    }
+
+    private static func extractGitRepo(from remoteCmd: String, command: String) -> String {
+        guard let range = remoteCmd.range(of: command, options: .caseInsensitive) else { return "" }
+        return remoteCmd[range.upperBound...]
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"")))
+    }
+
+    /// Reads full argv array of a local process via Darwin `KERN_PROCARGS2` sysctl.
+    private static func processArguments(for pid: Int32) -> [String] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: Int = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return []
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return []
+        }
+
+        let argc: Int32 = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        guard argc > 0, argc < 256 else { return [] }
+
+        var idx = MemoryLayout<Int32>.size
+        // Skip exec_path (NUL-terminated)
+        while idx < size && buffer[idx] != 0 { idx += 1 }
+        // Skip trailing NUL padding after exec_path
+        while idx < size && buffer[idx] == 0 { idx += 1 }
+
+        var args: [String] = []
+        args.reserveCapacity(Int(argc))
+        while idx < size && args.count < Int(argc) {
+            let start = idx
+            while idx < size && buffer[idx] != 0 { idx += 1 }
+            let slice = buffer[start..<idx]
+            if let str = String(bytes: slice, encoding: .utf8) {
+                args.append(str)
+            }
+            idx += 1
+        }
+        return args
+    }
+
+    private static func executablePath(for pid: Int32) -> String {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let ret = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard ret > 0 else { return "" }
+        let bytes = buffer.prefix(Int(ret)).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func parentPID(of pid: Int32) -> Int32 {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard ret == size else { return 0 }
+        return Int32(info.pbi_ppid)
+    }
+
+    private static func processNameFallback(for pid: Int32) -> String {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard ret == size else { return "PID \(pid)" }
+        let name = withUnsafePointer(to: info.pbi_comm) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) { cstr in
+                String(cString: cstr)
+            }
+        }
+        return name.isEmpty ? "PID \(pid)" : name
+    }
+}
