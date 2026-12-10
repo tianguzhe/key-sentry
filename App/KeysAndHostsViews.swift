@@ -12,6 +12,7 @@ struct KeysWorkspaceView: View {
     @State private var showImportSheet = false
     @State private var editingKey: ManagedSSHKey?
     @State private var keyPendingDeletion: ManagedSSHKey?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var filteredKeys: [ManagedSSHKey] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -25,8 +26,12 @@ struct KeysWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: "密钥与证书", subtitle: "\(appState.payload.keys.count) 把密钥 · \(appState.payload.keys.count(where: { $0.certificate != nil })) 份关联证书", icon: SidebarSection.keys.icon) {
+            WorkspacePageHeader(title: "密钥与证书", subtitle: "\(appState.payload.keys.count) 把密钥 · \(appState.payload.keys.count(where: { $0.certificate != nil })) 份关联证书") {
                 HStack(spacing: 8) {
+                    if !appState.payload.keys.isEmpty {
+                        WorkspaceSearchField(prompt: "搜索名称、指纹或标签", query: $searchText)
+                            .frame(width: 220)
+                    }
                     Button { showImportSheet = true } label: {
                         Label("导入私钥", systemImage: "square.and.arrow.down")
                     }
@@ -40,44 +45,32 @@ struct KeysWorkspaceView: View {
                 }
             }
 
-            Group {
-                if appState.payload.keys.isEmpty {
-                    WorkspaceEmptyState(title: "保险库里还没有密钥",
-                                        detail: "可以生成新的 SSH 密钥，也可以从本机迁入现有密钥。",
-                                        icon: "key") {
-                        Button {
-                            appState.selectedSection = .migration
-                        } label: {
-                            Label("迁移本机密钥", systemImage: "arrow.right")
-                        }
-                        .buttonStyle(WorkspaceButtonStyle())
+            if appState.payload.keys.isEmpty {
+                WorkspaceEmptyState(title: "钥匙柜还是空的",
+                                    detail: "可以生成新的 SSH 密钥，也可以把本机 ~/.ssh 里的私钥迁进来。",
+                                    icon: "key") {
+                    Button {
+                        appState.selectedSection = .migration
+                    } label: {
+                        Label("迁移本机密钥", systemImage: "arrow.right")
                     }
-                } else {
-                    HSplitView {
-                        keyList
-                            .frame(minWidth: 220, idealWidth: 244, maxWidth: 292)
-
-                        Group {
-                            if let key = filteredKeys.first(where: { $0.id == appState.selectedKeyID }) {
-                                KeyDetailInspector(appState: appState, key: key)
-                                    .id(key.id)
-                            } else if !filteredKeys.isEmpty {
-                                WorkspaceEmptyState(title: "选择一把密钥", detail: "查看公钥、证书和签名审批策略。", icon: "key.viewfinder") {}
-                            }
-                        }
-                        .frame(minWidth: 510, maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.ksSurface)
+                    .buttonStyle(WorkspaceButtonStyle())
+                }
+            } else {
+                HStack(spacing: 0) {
+                    keyGrid
+                    if let key = appState.payload.keys.first(where: { $0.id == appState.selectedKeyID }) {
+                        keyDrawer(key)
+                            .transition(.move(edge: .trailing))
                     }
                 }
+                .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: appState.selectedKeyID)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .workspaceSurface(cornerRadius: 10)
-            .padding(.horizontal, WorkspaceMetrics.pageInset)
-            .padding(.bottom, WorkspaceMetrics.pageBottomInset)
         }
-        .onChange(of: filteredKeys.map(\.id), initial: true) { _, ids in
-            if !ids.contains(where: { $0 == appState.selectedKeyID }) {
-                appState.selectedKeyID = ids.first
+        .onChange(of: filteredKeys.map(\.id)) { _, ids in
+            // Close the drawer when its key is filtered out or deleted; never auto-open one.
+            if let selected = appState.selectedKeyID, !ids.contains(selected) {
+                appState.selectedKeyID = nil
             }
         }
         .sheet(isPresented: $showGenerateSheet) {
@@ -107,32 +100,71 @@ struct KeysWorkspaceView: View {
         }
     }
 
-    private var keyList: some View {
-        VStack(spacing: 0) {
-            WorkspaceSearchField(prompt: "搜索密钥、指纹或标签", query: $searchText)
-                .padding(10)
-            Rectangle().fill(Color.ksLine).frame(height: 1)
+    private var keyGrid: some View {
+        ScrollView {
             if filteredKeys.isEmpty {
                 WorkspaceEmptyState(title: "没有匹配的密钥", detail: "试试名称、用途、标签或部分指纹。", icon: "magnifyingglass") {}
+                    .padding(.top, 60)
             } else {
-                WorkspaceRecordList(records: filteredKeys, selection: $appState.selectedKeyID) { key, selected, select in
-                    Button(action: select) {
-                        WorkspaceRecordRow(title: key.name,
-                                           detail: keyListDetail(for: key),
-                                           icon: key.certificate == nil ? "key" : "checkmark.seal",
-                                           selected: selected, warning: key.effectiveRisk >= .warning)
-                    }
-                    .accessibilityAddTraits(selected ? [.isSelected] : [])
-                    .contextMenu {
-                        Button("编辑密钥信息…") { editingKey = key }
-                        Button("复制公钥") { copyPublicKey(key, in: appState) }
-                        Divider()
-                        Button("删除", role: .destructive) { keyPendingDeletion = key }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 214), spacing: 14)], spacing: 14) {
+                    ForEach(filteredKeys) { key in
+                        let selected = appState.selectedKeyID == key.id
+                        Button {
+                            appState.selectedKeyID = selected ? nil : key.id
+                        } label: {
+                            KeyTagCard(key: key, detail: keyListDetail(for: key), selected: selected)
+                        }
+                        .buttonStyle(KeyTagButtonStyle(selected: selected))
+                        .accessibilityAddTraits(selected ? [.isSelected] : [])
+                        .accessibilityHint(selected ? "关闭详情" : "打开详情")
+                        .contextMenu {
+                            Button("编辑密钥信息…") { editingKey = key }
+                            Button("复制公钥") { copyPublicKey(key, in: appState) }
+                            Divider()
+                            Button("删除", role: .destructive) { keyPendingDeletion = key }
+                        }
                     }
                 }
+                .padding(.horizontal, WorkspaceMetrics.pageInset)
+                .padding(.top, 4)
+                .padding(.bottom, WorkspaceMetrics.pageBottomInset)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func keyDrawer(_ key: ManagedSSHKey) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("密钥详情")
+                    .font(.ksLabel)
+                    .foregroundStyle(Color.ksMuted)
+                Spacer()
+                Button {
+                    appState.selectedKeyID = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(WorkspaceSelectionStyle(selected: false))
+                .foregroundStyle(Color.ksMuted)
+                .keyboardShortcut(.cancelAction)
+                .help("关闭详情（Esc）")
+                .accessibilityLabel("关闭详情")
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+            Rectangle().fill(Color.ksLine).frame(height: 1)
+            KeyDetailInspector(appState: appState, key: key)
+                .id(key.id)
+        }
+        .frame(width: 500)
+        .frame(maxHeight: .infinity)
         .background(Color.ksSurface)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(Color.ksLine).frame(width: 1).allowsHitTesting(false)
+        }
     }
 
     private func keyListDetail(for key: ManagedSSHKey) -> String {
@@ -150,6 +182,88 @@ struct KeysWorkspaceView: View {
             return "\(key.algorithm.displayName) · \(boundCount) 台主机"
         }
         return "\(key.algorithm.displayName) · \(key.category.label)"
+    }
+}
+
+/// One key in the cabinet grid: a dark band carrying the key's fingerprint-derived bitting, then its label.
+private struct KeyTagCard: View {
+    let key: ManagedSSHKey
+    let detail: String
+    let selected: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .topTrailing) {
+                KeyBitting(fingerprint: key.fingerprintSHA256, color: .ksBrass)
+                    .frame(width: 132, height: 46)
+                    .frame(maxWidth: .infinity, minHeight: 84)
+                if key.effectiveRisk >= .warning {
+                    RiskBadge(severity: key.effectiveRisk)
+                        .padding(9)
+                }
+            }
+            .background(Color.ksCabinet)
+            // Band is always dark, so status colors inside must resolve to their dark-scheme values.
+            .environment(\.colorScheme, .dark)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(verbatim: key.name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.ksInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if key.certificate != nil {
+                        Image(systemName: "checkmark.seal")
+                            .foregroundStyle(Color.ksAccent)
+                            .help("已关联 OpenSSH 证书")
+                            .accessibilityLabel("已关联证书")
+                    }
+                }
+                Text(verbatim: detail)
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+                    .lineLimit(1)
+                Text(lastUsedText)
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color.ksSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var lastUsedText: String {
+        guard let date = key.lastUsedAt else { return "尚未用于签名" }
+        return "上次签名：\(WorkspaceFormat.relative(date))"
+    }
+}
+
+private struct KeyTagButtonStyle: ButtonStyle {
+    var selected: Bool
+    @Environment(\.isFocused) private var isFocused
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10)
+        configuration.label
+            .contentShape(shape)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .overlay {
+                shape.strokeBorder(borderColor, lineWidth: selected || isFocused ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+            .onHover { hovering = $0 }
+    }
+
+    private var borderColor: Color {
+        if selected || isFocused { return .ksAccent }
+        return hovering ? .ksMuted : .ksLine
     }
 }
 
@@ -178,8 +292,12 @@ struct KeyDetailInspector: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .top, spacing: 11) {
-                        WorkspaceIcon(icon: "key", size: 32)
+                    HStack(alignment: .center, spacing: 12) {
+                        KeyBitting(fingerprint: key.fingerprintSHA256, color: .ksBrass)
+                            .frame(width: 58, height: 22)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 11)
+                            .background(Color.ksCabinet, in: RoundedRectangle(cornerRadius: 7))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(key.name)
                                 .font(.ksHeading)
@@ -891,6 +1009,12 @@ struct HighStrengthOpenSSHExportSheet: View {
 
 // MARK: - Hosts Workspace
 
+private enum HostKind {
+    static func icon(isGit: Bool) -> String {
+        isGit ? "chevron.left.forwardslash.chevron.right" : "server.rack"
+    }
+}
+
 struct HostsWorkspaceView: View {
     @Bindable var appState: AppState
     @State private var showAddHost = false
@@ -907,7 +1031,7 @@ struct HostsWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: "SSH 主机", subtitle: "\(appState.payload.hosts.count) 台受管主机", icon: SidebarSection.hosts.icon) {
+            WorkspacePageHeader(title: "SSH 主机", subtitle: hostsSubtitle) {
                 Button { showAddHost = true } label: {
                     Label("添加主机", systemImage: "plus")
                 }
@@ -955,6 +1079,11 @@ struct HostsWorkspaceView: View {
         }
     }
 
+    private var hostsSubtitle: String {
+        let gitCount = appState.payload.hosts.count { AppState.isGitServiceHost($0.hostName, user: $0.user) }
+        return "\(appState.payload.hosts.count - gitCount) 台 VPS · \(gitCount) 个 Git 服务"
+    }
+
     private var hostList: some View {
         VStack(spacing: 0) {
             WorkspaceSearchField(prompt: "搜索别名、主机或用户", query: $searchText)
@@ -965,8 +1094,10 @@ struct HostsWorkspaceView: View {
             } else {
                 WorkspaceRecordList(records: filteredHosts, selection: $appState.selectedHostID) { host, selected, select in
                     Button(action: select) {
-                        WorkspaceRecordRow(title: host.alias, detail: "\(host.user)@\(host.hostName):\(host.port)",
-                                           icon: "server.rack", selected: selected)
+                        let isGit = AppState.isGitServiceHost(host.hostName, user: host.user)
+                        WorkspaceRecordRow(title: host.alias,
+                                           detail: "\(isGit ? "Git 服务" : "VPS") · \(host.user)@\(host.hostName):\(host.port)",
+                                           icon: HostKind.icon(isGit: isGit), selected: selected)
                     }
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
@@ -982,20 +1113,20 @@ struct HostDetailInspector: View {
     @State private var showEdit = false
     @State private var confirmDeleteHost = false
 
+    /// Git hosting services (GitHub, Codeup, …) only allow `git` over SSH: no shell, no `sshd -T`.
+    private var isGit: Bool { AppState.isGitServiceHost(host.hostName, user: host.user) }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 12) {
-                    WorkspaceSheetHeader(title: host.alias, icon: "server.rack",
-                                         detail: "\(host.user)@\(host.hostName):\(host.port)")
+                    HStack(alignment: .top) {
+                        WorkspaceSheetHeader(title: host.alias, icon: HostKind.icon(isGit: isGit),
+                                             detail: "\(host.user)@\(host.hostName):\(host.port)")
+                        WorkspacePill(title: isGit ? "Git 服务" : "VPS / SSH", color: isGit ? .ksInfo : .ksAccent)
+                    }
                     HStack(spacing: 8) {
                         Button("测试连通") {
-                            let isGit = host.user == "git"
-                                || host.hostName.contains("github")
-                                || host.hostName.contains("gitlab")
-                                || host.hostName.contains("gitee")
-                                || host.hostName.contains("bitbucket")
-                                || host.hostName.contains("codeberg")
                             if isGit, let kid = host.keyID, let bound = appState.payload.keys.first(where: { $0.id == kid }) {
                                 Task {
                                     _ = await appState.testKeyConnectivity(
@@ -1012,10 +1143,12 @@ struct HostDetailInspector: View {
                         }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
 
-                        Button("巡检 sshd") {
-                            Task { await appState.auditRemoteHost(host) }
+                        if !isGit {
+                            Button("巡检 sshd") {
+                                Task { await appState.auditRemoteHost(host) }
+                            }
+                            .buttonStyle(WorkspaceButtonStyle())
                         }
-                        .buttonStyle(WorkspaceButtonStyle())
 
                         Menu {
                             Button("编辑主机…") { showEdit = true }
@@ -1063,7 +1196,7 @@ struct HostDetailInspector: View {
                     }
                 }
 
-                if let report = appState.remoteAuditReports[host.alias] {
+                if !isGit, let report = appState.remoteAuditReports[host.alias] {
                     Divider()
 
                     WorkspaceSection(title: "sshd 巡检结果") {
@@ -1339,7 +1472,7 @@ struct KeyBoundServicesSection: View {
         let isGit = AppState.isGitServiceHost(host.hostName, user: host.user)
         let portSuffix = host.port == 22 ? "" : ":\(host.port)"
         return HStack(spacing: 9) {
-            Image(systemName: isGit ? "chevron.left.forwardslash.chevron.right" : "server.rack")
+            Image(systemName: HostKind.icon(isGit: isGit))
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Color.ksAccent)
                 .frame(width: 18)

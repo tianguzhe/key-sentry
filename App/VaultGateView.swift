@@ -13,21 +13,52 @@ struct VaultGateView: View {
     @FocusState private var passwordFocused: Bool
 
     var body: some View {
+        HStack(spacing: 0) {
+            brandPanel
+            formColumn
+        }
+        // Same full-bleed layout as the workspace: the cabinet panel runs under the hidden title bar.
+        .ignoresSafeArea(edges: .top)
+        .onAppear { passwordFocused = true }
+        .sheet(isPresented: $showRestoreSheet, onDismiss: {
+            restoreExportPassword = ""
+            restoreNewMasterPassword = ""
+        }) {
+            restoreSheet
+        }
+    }
+
+    /// Dark key-cabinet panel with the brand key, whose bitting is derived from a fixed seed so it never changes.
+    private var brandPanel: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            Spacer()
+            KeyBitting(fingerprint: "SHA256:S2V5U2VudHJ5IGd1YXJkcyB5b3VyIFNTSCBrZXlz", color: .ksBrass)
+                .frame(width: 236, height: 84)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("KeySentry")
+                    .font(.system(size: 40, weight: .semibold, design: .serif))
+                    .foregroundStyle(Color.ksInk)
+                    .accessibilityAddTraits(.isHeader)
+                Text("SSH 私钥加密锁在这台 Mac 上。\n每一次签名，都要经过你的同意。")
+                    .font(.system(size: 15))
+                    .lineSpacing(5)
+                    .foregroundStyle(Color.ksMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Spacer()
+        }
+        .padding(.horizontal, 56)
+        .frame(width: 440)
+        .frame(maxHeight: .infinity, alignment: .leading)
+        .background(Color.ksCabinet)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var formColumn: some View {
         GeometryReader { geometry in
             ScrollView {
-                VStack(spacing: 24) {
-                    VStack(spacing: 10) {
-                        Image("BrandIcon")
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: 64, height: 64)
-                            .accessibilityHidden(true)
-                        Text("KeySentry")
-                            .font(.ksHeading)
-                            .foregroundStyle(Color.ksInk)
-                            .accessibilityAddTraits(.isHeader)
-                    }
-
+                VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 15) {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(appState.isInitialized ? "解锁保险库" : "创建保险库")
@@ -79,9 +110,7 @@ struct VaultGateView: View {
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                         .disabled(!canSubmit)
                     }
-                    .padding(24)
-                    .frame(width: 406)
-                    .workspaceSurface(cornerRadius: 12)
+                    .frame(width: 340)
                     .onSubmit(submit)
 
                     if !appState.isInitialized {
@@ -94,22 +123,15 @@ struct VaultGateView: View {
                         Label("发现 \(appState.scanReport.localPrivateKeys.count) 个本地私钥文件，可在解锁后迁移。", systemImage: "exclamationmark.circle")
                             .font(.ksDetail)
                             .foregroundStyle(Color.ksWarning)
-                            .frame(maxWidth: 440)
-                            .multilineTextAlignment(.center)
+                            .frame(width: 340, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(28)
+                .padding(40)
                 .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
         }
         .background(Color.ksCanvas)
-        .onAppear { passwordFocused = true }
-        .sheet(isPresented: $showRestoreSheet, onDismiss: {
-            restoreExportPassword = ""
-            restoreNewMasterPassword = ""
-        }) {
-            restoreSheet
-        }
     }
 
     private var restoreSheet: some View {

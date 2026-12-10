@@ -1,22 +1,33 @@
 import AppKit
 import SwiftUI
 
+// "Key cabinet" palette: cool brushed-steel chrome, a dark blued-steel sidebar, and brass as the only brand hue.
+// Brass is kept olive-yellow (hue ~41°) so it never reads as the orange warning (hue ~24°) or the red danger state;
+// status colors (success/warning/danger/info) stay the only other chromatic colors in the UI.
 extension Color {
-    static let ksCanvas = adaptive(0xF6F5F2, 0x18191E)
-    static let ksSurface = adaptive(0xFFFEFC, 0x22242C)
-    static let ksNavigation = adaptive(0xF1F0F7, 0x1E202A)
-    static let ksInset = adaptive(0xF0EFEC, 0x2A2C35)
-    static let ksLine = adaptive(0xDAD9D5, 0x42444E, increasedContrast: (0x777780, 0x8D90A0))
-    static let ksInk = adaptive(0x202129, 0xF3F2F0, increasedContrast: (0x14151B, 0xFFFFFF))
-    static let ksMuted = adaptive(0x535661, 0xC2C4D0, increasedContrast: (0x3A3C46, 0xDADBEB))
-    static let ksAccent = adaptive(0x3A3593, 0xC3BEFF, increasedContrast: (0x2A206E, 0xDAD6FF))
-    static let ksSelection = adaptive(0xE6E3FA, 0x353251, increasedContrast: (0xE2DCF9, 0x3A345B))
-    static let ksAction = adaptive(0x3D358C, 0x5245A3)
-    static let ksActionHover = adaptive(0x322B77, 0x5B4DAE)
-    static let ksWarning = adaptive(0x82501C, 0xFFC888)
-    static let ksDanger = adaptive(0xA22936, 0xFFA5AD)
-    static let ksInfo = adaptive(0x315485, 0xACC9FF)
-    static let ksSuccess = adaptive(0x25614C, 0xA0DEC2)
+    static let ksCanvas = adaptive(0xE8EBED, 0x111417)
+    static let ksSurface = adaptive(0xFAFBFB, 0x1A1E22)
+    /// Highlighted key-material fields (fingerprints, public keys): a faint brass-paper tint.
+    static let ksNavigation = adaptive(0xF6F1E4, 0x241F16)
+    static let ksInset = adaptive(0xEEF1F3, 0x23282D)
+    static let ksLine = adaptive(0xC9CFD4, 0x343A41, increasedContrast: (0x7A838C, 0x8A939C))
+    static let ksInk = adaptive(0x172029, 0xE6EAED, increasedContrast: (0x0B1117, 0xFFFFFF))
+    static let ksMuted = adaptive(0x4F5A64, 0xA3ADB6, increasedContrast: (0x37414A, 0xD2D9DF))
+    /// Brass for text, glyphs and focus rings (darkened in light mode to keep >= 5:1 on every surface).
+    static let ksAccent = adaptive(0x7A5A12, 0xE0BC6A, increasedContrast: (0x5C430B, 0xF0D290))
+    static let ksSelection = adaptive(0xF2E8D0, 0x3A3121, increasedContrast: (0xEBDDB8, 0x4A3E27))
+    /// Brass fill for primary actions; always paired with `ksOnAction` (dark ink), never white text.
+    static let ksAction = adaptive(0xC8962E, 0xD6A945)
+    static let ksActionHover = adaptive(0xB8862A, 0xE2B85A)
+    static let ksOnAction = Color(nsColor: NSColor(srgbRed: 23.0 / 255, green: 18.0 / 255, blue: 10.0 / 255, alpha: 1))
+    /// Sidebar / key-cabinet panel. The sidebar is rendered with a forced dark color scheme, so only the dark value
+    /// is visible there; the light value is used for small cabinet tiles (`WorkspaceIcon`) on light surfaces.
+    static let ksCabinet = adaptive(0x1B2731, 0x0C141B)
+    static let ksBrass = adaptive(0xD6A945, 0xD6A945)
+    static let ksWarning = adaptive(0xA84300, 0xFF9E5E)
+    static let ksDanger = adaptive(0xB1241C, 0xFF8F86)
+    static let ksInfo = adaptive(0x2A5A8E, 0x9DC3F2)
+    static let ksSuccess = adaptive(0x1C6A45, 0x7ED6A8)
 
     private static func adaptive(_ light: UInt32, _ dark: UInt32, increasedContrast: (UInt32, UInt32)? = nil) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
@@ -39,13 +50,28 @@ extension Color {
 }
 
 extension Font {
-    static let ksTitle = Font.system(size: 23, weight: .semibold)
-    static let ksHeading = Font.system(size: 18, weight: .semibold)
+    // Titles use New York (system serif) like an engraved plate; everything else stays SF for legibility.
+    static let ksTitle = Font.system(size: 27, weight: .semibold, design: .serif)
+    static let ksHeading = Font.system(size: 19, weight: .semibold, design: .serif)
     static let ksSectionTitle = Font.system(size: 14, weight: .semibold)
     static let ksBody = Font.system(size: 13)
     static let ksDetail = Font.system(size: 12)
     static let ksLabel = Font.system(size: 13, weight: .semibold)
     static let ksMono = Font.system(size: 13, design: .monospaced)
+}
+
+/// The UI copy is Chinese-only, so dates are formatted in zh-Hans regardless of the system region to avoid
+/// mixed strings like "2 minutes ago签名".
+enum WorkspaceFormat {
+    static let locale = Locale(identifier: "zh_Hans")
+
+    static func relative(_ date: Date) -> String {
+        date.formatted(.relative(presentation: .named).locale(locale))
+    }
+
+    static func time(_ date: Date) -> String {
+        date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute().locale(locale))
+    }
 }
 
 enum WorkspaceMetrics {
@@ -54,7 +80,7 @@ enum WorkspaceMetrics {
 }
 
 extension View {
-    func workspaceSurface(cornerRadius: CGFloat = 14) -> some View {
+    func workspaceSurface(cornerRadius: CGFloat = 8) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius)
         return background(Color.ksSurface, in: shape)
             .overlay { shape.strokeBorder(Color.ksLine).allowsHitTesting(false) }
@@ -118,12 +144,12 @@ struct WorkspaceButtonStyle: ButtonStyle {
             .onHover { isHovered = $0 }
     }
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 6) }
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 5) }
 
     private var foreground: Color {
         guard isEnabled else { return .ksMuted }
         switch kind {
-        case .primary: return .white
+        case .primary: return .ksOnAction
         case .secondary, .quiet: return .ksInk
         case .destructive: return .ksDanger
         }
@@ -150,12 +176,10 @@ struct WorkspaceButtonStyle: ButtonStyle {
 struct WorkspacePageHeader<Actions: View>: View {
     var title: String
     var subtitle: String
-    var icon: String
     @ViewBuilder var actions: Actions
 
     var body: some View {
         HStack(alignment: .center, spacing: 16) {
-            WorkspaceIcon(icon: icon, size: 39)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
                     .font(.ksTitle)
@@ -171,7 +195,8 @@ struct WorkspacePageHeader<Actions: View>: View {
             actions
                 .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.vertical, 17)
+        .padding(.top, 22)
+        .padding(.bottom, 16)
         .padding(.horizontal, WorkspaceMetrics.pageInset)
     }
 }
@@ -242,18 +267,88 @@ struct WorkspacePill: View {
     }
 }
 
+/// A brass glyph on a small blued-steel "cabinet" tile, echoing the sidebar.
 struct WorkspaceIcon: View {
     let icon: String
-    var color: Color = .ksAccent
     var size: CGFloat = 34
 
     var body: some View {
         Image(systemName: icon)
             .font(.system(size: size * 0.43, weight: .semibold))
-            .foregroundStyle(color)
+            .foregroundStyle(Color.ksBrass)
             .frame(width: size, height: size)
-            .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: size * 0.26))
+            .background(Color.ksCabinet, in: RoundedRectangle(cornerRadius: size * 0.22))
             .accessibilityHidden(true)
+    }
+}
+
+/// Visual hash of a key: a key blade whose cuts are derived from the SHA-256 fingerprint, so two keys can be told
+/// apart at a glance (same idea as OpenSSH's VisualHostKey). Purely decorative for VoiceOver; the fingerprint text
+/// remains the authoritative identifier.
+struct KeyBitting: View {
+    let fingerprint: String
+    var color: Color = .ksAccent
+
+    var body: some View {
+        let depths = Self.depths(for: fingerprint)
+        Canvas { context, size in
+            let (blade, bow) = Self.paths(depths: depths, in: CGRect(origin: .zero, size: size))
+            context.fill(blade, with: .color(color))
+            context.fill(bow, with: .color(color), style: FillStyle(eoFill: true))
+        }
+        .accessibilityHidden(true)
+    }
+
+    static let cutCount = 5
+    static let depthLevels = 5
+
+    /// Cut depths in 0..<depthLevels, taken from the fingerprint's decoded hash bytes.
+    static func depths(for fingerprint: String) -> [Int] {
+        var encoded = fingerprint.hasPrefix("SHA256:") ? String(fingerprint.dropFirst(7)) : fingerprint
+        encoded += String(repeating: "=", count: (4 - encoded.count % 4) % 4)
+        // Fall back to the raw characters for malformed input so every key still gets a stable shape.
+        let bytes = Data(base64Encoded: encoded).map(Array.init) ?? Array(fingerprint.utf8)
+        guard !bytes.isEmpty else { return Array(repeating: 2, count: cutCount) }
+        return (0..<cutCount).map { Int(bytes[$0 % bytes.count]) % depthLevels }
+    }
+
+    static func paths(depths: [Int], in rect: CGRect) -> (blade: Path, bow: Path) {
+        let h = rect.height
+        let w = rect.width
+        let bow = Path { p in
+            p.addEllipse(in: CGRect(x: 0, y: h * 0.08, width: h * 0.84, height: h * 0.84))
+            let hole = h * 0.15
+            p.addEllipse(in: CGRect(x: h * 0.42 - hole, y: h * 0.5 - hole, width: hole * 2, height: hole * 2))
+        }
+
+        let start = h * 0.7
+        let top = h * 0.32
+        let spine = h * 0.58          // bottom edge of the uncut shank
+        let shoulder = h * 1.05       // flat collar between bow and the first cut
+        let cutsStart = start + shoulder
+        let cutsEnd = w - h * 0.42
+        let pitch = (cutsEnd - cutsStart) / CGFloat(max(depths.count, 1))
+        let fullTooth = h * 0.98
+        let blade = Path { p in
+            p.move(to: CGPoint(x: start, y: top))
+            p.addLine(to: CGPoint(x: w - h * 0.3, y: top))
+            p.addLine(to: CGPoint(x: w, y: top + h * 0.16))
+            p.addLine(to: CGPoint(x: cutsEnd, y: spine + h * 0.04))
+            // Bottom profile, tip → bow: each cut is a flat land at its depth, joined to the next by a slanted
+            // flank (like a real pin-tumbler key) rather than returning to the shank, so shapes stay distinct.
+            for (index, depth) in depths.enumerated().reversed() {
+                let center = cutsStart + (CGFloat(index) + 0.5) * pitch
+                let y = fullTooth - (fullTooth - spine - h * 0.06) * CGFloat(depth) / CGFloat(depthLevels - 1)
+                p.addLine(to: CGPoint(x: center + pitch * 0.24, y: y))
+                p.addLine(to: CGPoint(x: center - pitch * 0.24, y: y))
+            }
+            p.addLine(to: CGPoint(x: cutsStart, y: fullTooth))
+            p.addLine(to: CGPoint(x: start + shoulder * 0.55, y: fullTooth))
+            p.addLine(to: CGPoint(x: start + shoulder * 0.4, y: spine + h * 0.04))
+            p.addLine(to: CGPoint(x: start, y: spine + h * 0.04))
+            p.closeSubpath()
+        }
+        return (blade, bow)
     }
 }
 

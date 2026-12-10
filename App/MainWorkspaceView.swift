@@ -5,13 +5,20 @@ struct MainWorkspaceView: View {
     @Bindable var appState: AppState
     @State private var confirmGlobalAgent = false
     @State private var showAgentSettings = false
+    /// The window's real scheme; the cabinet bar forces `.dark`, so popovers anchored in it restore this one.
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Rectangle().fill(Color.ksLine).frame(width: 1)
+        VStack(spacing: 0) {
+            cabinetBar
             workspace
+            // The full log page already shows everything the strip would.
+            if appState.selectedSection != .logs {
+                SigningActivityStrip(appState: appState)
+            }
         }
+        // The cabinet bar replaces the hidden title bar, so the layout starts at the window's top edge.
+        .ignoresSafeArea(edges: .top)
         .alert("启用全局接管？", isPresented: $confirmGlobalAgent) {
             Button("取消", role: .cancel) {}
             Button("启用全局接管", role: .destructive) { appState.setGlobalAgent(true) }
@@ -47,82 +54,79 @@ struct MainWorkspaceView: View {
         .background(Color.ksCanvas)
     }
 
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 17) {
-            HStack(spacing: 8) {
-                WorkspaceIcon(icon: "lock.shield.fill", size: 29)
+    /// Full-width dark "key cabinet" bar that doubles as the (hidden) title bar.
+    private var cabinetBar: some View {
+        HStack(spacing: 18) {
+            HStack(spacing: 7) {
+                Image(systemName: "key.horizontal.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.ksBrass)
+                    .accessibilityHidden(true)
                 Text("KeySentry")
-                    .font(.ksHeading)
+                    .font(.system(size: 17, weight: .semibold, design: .serif))
                     .foregroundStyle(Color.ksInk)
                     .accessibilityAddTraits(.isHeader)
             }
-            .padding(.horizontal, 7)
+            .fixedSize()
 
-            VStack(spacing: 3) {
+            HStack(spacing: 2) {
                 ForEach(SidebarSection.allCases) { section in
                     let selected = appState.selectedSection == section
                     Button {
                         appState.selectedSection = section
                     } label: {
-                        HStack(spacing: 9) {
-                            Image(systemName: section.icon)
-                                .frame(width: 18)
-                                .accessibilityHidden(true)
-                            Text(section.title)
-                                .lineLimit(1)
-                        }
-                        .font(.ksBody.weight(selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? Color.ksAccent : Color.ksInk)
-                        .padding(.horizontal, 10)
-                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                        // Text-only tabs: six icon+title tabs would not fit the 980 pt minimum window width.
+                        Text(section.title)
+                            .font(.ksBody.weight(selected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 28)
                     }
-                    .buttonStyle(WorkspaceSelectionStyle(selected: selected))
+                    .buttonStyle(CabinetTabStyle(selected: selected))
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
+            .fixedSize()
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            VStack(alignment: .leading, spacing: 5) {
-                Divider().padding(.bottom, 4)
-
-                Button {
-                    showAgentSettings.toggle()
-                } label: {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(appState.isAgentRunning ? Color.ksSuccess : Color.ksDanger)
-                            .frame(width: 7, height: 7)
-                            .accessibilityHidden(true)
-                        Text(appState.isAgentRunning ? "Agent 运行中" : "Agent 未启动")
-                            .lineLimit(1)
-                            .fixedSize()
-                        Spacer(minLength: 0)
-                        Image(systemName: "gearshape")
-                            .foregroundStyle(Color.ksMuted)
-                            .accessibilityHidden(true)
-                    }
+            Button {
+                showAgentSettings.toggle()
+            } label: {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(appState.isAgentRunning ? Color.ksSuccess : Color.ksDanger)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(appState.isAgentRunning ? "Agent 运行中" : "Agent 未启动")
+                        .lineLimit(1)
+                        .fixedSize()
                 }
-                .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
-                .accessibilityHint("打开 SSH Agent 设置")
-                .popover(isPresented: $showAgentSettings, arrowEdge: .trailing) { agentSettings }
-
-                Button {
-                    Task { await appState.lockVault(reason: "已手动锁定保险库") }
-                } label: {
-                    Label("锁定保险库", systemImage: "lock")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
-                .keyboardShortcut("l", modifiers: [.command, .shift])
             }
+            .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+            .accessibilityHint("打开 SSH Agent 设置")
+            .popover(isPresented: $showAgentSettings, arrowEdge: .bottom) {
+                agentSettings.environment(\.colorScheme, colorScheme)
+            }
+
+            Button {
+                Task { await appState.lockVault(reason: "已手动锁定保险库") }
+            } label: {
+                Label("锁定", systemImage: "lock")
+            }
+            .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+            .keyboardShortcut("l", modifiers: [.command, .shift])
+            .help("锁定保险库（⇧⌘L）")
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 19)
-        .padding(.bottom, 12)
-        .frame(width: 176)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.ksNavigation)
+        // Leave room for the traffic-light buttons of the hidden title bar; 40 pt keeps the tabs close to the
+        // lights' vertical center so the bar reads as the title bar itself.
+        .padding(.leading, 84)
+        .padding(.trailing, 14)
+        .frame(height: 40)
+        .frame(maxWidth: .infinity)
+        .background(Color.ksCabinet)
+        // The cabinet stays dark in both appearances; adaptive tokens inside resolve to their dark values.
+        .environment(\.colorScheme, .dark)
     }
 
     private var agentSettings: some View {
@@ -193,6 +197,34 @@ struct MainWorkspaceView: View {
     }
 }
 
+/// Section tab in the cabinet bar: the selected section is a solid brass tag, like the tag on a cabinet key.
+private struct CabinetTabStyle: ButtonStyle {
+    var selected: Bool
+    @Environment(\.isFocused) private var isFocused
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        configuration.label
+            .foregroundStyle(selected ? Color.ksOnAction : Color.ksInk)
+            .contentShape(shape)
+            .background(background(isPressed: configuration.isPressed), in: shape)
+            .overlay {
+                if isFocused {
+                    shape.strokeBorder(selected ? Color.ksOnAction.opacity(0.7) : Color.ksAccent, lineWidth: 2)
+                        .padding(selected ? 2 : 0)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onHover { hovering = $0 }
+    }
+
+    private func background(isPressed: Bool) -> Color {
+        if selected { return isPressed ? .ksActionHover : .ksAction }
+        return hovering || isPressed ? .ksInset : .clear
+    }
+}
+
 struct BannerBar: View {
     let text: String
     let isError: Bool
@@ -242,5 +274,112 @@ struct RiskBadge: View {
         case .info: return .ksInfo
         case .safe: return .ksSuccess
         }
+    }
+}
+
+/// Always-visible strip at the bottom of the workspace answering "who just used my keys": the latest signing
+/// request as a process chain → destination, expandable to the last few requests.
+struct SigningActivityStrip: View {
+    @Bindable var appState: AppState
+    @AppStorage("KeySentry.activityStripExpanded") private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let expandedLimit = 5
+
+    var body: some View {
+        let entries = appState.payload.auditLog
+        VStack(spacing: 0) {
+            Rectangle().fill(Color.ksLine).frame(height: 1).accessibilityHidden(true)
+            HStack(spacing: 12) {
+                Text("最近签名")
+                    .font(.ksLabel)
+                    .foregroundStyle(Color.ksMuted)
+                    .fixedSize()
+                if let latest = entries.first {
+                    if !expanded {
+                        SigningActivityRow(entry: latest, compact: true)
+                    } else {
+                        Text("最近 \(min(entries.count, Self.expandedLimit)) 次")
+                            .font(.ksDetail)
+                            .foregroundStyle(Color.ksMuted)
+                    }
+                } else {
+                    Text("还没有签名请求。用 ssh 或 git 连接服务器后，这里会显示是哪个程序在用哪把密钥。")
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if !entries.isEmpty {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { expanded.toggle() }
+                    } label: {
+                        Label(expanded ? "收起" : "展开", systemImage: expanded ? "chevron.down" : "chevron.up")
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                    Button("全部记录") { appState.selectedSection = .logs }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                }
+            }
+            .padding(.horizontal, WorkspaceMetrics.pageInset)
+            .frame(height: 42)
+
+            if expanded && !entries.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(entries.prefix(Self.expandedLimit)) { entry in
+                        SigningActivityRow(entry: entry, compact: false)
+                            .padding(.horizontal, WorkspaceMetrics.pageInset)
+                            .frame(minHeight: 34)
+                    }
+                }
+                .padding(.bottom, 8)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .background(Color.ksSurface)
+    }
+}
+
+private struct SigningActivityRow: View {
+    let entry: SigningAuditEntry
+    var compact: Bool
+
+    var body: some View {
+        let detail = entry.parsedDetail
+        let allowed = entry.decision.wasAllowed
+        let chain = detail.processChain.isEmpty ? entry.callerProcess : detail.processChain.joined(separator: " ← ")
+        HStack(spacing: 10) {
+            Text(WorkspaceFormat.time(entry.timestamp))
+                .font(.ksDetail.monospacedDigit())
+                .foregroundStyle(Color.ksMuted)
+                .frame(width: compact ? nil : 44, alignment: .leading)
+            Label(entry.decision.shortLabel, systemImage: allowed ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                .font(.ksDetail.weight(.semibold))
+                .foregroundStyle(allowed ? Color.ksSuccess : Color.ksDanger)
+                .fixedSize()
+                .frame(width: compact ? nil : 92, alignment: .leading)
+            Text(chain)
+                .font(.ksBody)
+                .foregroundStyle(Color.ksInk)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(1)
+            if let target = detail.primaryTarget {
+                Text("→ \(target)")
+                    .font(.ksMono)
+                    .foregroundStyle(Color.ksInk)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if detail.isForwarded {
+                WorkspacePill(title: "Agent 转发", icon: "exclamationmark.shield", color: .ksDanger)
+            }
+            if !compact { Spacer(minLength: 8) }
+            Text(entry.keyName)
+                .font(.ksDetail)
+                .foregroundStyle(Color.ksMuted)
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

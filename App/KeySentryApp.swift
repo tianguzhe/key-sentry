@@ -138,6 +138,8 @@ struct KeySentryApp: App {
         }
         .defaultSize(width: 1200, height: 760)
         .windowResizability(.contentMinSize)
+        // The dark cabinet bar (MainWorkspaceView / VaultGateView) acts as the title bar.
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .appTermination) {
                 Button("隐藏主窗口到菜单栏") {

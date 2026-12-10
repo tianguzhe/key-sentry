@@ -25,7 +25,7 @@ struct MigrationWizardView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: "零明文迁移", subtitle: "迁入现有私钥、验证连接，再删除原文件。", icon: SidebarSection.migration.icon) {
+            WorkspacePageHeader(title: "零明文迁移", subtitle: "迁入现有私钥、验证连接，再删除原文件。") {
                 Button {
                     appState.refreshScan()
                     syncSelection()
@@ -280,7 +280,7 @@ struct RiskAuditView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: "风险扫描", subtitle: "检查本机 SSH 文件、密钥强度、证书有效期和审批策略。", icon: SidebarSection.audit.icon) {
+            WorkspacePageHeader(title: "风险扫描", subtitle: "检查本机 SSH 文件、密钥强度、证书有效期和审批策略。") {
                 Button {
                     appState.refreshScan()
                     appState.statusBanner = "已完成本地与保险库风险扫描。"
@@ -566,7 +566,7 @@ struct SigningAuditLogView: View {
         let visibleExpanded = expandedIDs.intersection(Set(entries.map(\.id)))
 
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: "签名记录", subtitle: headerSubtitle, icon: SidebarSection.logs.icon) {
+            WorkspacePageHeader(title: "签名记录", subtitle: headerSubtitle) {
                 if !visibleExpanded.isEmpty {
                     Button {
                         withAnimation(.snappy(duration: 0.2)) {
@@ -1139,7 +1139,7 @@ private struct AuditTagFlowLayout: Layout {
     }
 }
 
-private extension SigningDecision {
+extension SigningDecision {
     var wasAllowed: Bool {
         switch self {
         case .approvedOnce, .approvedCached, .approvedAuto: true
@@ -1181,7 +1181,7 @@ struct BackupAndExportView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: "备份与导出", subtitle: "备份保险库、导出密钥或更新主密码。", icon: SidebarSection.backup.icon) {}
+            WorkspacePageHeader(title: "备份与导出", subtitle: "备份保险库、导出密钥或更新主密码。") {}
 
             HStack(alignment: .top, spacing: 0) {
                 VStack(spacing: 5) {
