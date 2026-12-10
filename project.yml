@@ -17,7 +17,7 @@ settings:
     PRODUCT_NAME: KeySentry
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: '-'
-    ENABLE_HARDENED_RUNTIME: NO
+    ENABLE_HARDENED_RUNTIME: YES
 targets:
   KeySentry:
     type: application
