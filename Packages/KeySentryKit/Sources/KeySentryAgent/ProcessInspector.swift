@@ -11,6 +11,11 @@ public struct AgentCallerInfo: Sendable, Equatable {
     public var intentSummary: String
     public var targetHost: String
     public var targetDetail: String
+    /// SHA-256 fingerprint of the destination host key proven via session-bind; empty if the client did not bind.
+    /// Unlike `targetHost` (parsed from spoofable argv) this is cryptographically verified.
+    public var boundHostKeyFingerprint: String = ""
+    /// True if the request arrived through a forwarded agent channel (i.e. was initiated by a remote host).
+    public var isForwarded: Bool = false
 
     public var chainDescription: String {
         parentChain.isEmpty ? processName : parentChain.joined(separator: " ← ")

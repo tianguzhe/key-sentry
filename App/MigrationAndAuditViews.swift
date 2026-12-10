@@ -393,7 +393,7 @@ struct SigningAuditLogView: View {
                         VStack(alignment: .trailing, spacing: 3) {
                             Text(entry.decision.label)
                                 .font(.caption.bold())
-                                .foregroundStyle(entry.decision == .deniedByUser || entry.decision == .deniedLocked || entry.decision == .failed ? .red : Color.ksAccent)
+                                .foregroundStyle(entry.decision == .deniedByUser || entry.decision == .deniedLocked || entry.decision == .deniedSessionBinding || entry.decision == .failed ? .red : Color.ksAccent)
                             Text(entry.timestamp.formatted(date: .abbreviated, time: .standard))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -717,10 +717,28 @@ struct SigningApprovalModal: View {
                 }
             }
 
+            if request.caller.isForwarded {
+                Label("此请求来自 Agent 转发：由远端服务器发起，而非本机终端。除非你正在从该服务器继续跳转，否则请拒绝。", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(.red)
+                    .padding(8)
+                    .background(Color.red.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
+                    if !request.caller.boundHostKeyFingerprint.isEmpty {
+                        LabeledContent("目标主机密钥（已验证）") {
+                            Text(request.caller.boundHostKeyFingerprint)
+                                .font(.system(.caption2, design: .monospaced).bold())
+                                .foregroundStyle(Color.ksAccent)
+                                .textSelection(.enabled)
+                        }
+                    }
                     if !request.caller.targetHost.isEmpty {
-                        LabeledContent("访问目标") {
+                        // Parsed from the caller's argv, which the caller controls; shown as a hint only.
+                        LabeledContent("访问目标（命令行推断，未验证）") {
                             Text(request.caller.targetHost)
                                 .font(.system(.callout, design: .monospaced).bold())
                                 .foregroundStyle(Color.ksAccent)
@@ -770,17 +788,22 @@ struct SigningApprovalModal: View {
 
                 Spacer()
 
-                Button("放行 5 分钟") {
-                    onResolve(.approveForMinutes(5))
+                // Only offered when the coordinator allows caching for this request (policy "approve for N minutes",
+                // not forwarded); the coordinator downgrades the offered policy to .alwaysAsk otherwise.
+                if case .approveForMinutes(let minutes) = request.policy {
+                    Button("放行 \(minutes) 分钟") {
+                        onResolve(.approveForMinutes(minutes))
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
 
+                // Deliberately no Return-key shortcut: this panel grabs focus, so a keystroke meant for another
+                // window (e.g. pressing Enter in a terminal) must never approve a signature.
                 Button("仅批准这一次") {
                     onResolve(.approveOnce)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color.ksAccent)
-                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)

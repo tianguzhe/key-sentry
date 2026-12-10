@@ -668,7 +668,7 @@ public enum OpenSSHKeyCodec {
         return out.data
     }
 
-    private static func leftPad(_ data: Data, to length: Int) -> Data {
+    static func leftPad(_ data: Data, to length: Int) -> Data {
         if data.count == length { return data }
         if data.count > length { return Data(data.suffix(length)) }
         var out = Data(repeating: 0, count: length - data.count)
@@ -932,7 +932,7 @@ private enum BigUInt {
     }
 }
 
-private enum DEREncoder {
+enum DEREncoder {
     static func integer(_ positiveMagnitude: Data) -> Data {
         var bytes = positiveMagnitude
         while bytes.count > 1 && bytes.first == 0 { bytes.removeFirst() }

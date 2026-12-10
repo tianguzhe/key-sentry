@@ -10,8 +10,8 @@ struct KeySentryApp: App {
     init() {
         let state = AppState()
         state.onPendingApprovalChanged = { req in
-            SigningApprovalPanelController.shared.sync(request: req) { outcome in
-                state.resolvePendingApproval(outcome)
+            SigningApprovalPanelController.shared.sync(request: req) { outcome, id in
+                state.resolvePendingApproval(outcome, requestID: id)
             }
         }
         _appState = State(initialValue: state)
@@ -59,7 +59,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
     private var currentRequestID: UUID?
     private var onCloseDeny: (() -> Void)?
 
-    func sync(request: SigningApprovalRequest?, resolve: @escaping @MainActor (SigningApprovalOutcome) -> Void) {
+    func sync(request: SigningApprovalRequest?, resolve: @escaping @MainActor (SigningApprovalOutcome, UUID) -> Void) {
         guard let request else {
             dismiss()
             return
@@ -73,9 +73,11 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
 
         let hosting = NSHostingController(
             rootView: SigningApprovalModal(request: request) { outcome in
-                resolve(outcome)
+                resolve(outcome, request.id)
             }
         )
+        // Size the panel from the SwiftUI content: the forwarded-agent warning and host-key rows make its height vary.
+        hosting.sizingOptions = [.preferredContentSize]
         let newPanel = NSPanel(contentViewController: hosting)
         newPanel.title = "KeySentry · SSH 签名授权"
         newPanel.styleMask = [.titled, .closable, .utilityWindow]
@@ -85,12 +87,11 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         newPanel.hidesOnDeactivate = false
         newPanel.isReleasedWhenClosed = false
         newPanel.delegate = self
-        newPanel.setContentSize(NSSize(width: 520, height: 390))
         newPanel.center()
 
         self.panel = newPanel
         self.currentRequestID = request.id
-        self.onCloseDeny = { resolve(.deny) }
+        self.onCloseDeny = { resolve(.deny, request.id) }
 
         NSApp.activate(ignoringOtherApps: true)
         newPanel.makeKeyAndOrderFront(nil)
@@ -128,13 +129,13 @@ struct RootContainerView: View {
             }
         }
         .onChange(of: appState.pendingApproval?.id) { _, _ in
-            SigningApprovalPanelController.shared.sync(request: appState.pendingApproval) { outcome in
-                appState.resolvePendingApproval(outcome)
+            SigningApprovalPanelController.shared.sync(request: appState.pendingApproval) { outcome, id in
+                appState.resolvePendingApproval(outcome, requestID: id)
             }
         }
         .onAppear {
-            SigningApprovalPanelController.shared.sync(request: appState.pendingApproval) { outcome in
-                appState.resolvePendingApproval(outcome)
+            SigningApprovalPanelController.shared.sync(request: appState.pendingApproval) { outcome, id in
+                appState.resolvePendingApproval(outcome, requestID: id)
             }
         }
     }
@@ -179,17 +180,17 @@ struct MenuBarContentView: View {
 
             if let req = appState.pendingApproval {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("⚠️ 待审批签名请求")
+                    Text(appState.queuedApprovalCount > 1 ? "⚠️ 待审批签名请求（共 \(appState.queuedApprovalCount) 个）" : "⚠️ 待审批签名请求")
                         .font(.caption.bold())
                         .foregroundStyle(.orange)
                     Text("\(req.caller.chainDescription) → \(req.keyName)")
                         .font(.caption2)
                         .lineLimit(2)
                     HStack {
-                        Button("批准一次") { appState.resolvePendingApproval(.approveOnce) }
+                        Button("批准一次") { appState.resolvePendingApproval(.approveOnce, requestID: req.id) }
                             .buttonStyle(.borderedProminent)
                             .tint(Color.ksAccent)
-                        Button("拒绝", role: .destructive) { appState.resolvePendingApproval(.deny) }
+                        Button("拒绝", role: .destructive) { appState.resolvePendingApproval(.deny, requestID: req.id) }
                             .buttonStyle(.bordered)
                     }
                     .controlSize(.small)

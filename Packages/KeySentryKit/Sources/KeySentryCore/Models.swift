@@ -360,6 +360,8 @@ public enum SigningDecision: String, Codable, Sendable {
     case approvedAuto
     case deniedByUser
     case deniedLocked
+    /// Refused by session-bind checks (forwarding-bound session or session-ID mismatch); never prompted.
+    case deniedSessionBinding
     case failed
 
     public var label: String {
@@ -369,6 +371,7 @@ public enum SigningDecision: String, Codable, Sendable {
         case .approvedAuto: return "已自动放行"
         case .deniedByUser: return "已拒绝"
         case .deniedLocked: return "已拦截（保险库已锁定）"
+        case .deniedSessionBinding: return "已拦截（会话绑定校验失败）"
         case .failed: return "签名失败"
         }
     }

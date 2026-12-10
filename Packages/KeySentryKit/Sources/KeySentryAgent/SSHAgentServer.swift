@@ -57,14 +57,22 @@ public enum SSHAgentError: Error, LocalizedError, Sendable {
 
 /// Thread-safe state actor backing the SSH Agent.
 public actor SSHAgentCoordinator {
+    /// Scope of a time-limited approval: the key, the calling program and the destination. The destination is the
+    /// host key proven via session-bind when available, otherwise the argv-derived target (best effort for
+    /// clients without session-bind). Without the destination, approving `/usr/bin/ssh` once would silently
+    /// cover every ssh invocation to any server for the whole window.
     private struct CacheKey: Hashable {
         let keyID: UUID
         let callerPath: String
+        let destination: String
     }
 
     private var keys: [ManagedSSHKey] = []
     private var isUnlocked: Bool = false
     private var approvalCache: [CacheKey: Date] = [:]
+    /// Prompts currently on screen per cache key; parallel requests for the same scope wait for the first answer
+    /// instead of stacking duplicate dialogs (e.g. `git fetch --all`).
+    private var inflightApprovals: [CacheKey: Task<SigningApprovalOutcome?, Never>] = [:]
 
     private var approvalHandler: (@Sendable (SigningApprovalRequest) async -> SigningApprovalOutcome)?
     private var auditHandler: (@Sendable (SigningAuditEntry) async -> Void)?
@@ -103,11 +111,22 @@ public actor SSHAgentCoordinator {
         return list
     }
 
+    /// Decides and performs one sign request.
+    ///
+    /// - Parameter bindings: verified session-bind records of the client connection, oldest first.
+    /// - Returns: the SSH signature blob, or nil if denied or failed (always audited when a key matched).
+    ///
+    /// Rules (mirroring OpenSSH ssh-agent plus KeySentry approval policies):
+    /// - If the connection is bound, the request must be for the most recent bound session, and that session must
+    ///   not be a forwarding hop; otherwise it is refused without prompting.
+    /// - Requests through a forwarded agent always prompt: no cache, no auto-approve, no "approve for N minutes".
+    /// - The actor is re-entrant across the approval await, so the vault state and key are re-checked afterwards.
     public func handleSignRequest(
         keyBlob: Data,
         dataToSign: Data,
         flags: UInt32,
-        caller: AgentCallerInfo
+        caller: AgentCallerInfo,
+        bindings: [SessionBinding] = []
     ) async -> Data? {
         guard isUnlocked else {
             await emitAudit(
@@ -137,59 +156,80 @@ public actor SSHAgentCoordinator {
             }
         }
 
-        let decision: SigningDecision
-        switch matched.approvalPolicy {
-        case .autoWhileUnlocked:
-            decision = .approvedAuto
+        if let current = bindings.last {
+            var reader = SSHWireReader(dataToSign)
+            let requestSessionID = try? reader.readData()
+            guard !current.isForwarding, requestSessionID == current.sessionID else {
+                await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedSessionBinding)
+                return nil
+            }
+            enrichedCaller.boundHostKeyFingerprint = current.hostKeyFingerprint
+        }
+        enrichedCaller.isForwarded = bindings.contains(where: \.isForwarding)
 
-        case .approveForMinutes(let defaultMinutes):
-            let cacheKey = CacheKey(
-                keyID: matched.id,
-                callerPath: enrichedCaller.executablePath.isEmpty ? enrichedCaller.processName : enrichedCaller.executablePath
-            )
-            if let expiry = approvalCache[cacheKey], expiry > Date() {
+        let cacheKey = CacheKey(
+            keyID: matched.id,
+            callerPath: enrichedCaller.executablePath.isEmpty ? enrichedCaller.processName : enrichedCaller.executablePath,
+            destination: enrichedCaller.boundHostKeyFingerprint.isEmpty ? enrichedCaller.targetHost : enrichedCaller.boundHostKeyFingerprint
+        )
+        let cacheable: Bool
+        if case .approveForMinutes = matched.approvalPolicy, !enrichedCaller.isForwarded {
+            cacheable = true
+        } else {
+            cacheable = false
+        }
+
+        let decision: SigningDecision
+        if matched.approvalPolicy == .autoWhileUnlocked && !enrichedCaller.isForwarded {
+            decision = .approvedAuto
+        } else {
+            if cacheable {
+                while let pending = inflightApprovals[cacheKey] {
+                    _ = await pending.value
+                }
+            }
+            if cacheable, let expiry = approvalCache[cacheKey], expiry > Date() {
                 decision = .approvedCached
             } else {
-                guard let outcome = await requestApproval(for: matched, caller: enrichedCaller, policy: .approveForMinutes(defaultMinutes)) else {
-                    await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedByUser)
-                    return nil
+                // Only offer "approve for N minutes" when the policy allows caching for this request.
+                let offeredPolicy = cacheable ? matched.approvalPolicy : .alwaysAsk
+                // The prompt task is actor-isolated and settles the shared state itself (clears the in-flight entry,
+                // records the cache) before completing. If the requester did it after `await prompt.value`, waiters
+                // in the loop above would see a completed task, never suspend, and spin on the actor forever.
+                let prompt = Task { () -> SigningApprovalOutcome? in
+                    let outcome = await self.requestApproval(for: matched, caller: enrichedCaller, policy: offeredPolicy)
+                    if cacheable {
+                        self.inflightApprovals[cacheKey] = nil
+                        if case .approveForMinutes(let mins)? = outcome {
+                            self.approvalCache[cacheKey] = Date().addingTimeInterval(Double(max(1, mins)) * 60)
+                        }
+                    }
+                    return outcome
                 }
-                switch outcome {
-                case .deny:
-                    await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedByUser)
-                    return nil
-                case .approveOnce:
-                    decision = .approvedOnce
-                case .approveForMinutes(let mins):
-                    approvalCache[cacheKey] = Date().addingTimeInterval(Double(max(1, mins)) * 60)
-                    decision = .approvedOnce
-                }
-            }
+                if cacheable { inflightApprovals[cacheKey] = prompt }
+                let outcome = await prompt.value
 
-        case .alwaysAsk:
-            guard let outcome = await requestApproval(for: matched, caller: enrichedCaller, policy: .alwaysAsk) else {
-                await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedByUser)
-                return nil
+                switch outcome {
+                case nil, .deny?:
+                    await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedByUser)
+                    return nil
+                case .approveOnce?:
+                    decision = .approvedOnce
+                case .approveForMinutes?:
+                    decision = .approvedOnce
+                }
             }
-            switch outcome {
-            case .deny:
-                await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedByUser)
-                return nil
-            case .approveOnce:
-                decision = .approvedOnce
-            case .approveForMinutes(let mins):
-                let cacheKey = CacheKey(
-                    keyID: matched.id,
-                    callerPath: enrichedCaller.executablePath.isEmpty ? enrichedCaller.processName : enrichedCaller.executablePath
-                )
-                approvalCache[cacheKey] = Date().addingTimeInterval(Double(max(1, mins)) * 60)
-                decision = .approvedOnce
-            }
+        }
+
+        // The vault may have been locked or the key deleted while the prompt was open.
+        guard isUnlocked, let signingKey = keys.first(where: { $0.id == matched.id }) else {
+            await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedLocked)
+            return nil
         }
 
         do {
             let signatureBlob = try OpenSSHKeyCodec.signInMemory(
-                unencryptedOpenSSHPEM: matched.privateKeyOpenSSH,
+                unencryptedOpenSSHPEM: signingKey.privateKeyOpenSSH,
                 dataToSign: dataToSign,
                 flags: flags
             )
@@ -239,9 +279,11 @@ public actor SSHAgentCoordinator {
     ) async {
         guard let auditHandler else { return }
         let detailChain = [
+            caller.isForwarded ? "⚠️ 来自 Agent 转发" : nil,
             caller.intentSummary,
             caller.targetHost.isEmpty ? nil : caller.targetHost,
             caller.targetDetail.isEmpty ? nil : caller.targetDetail,
+            caller.boundHostKeyFingerprint.isEmpty ? nil : "主机密钥 \(caller.boundHostKeyFingerprint)",
             caller.chainDescription,
         ].compactMap { $0 }.joined(separator: " · ")
 
@@ -266,6 +308,8 @@ public final class SSHAgentServer: @unchecked Sendable {
     private static let msgIdentitiesAnswer: UInt8 = 12
     private static let msgSignRequest: UInt8 = 13
     private static let msgSignResponse: UInt8 = 14
+    private static let msgSuccess: UInt8 = 6
+    private static let msgExtension: UInt8 = 27
 
     public let socketURL: URL
     public let coordinator: SSHAgentCoordinator
@@ -402,6 +446,8 @@ public final class SSHAgentServer: @unchecked Sendable {
     }
 
     private static func serveClient(fd: Int32, caller: AgentCallerInfo, coordinator: SSHAgentCoordinator) {
+        // Session bindings are per connection: OpenSSH binds each agent connection before using it.
+        var bindings: [SessionBinding] = []
         while true {
             guard let lenBytes = readExact(fd: fd, count: 4) else { break }
             let msgLen = (UInt32(lenBytes[0]) << 24)
@@ -432,18 +478,31 @@ public final class SSHAgentServer: @unchecked Sendable {
                 if let keyBlob = try? r.readData(),
                    let dataToSign = try? r.readData(),
                    let flags = try? r.readUInt32(),
+                   case let currentBindings = bindings,
                    let sigBlob = runBlocking({
                        await coordinator.handleSignRequest(
                            keyBlob: keyBlob,
                            dataToSign: dataToSign,
                            flags: flags,
-                           caller: caller
+                           caller: caller,
+                           bindings: currentBindings
                        )
                    }) {
                     var w = SSHWireWriter()
                     w.writeByte(msgSignResponse)
                     w.writeData(sigBlob)
                     response = w.data
+                } else {
+                    response = Data([msgFailure])
+                }
+
+            case msgExtension:
+                var r = SSHWireReader(payload)
+                if (try? r.readString()) == SessionBinding.extensionName,
+                   bindings.count < SessionBinding.maxBindingsPerConnection,
+                   let binding = SessionBinding.parseAndVerify(&r) {
+                    bindings.append(binding)
+                    response = Data([msgSuccess])
                 } else {
                     response = Data([msgFailure])
                 }

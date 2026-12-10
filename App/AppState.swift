@@ -58,9 +58,13 @@ public final class AppState {
     public var selectedKeyID: UUID?
     public var selectedHostID: UUID?
 
+    /// The request currently shown to the user (head of `approvalQueue`).
     public var pendingApproval: SigningApprovalRequest?
     public var onPendingApprovalChanged: (@MainActor (SigningApprovalRequest?) -> Void)?
-    private var approvalContinuation: CheckedContinuation<SigningApprovalOutcome, Never>?
+    /// FIFO of requests waiting for the user. Concurrent ssh/git operations each get their own answer instead of
+    /// a new request silently denying the one on screen.
+    private var approvalQueue: [(request: SigningApprovalRequest, continuation: CheckedContinuation<SigningApprovalOutcome, Never>)] = []
+    public var queuedApprovalCount: Int { approvalQueue.count }
 
     public var statusBanner: String?
     public var errorBanner: String?
@@ -180,7 +184,7 @@ public final class AppState {
     }
 
     public func lockVault(reason: String? = nil) async {
-        resolvePendingApproval(.deny)
+        denyAllPendingApprovals()
         await store.lock()
         await agentServer.coordinator.updateKeys([], unlocked: false)
         payload = VaultPayload()
@@ -208,25 +212,40 @@ public final class AppState {
     // MARK: - Signing Approval & Audit
 
     private func requestUserApproval(_ req: SigningApprovalRequest) async -> SigningApprovalOutcome {
-        // Deny any stale request
-        if let existing = approvalContinuation {
-            approvalContinuation = nil
-            existing.resume(returning: .deny)
-        }
-        return await withCheckedContinuation { continuation in
-            self.pendingApproval = req
-            self.approvalContinuation = continuation
-            self.onPendingApprovalChanged?(req)
-            NSApp.activate(ignoringOtherApps: true)
+        await withCheckedContinuation { continuation in
+            approvalQueue.append((req, continuation))
+            if approvalQueue.count == 1 {
+                showHeadOfApprovalQueue()
+            }
         }
     }
 
-    public func resolvePendingApproval(_ outcome: SigningApprovalOutcome) {
-        let cont = approvalContinuation
-        approvalContinuation = nil
-        pendingApproval = nil
-        onPendingApprovalChanged?(nil)
-        cont?.resume(returning: outcome)
+    /// Answers the request currently on screen and shows the next queued one, if any.
+    /// - Parameter requestID: the request the user actually answered; a stale click (e.g. on a panel that was
+    ///   already replaced) is ignored instead of answering the next queued request.
+    public func resolvePendingApproval(_ outcome: SigningApprovalOutcome, requestID: UUID) {
+        guard let head = approvalQueue.first, head.request.id == requestID else { return }
+        approvalQueue.removeFirst()
+        showHeadOfApprovalQueue()
+        head.continuation.resume(returning: outcome)
+    }
+
+    private func denyAllPendingApprovals() {
+        let all = approvalQueue
+        approvalQueue.removeAll()
+        showHeadOfApprovalQueue()
+        for item in all {
+            item.continuation.resume(returning: .deny)
+        }
+    }
+
+    private func showHeadOfApprovalQueue() {
+        let next = approvalQueue.first?.request
+        pendingApproval = next
+        onPendingApprovalChanged?(next)
+        if next != nil {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     private func recordAudit(_ entry: SigningAuditEntry) async {

@@ -415,11 +415,11 @@ final class KeySentryKitTests: XCTestCase {
         var idleClients: [Int32] = []
         defer { idleClients.forEach { close($0) } }
         for _ in 0..<(ProcessInfo.processInfo.activeProcessorCount * 2 + 4) {
-            idleClients.append(try connectUnixSocket(sockURL.path))
+            idleClients.append(try Self.connectUnixSocket(sockURL.path))
         }
         Thread.sleep(forTimeInterval: 0.3) // let the server accept all idle clients first
 
-        let fd = try connectUnixSocket(sockURL.path)
+        let fd = try Self.connectUnixSocket(sockURL.path)
         defer { close(fd) }
         var timeout = timeval(tv_sec: 3, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -579,7 +579,286 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertGreaterThan(snapshots, 1)
     }
 
-    private func connectUnixSocket(_ path: String) throws -> Int32 {
+    // MARK: - 7. Signature Verification & session-bind@openssh.com
+
+    func testInMemorySignaturesVerifyForEveryAlgorithm() throws {
+        let message = Data("session-identifier".utf8)
+        let materials = [
+            try OpenSSHKeyCodec.generateEd25519(comment: "ed"),
+            try OpenSSHKeyCodec.generateECDSAP256(comment: "ec"),
+            try OpenSSHKeyCodec.generateRSA(bits: 2048, comment: "rsa"),
+        ]
+        for material in materials {
+            // RSA: 0x04 = rsa-sha2-512; ignored for other algorithms.
+            let sig = try OpenSSHKeyCodec.signInMemory(unencryptedOpenSSHPEM: material.normalizedOpenSSHPEM, dataToSign: message, flags: 0x04)
+            XCTAssertTrue(SSHSignatureVerifier.verify(signatureBlob: sig, for: message, publicKeyBlob: material.publicKeyBlob), "\(material.algorithm)")
+            XCTAssertFalse(SSHSignatureVerifier.verify(signatureBlob: sig, for: Data("tampered".utf8), publicKeyBlob: material.publicKeyBlob), "\(material.algorithm)")
+        }
+        // A signature from one key must not verify under another.
+        let other = try OpenSSHKeyCodec.generateEd25519()
+        let sig = try OpenSSHKeyCodec.signInMemory(unencryptedOpenSSHPEM: materials[0].normalizedOpenSSHPEM, dataToSign: message, flags: 0)
+        XCTAssertFalse(SSHSignatureVerifier.verify(signatureBlob: sig, for: message, publicKeyBlob: other.publicKeyBlob))
+    }
+
+    func testSessionBoundApprovalScopingAndForwardingDetection() async throws {
+        let dir = try makeTempDir("bind")
+        let sockURL = dir.appendingPathComponent("a.sock")
+        let server = SSHAgentServer(socketURL: sockURL)
+        try server.start()
+        defer { server.stop() }
+
+        let userKey = try OpenSSHKeyCodec.generateEd25519(comment: "user")
+        var managed = ManagedSSHKey(
+            name: "Scoped",
+            algorithm: userKey.algorithm,
+            fingerprintSHA256: userKey.fingerprintSHA256,
+            publicKeyLine: userKey.publicKeyLine,
+            publicKeyBlob: userKey.publicKeyBlob,
+            privateKeyOpenSSH: userKey.normalizedOpenSSHPEM,
+            approvalPolicy: .approveForMinutes(5)
+        )
+        let prompts = ApprovalRecorder()
+        await server.coordinator.setHandlers(
+            approval: { req in
+                prompts.record(req)
+                try? await Task.sleep(for: .milliseconds(200)) // keep the prompt open so parallel requests overlap
+                return .approveForMinutes(5)
+            },
+            audit: { _ in }
+        )
+        await server.coordinator.updateKeys([managed], unlocked: true)
+
+        let hostA = try OpenSSHKeyCodec.generateEd25519()
+        let hostB = try OpenSSHKeyCodec.generateECDSAP256()
+
+        // 1. Two parallel connections bound to host A: one prompt, the second request rides the 5-minute approval.
+        async let first = Self.signOverBoundConnection(sockURL, host: hostA, userKey: userKey)
+        async let second = Self.signOverBoundConnection(sockURL, host: hostA, userKey: userKey)
+        let (r1, r2) = try await (first, second)
+        XCTAssertEqual(r1, 14)
+        XCTAssertEqual(r2, 14)
+        XCTAssertEqual(prompts.count, 1)
+        XCTAssertEqual(prompts.last?.caller.boundHostKeyFingerprint, hostA.fingerprintSHA256)
+        XCTAssertFalse(prompts.last?.caller.isForwarded ?? true)
+
+        // 2. The approval for host A must not cover host B.
+        let reply1 = try await Self.signOverBoundConnection(sockURL, host: hostB, userKey: userKey)
+        XCTAssertEqual(reply1, 14)
+        XCTAssertEqual(prompts.count, 2)
+
+        // 3. Forwarded agent (bind hop1 forwarding, then hop2): always prompts, even with a cached approval
+        //    and even under "auto while unlocked".
+        managed.approvalPolicy = .autoWhileUnlocked
+        await server.coordinator.updateKeys([managed], unlocked: true)
+        let reply2 = try await Self.signOverBoundConnection(sockURL, host: hostA, userKey: userKey, forwardedVia: hostB)
+        XCTAssertEqual(reply2, 14)
+        XCTAssertEqual(prompts.count, 3)
+        XCTAssertTrue(prompts.last?.caller.isForwarded ?? false)
+        XCTAssertEqual(prompts.last?.policy, .alwaysAsk, "forwarded requests must not offer a cached approval")
+
+        // 4. Signing on the forwarding hop's own session is refused outright (no prompt).
+        let reply3 = try await Self.signOverBoundConnection(sockURL, host: hostB, userKey: userKey, bindAsForwarding: true)
+        XCTAssertEqual(reply3, 5)
+        // 5. Session-ID mismatch with the bound session is refused.
+        let reply4 = try await Self.signOverBoundConnection(sockURL, host: hostA, userKey: userKey, signedSessionID: Data("other".utf8))
+        XCTAssertEqual(reply4, 5)
+        // 6. A bind whose host-key signature does not verify is rejected.
+        let reply5 = try await Self.signOverBoundConnection(sockURL, host: hostA, userKey: userKey, corruptBind: true)
+        XCTAssertEqual(reply5, 5)
+        XCTAssertEqual(prompts.count, 3)
+    }
+
+    /// End-to-end with the system OpenSSH: a throwaway non-root sshd on 127.0.0.1 proves that real
+    /// session-bind messages verify, and that a hop through a forwarded agent is flagged as forwarded.
+    func testRealOpenSSHSessionBindAndForwardingEndToEnd() async throws {
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: "/usr/sbin/sshd"), "sshd not available")
+        let dir = try makeTempDir("e2e")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let hostKeyURL = dir.appendingPathComponent("hostkey")
+        _ = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-t", "ed25519", "-N", "", "-f", hostKeyURL.path], timeout: 30)
+        let hostPub = try String(contentsOf: URL(fileURLWithPath: hostKeyURL.path + ".pub"), encoding: .utf8)
+        let hostFingerprint = SSHFingerprint.sha256(of: try OpenSSHKeyCodec.parsePublicKeyLine(hostPub).blob)
+
+        let userKey = try OpenSSHKeyCodec.generateEd25519(comment: "e2e")
+        let userPubURL = dir.appendingPathComponent("user.pub")
+        try Data((userKey.publicKeyLine + "\n").utf8).write(to: userPubURL)
+        try Data((userKey.publicKeyLine + "\n").utf8).write(to: dir.appendingPathComponent("authorized_keys"))
+
+        let port = Int.random(in: 30_000...60_000)
+        let config = """
+        Port \(port)
+        ListenAddress 127.0.0.1
+        HostKey \(hostKeyURL.path)
+        AuthorizedKeysFile \(dir.appendingPathComponent("authorized_keys").path)
+        PasswordAuthentication no
+        KbdInteractiveAuthentication no
+        UsePAM no
+        StrictModes no
+        AllowAgentForwarding yes
+        PidFile \(dir.appendingPathComponent("sshd.pid").path)
+        """
+        let configURL = dir.appendingPathComponent("sshd_config")
+        try Data(config.utf8).write(to: configURL)
+        let sshd = try ProcessRunner.run("/usr/sbin/sshd", arguments: ["-f", configURL.path, "-E", dir.appendingPathComponent("sshd.log").path], timeout: 10)
+        XCTAssertEqual(sshd.exitCode, 0, sshd.stderr)
+        defer {
+            if let pid = try? String(contentsOf: dir.appendingPathComponent("sshd.pid"), encoding: .utf8),
+               let p = Int32(pid.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                kill(p, SIGTERM)
+            }
+        }
+        try await Task.sleep(for: .milliseconds(500))
+
+        let sockURL = dir.appendingPathComponent("a.sock")
+        let server = SSHAgentServer(socketURL: sockURL)
+        try server.start()
+        defer { server.stop() }
+        let prompts = ApprovalRecorder()
+        await server.coordinator.setHandlers(
+            approval: { req in
+                prompts.record(req)
+                return .approveOnce
+            },
+            audit: { _ in }
+        )
+        await server.coordinator.updateKeys([ManagedSSHKey(
+            name: "E2E",
+            algorithm: userKey.algorithm,
+            fingerprintSHA256: userKey.fingerprintSHA256,
+            publicKeyLine: userKey.publicKeyLine,
+            publicKeyBlob: userKey.publicKeyBlob,
+            privateKeyOpenSSH: userKey.normalizedOpenSSHPEM,
+            approvalPolicy: .alwaysAsk
+        )], unlocked: true)
+
+        let commonOptions = [
+            "-F", "/dev/null",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "BatchMode=yes",
+            "-o", "IdentitiesOnly=yes",
+            "-i", userPubURL.path,
+            "-p", "\(port)",
+        ]
+        let innerHop = (["/usr/bin/ssh"] + commonOptions + ["--", "127.0.0.1", "echo", "HOP2_OK"]).joined(separator: " ")
+        let run = { @Sendable (args: [String]) async throws -> ProcessRunner.Output in
+            try await withCheckedThrowingContinuation { cont in
+                DispatchQueue.global().async {
+                    cont.resume(with: Result { try ProcessRunner.run("/usr/bin/ssh", arguments: args, timeout: 30) })
+                }
+            }
+        }
+
+        // 1. Direct login: the prompt carries the sshd host key proven via session-bind.
+        let direct = try await run(commonOptions + ["-o", "IdentityAgent=\(sockURL.path)", "--", "127.0.0.1", "echo", "HOP1_OK"])
+        XCTAssertTrue(direct.stdout.contains("HOP1_OK"), direct.stderr)
+        XCTAssertEqual(prompts.count, 1)
+        XCTAssertEqual(prompts.last?.caller.boundHostKeyFingerprint, hostFingerprint)
+        XCTAssertFalse(prompts.last?.caller.isForwarded ?? true)
+
+        // 2. ssh -A, then a second hop from the "remote" side through the forwarded agent.
+        let forwarded = try await run(commonOptions + ["-A", "-o", "IdentityAgent=\(sockURL.path)", "--", "127.0.0.1", innerHop])
+        XCTAssertTrue(forwarded.stdout.contains("HOP2_OK"), forwarded.stdout + forwarded.stderr)
+        XCTAssertEqual(prompts.count, 3)
+        XCTAssertTrue(prompts.last?.caller.isForwarded ?? false, "second hop must be flagged as forwarded")
+        XCTAssertEqual(prompts.last?.caller.boundHostKeyFingerprint, hostFingerprint)
+        XCTAssertEqual(prompts.last?.policy, .alwaysAsk)
+    }
+
+    private final class ApprovalRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var requests: [SigningApprovalRequest] = []
+        func record(_ r: SigningApprovalRequest) { lock.withLock { requests.append(r) } }
+        var count: Int { lock.withLock { requests.count } }
+        var last: SigningApprovalRequest? { lock.withLock { requests.last } }
+    }
+
+    /// Opens a connection, performs session-bind(s) like OpenSSH 8.9+, sends one sign request and returns the
+    /// reply message type (14 = sign response, 5 = failure). If a bind is rejected, returns that failure instead.
+    private static func signOverBoundConnection(
+        _ sockURL: URL,
+        host: ParsedPrivateKeyMaterial,
+        userKey: ParsedPrivateKeyMaterial,
+        forwardedVia hop: ParsedPrivateKeyMaterial? = nil,
+        bindAsForwarding: Bool = false,
+        signedSessionID: Data? = nil,
+        corruptBind: Bool = false
+    ) async throws -> UInt8 {
+        let path = sockURL.path
+        let sid = try VaultCrypto.randomBytes(32)
+        var binds: [Data] = []
+        if let hop {
+            binds.append(try bindMessage(host: hop, sessionID: try VaultCrypto.randomBytes(32), forwarding: true))
+        }
+        binds.append(try bindMessage(host: host, sessionID: sid, forwarding: bindAsForwarding, corrupt: corruptBind))
+
+        var userauth = SSHWireWriter()
+        userauth.writeData(signedSessionID ?? sid)
+        userauth.writeByte(50)
+        userauth.writeString("git")
+        userauth.writeString("ssh-connection")
+        userauth.writeString("publickey")
+        userauth.writeByte(1)
+        userauth.writeString("ssh-ed25519")
+        userauth.writeData(userKey.publicKeyBlob)
+        var sign = SSHWireWriter()
+        sign.writeByte(13)
+        sign.writeData(userKey.publicKeyBlob)
+        sign.writeData(userauth.data)
+        sign.writeUInt32(0)
+        let signRequest = sign.data
+
+        // Blocking socket I/O runs on a GCD thread, not the cooperative pool.
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global().async {
+                do {
+                    let fd = try Self.connectUnixSocket(path)
+                    defer { close(fd) }
+                    var timeout = timeval(tv_sec: 10, tv_usec: 0)
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                    for bind in binds {
+                        let reply = try Self.agentRoundTrip(fd, bind)
+                        if reply != 6 { return cont.resume(returning: reply) }
+                    }
+                    cont.resume(returning: try Self.agentRoundTrip(fd, signRequest))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func bindMessage(host: ParsedPrivateKeyMaterial, sessionID: Data, forwarding: Bool, corrupt: Bool = false) throws -> Data {
+        let signature = try OpenSSHKeyCodec.signInMemory(
+            unencryptedOpenSSHPEM: host.normalizedOpenSSHPEM,
+            dataToSign: corrupt ? Data("not-the-session".utf8) : sessionID,
+            flags: 0x02
+        )
+        var w = SSHWireWriter()
+        w.writeByte(27) // SSH_AGENTC_EXTENSION
+        w.writeString("session-bind@openssh.com")
+        w.writeData(host.publicKeyBlob)
+        w.writeData(sessionID)
+        w.writeData(signature)
+        w.writeByte(forwarding ? 1 : 0)
+        return w.data
+    }
+
+    /// Sends one framed agent message and returns the reply's message type.
+    private static func agentRoundTrip(_ fd: Int32, _ payload: Data) throws -> UInt8 {
+        var framed = SSHWireWriter()
+        framed.writeData(payload)
+        let bytes = Array(framed.data)
+        guard bytes.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == bytes.count else { throw POSIXError(.EIO) }
+        var header = [UInt8](repeating: 0, count: 4)
+        guard header.withUnsafeMutableBytes({ recv(fd, $0.baseAddress, 4, MSG_WAITALL) }) == 4 else { throw POSIXError(.ETIMEDOUT) }
+        let len = Int(header[0]) << 24 | Int(header[1]) << 16 | Int(header[2]) << 8 | Int(header[3])
+        var body = [UInt8](repeating: 0, count: len)
+        guard body.withUnsafeMutableBytes({ recv(fd, $0.baseAddress, len, MSG_WAITALL) }) == len else { throw POSIXError(.ETIMEDOUT) }
+        return body[0]
+    }
+
+    private static func connectUnixSocket(_ path: String) throws -> Int32 {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         var addr = sockaddr_un()
