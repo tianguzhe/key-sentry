@@ -292,6 +292,68 @@ public struct ManagedHost: Codable, Sendable, Identifiable, Equatable {
     }
 }
 
+public enum HostValidationError: Error, LocalizedError, Sendable, Equatable {
+    case invalidField(field: String, value: String)
+    case invalidPort(Int)
+    case forbiddenOption(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidField(let field, let value):
+            return "主机字段「\(field)」不合法：\(value.debugDescription)（不能为空，不能含空白、控制字符、引号、#、通配符，不能以 - 开头）"
+        case .invalidPort(let port):
+            return "端口 \(port) 超出范围 1–65535"
+        case .forbiddenOption(let keyword):
+            return "附加选项不允许使用 \(keyword)：该指令会在本机执行命令/加载代码或破坏配置结构（跳板机请改用 ProxyJump）"
+        }
+    }
+}
+
+extension ManagedHost {
+    /// ssh_config keywords rejected in `extraOptions`.
+    /// Hosts can arrive from imported `.keysentry` bundles, i.e. untrusted input, and are rendered into
+    /// `~/.ssh/config.d/keysentry.conf`. These keywords run local commands or load native code on the next
+    /// `ssh` invocation (ProxyCommand, LocalCommand, KnownHostsCommand, PKCS11Provider, SecurityKeyProvider,
+    /// XAuthLocation, `Match exec`), or escape this host's block (Host, Match, Include).
+    /// Same policy as 1Password's managed SSH config: a deny-list of exec-capable directives; ProxyJump stays allowed.
+    static let forbiddenExtraOptionKeywords: Set<String> = [
+        "host", "match", "include",
+        "proxycommand", "localcommand", "permitlocalcommand", "knownhostscommand",
+        "pkcs11provider", "securitykeyprovider", "xauthlocation",
+    ]
+
+    /// Characters that would break out of a single ssh_config token or be re-parsed as a pattern/comment.
+    private static let forbiddenTokenCharacters = CharacterSet.whitespacesAndNewlines
+        .union(.controlCharacters)
+        .union(CharacterSet(charactersIn: "\"'\\#*?!,"))
+
+    /// Validates every field that is rendered into ssh_config or passed to `/usr/bin/ssh` argv.
+    /// Throws `HostValidationError` on the first violation.
+    public func validate() throws {
+        for (field, value) in [("别名", alias), ("HostName", hostName), ("User", user)] {
+            guard !value.isEmpty,
+                  !value.hasPrefix("-"),
+                  value.unicodeScalars.allSatisfy({ !Self.forbiddenTokenCharacters.contains($0) }) else {
+                throw HostValidationError.invalidField(field: field, value: value)
+            }
+        }
+        guard (1...65_535).contains(port) else { throw HostValidationError.invalidPort(port) }
+
+        for rawLine in extraOptions.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            guard line.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+                throw HostValidationError.invalidField(field: "附加选项", value: line)
+            }
+            // ssh_config accepts both "Keyword value" and "Keyword=value".
+            let keyword = line.prefix { !$0.isWhitespace && $0 != "=" }
+            if Self.forbiddenExtraOptionKeywords.contains(keyword.lowercased()) {
+                throw HostValidationError.forbiddenOption(String(keyword))
+            }
+        }
+    }
+}
+
 public enum SigningDecision: String, Codable, Sendable {
     case approvedOnce
     case approvedCached

@@ -162,7 +162,7 @@ public final class AppState {
         isBusy = true
         defer { isBusy = false }
         do {
-            let restored = try await store.restoreNewVault(
+            let (restored, skippedHosts) = try await store.restoreNewVault(
                 from: url,
                 exportPassword: exportPassword,
                 newMasterPassword: newMasterPassword
@@ -173,6 +173,7 @@ public final class AppState {
             await syncAgentState()
             refreshScan()
             statusBanner = "已从加密迁移包恢复 \(restored.keys.count) 把密钥和 \(restored.hosts.count) 个主机配置"
+                + Self.skippedHostsNote(skippedHosts)
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -192,8 +193,16 @@ public final class AppState {
     private func syncAgentState() async {
         await agentServer.coordinator.updateKeys(payload.keys, unlocked: isUnlocked)
         if isUnlocked && isTakeoverEnabled {
-            try? SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+            do {
+                try SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+            } catch {
+                errorBanner = "同步 SSH 配置失败：\(error.localizedDescription)"
+            }
         }
+    }
+
+    private static func skippedHostsNote(_ count: Int) -> String {
+        count > 0 ? "；已丢弃 \(count) 个含不安全配置（可执行命令/注入）的主机" : ""
     }
 
     // MARK: - Signing Approval & Audit
@@ -415,6 +424,7 @@ public final class AppState {
     public func upsertHost(_ host: ManagedHost) async {
         clearBanners()
         do {
+            try host.validate()
             payload = try await store.update { p in
                 if let idx = p.hosts.firstIndex(where: { $0.id == host.id }) {
                     p.hosts[idx] = host
@@ -551,7 +561,11 @@ public final class AppState {
         }
 
         // Automatically enable non-intrusive config.d takeover
-        try? SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+        do {
+            try SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+        } catch {
+            failures.append("SSH 配置接管：\(error.localizedDescription)")
+        }
         isTakeoverEnabled = SSHConfigManager.isTakeoverEnabled()
         refreshScan()
 
@@ -713,6 +727,7 @@ public final class AppState {
             await syncAgentState()
             refreshScan()
             statusBanner = "已合并导入 \(res.addedKeys) 把新密钥与 \(res.addedHosts) 个新主机"
+                + Self.skippedHostsNote(res.skippedHosts)
         } catch {
             errorBanner = error.localizedDescription
         }

@@ -281,7 +281,9 @@ public enum RemoteSSHTools {
                     args.append(contentsOf: ["-i", url.path])
                 }
             }
-            args.append("\(user)@\(host)")
+            // "--" ends option parsing: user/host may come from known_hosts or imported bundles, and a
+            // value like "-oProxyCommand=..." would otherwise be parsed by ssh as an option (local RCE).
+            args.append(contentsOf: ["--", "\(user)@\(host)"])
             if !isGitService {
                 args.append("hostname")
             }
@@ -384,6 +386,7 @@ public enum RemoteSSHTools {
             "-o", "IdentityAgent=\(agentSocketURL.path)",
             "-i", pubURL.path,
             "-p", "\(port)",
+            "--", // see autoMatchKeyAuthentication: destination must never be parsed as an option
             "\(user)@\(host)",
         ]
         if !isGitService {
@@ -500,8 +503,10 @@ public enum RemoteSSHTools {
     public static func deployCommandSnippet(publicKeyLine: String, user: String, host: String, port: Int = 22) -> String {
         let escapedPub = publicKeyLine.replacingOccurrences(of: "'", with: "'\"'\"'")
         let portFlag = port == 22 ? "" : "-p \(port) "
+        // The snippet is pasted into the user's shell, so the destination is shell-quoted and preceded by "--".
+        let destination = "'" + "\(user)@\(host)".replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
         return """
-        ssh \(portFlag)\(user)@\(host) 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -Fqx '\''\(escapedPub)'\'' ~/.ssh/authorized_keys || printf "%s\\n" '\''\(escapedPub)'\'' >> ~/.ssh/authorized_keys'
+        ssh \(portFlag)-- \(destination) 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -Fqx '\''\(escapedPub)'\'' ~/.ssh/authorized_keys || printf "%s\\n" '\''\(escapedPub)'\'' >> ~/.ssh/authorized_keys'
         """
     }
 
@@ -520,6 +525,7 @@ public enum RemoteSSHTools {
             "-o", "ConnectTimeout=8",
             "-o", "StrictHostKeyChecking=accept-new",
             "-p", "\(port)",
+            "--", // see autoMatchKeyAuthentication
             "\(user)@\(host)",
             remoteCmd,
         ]
@@ -538,6 +544,7 @@ public enum RemoteSSHTools {
         let args = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=8",
+            "--", // see autoMatchKeyAuthentication
             alias,
             "hostname",
         ]
@@ -557,6 +564,7 @@ public enum RemoteSSHTools {
         let args = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=8",
+            "--", // see autoMatchKeyAuthentication
             hostAlias,
             remoteCmd,
         ]

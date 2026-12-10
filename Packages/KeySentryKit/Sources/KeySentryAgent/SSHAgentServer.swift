@@ -388,13 +388,20 @@ public final class SSHAgentServer: @unchecked Sendable {
 
         let caller = ProcessInspector.inspect(socketFD: clientFD)
         let coord = self.coordinator
-        Task.detached(priority: .userInitiated) {
-            await Self.serveClient(fd: clientFD, caller: caller, coordinator: coord)
+        // One dedicated OS thread per client: the protocol loop blocks in read(), and clients may stay
+        // connected indefinitely (ControlMaster, ForwardAgent, idle sockets). Running this on the Swift
+        // cooperative pool (only ~CPU-count threads) would let a handful of idle clients starve every
+        // actor in the process, including this coordinator, and freeze all signing.
+        let thread = Thread {
+            Self.serveClient(fd: clientFD, caller: caller, coordinator: coord)
             close(clientFD)
         }
+        thread.name = "app.keysentry.ssh-agent.client"
+        thread.qualityOfService = .userInitiated
+        thread.start()
     }
 
-    private static func serveClient(fd: Int32, caller: AgentCallerInfo, coordinator: SSHAgentCoordinator) async {
+    private static func serveClient(fd: Int32, caller: AgentCallerInfo, coordinator: SSHAgentCoordinator) {
         while true {
             guard let lenBytes = readExact(fd: fd, count: 4) else { break }
             let msgLen = (UInt32(lenBytes[0]) << 24)
@@ -410,7 +417,7 @@ public final class SSHAgentServer: @unchecked Sendable {
 
             switch msgType {
             case msgRequestIdentities:
-                let identities = await coordinator.advertisedIdentities()
+                let identities = runBlocking { await coordinator.advertisedIdentities() }
                 var w = SSHWireWriter()
                 w.writeByte(msgIdentitiesAnswer)
                 w.writeUInt32(UInt32(identities.count))
@@ -425,12 +432,14 @@ public final class SSHAgentServer: @unchecked Sendable {
                 if let keyBlob = try? r.readData(),
                    let dataToSign = try? r.readData(),
                    let flags = try? r.readUInt32(),
-                   let sigBlob = await coordinator.handleSignRequest(
-                       keyBlob: keyBlob,
-                       dataToSign: dataToSign,
-                       flags: flags,
-                       caller: caller
-                   ) {
+                   let sigBlob = runBlocking({
+                       await coordinator.handleSignRequest(
+                           keyBlob: keyBlob,
+                           dataToSign: dataToSign,
+                           flags: flags,
+                           caller: caller
+                       )
+                   }) {
                     var w = SSHWireWriter()
                     w.writeByte(msgSignResponse)
                     w.writeData(sigBlob)
@@ -447,6 +456,21 @@ public final class SSHAgentServer: @unchecked Sendable {
                 break
             }
         }
+    }
+
+    /// Bridges a client thread into the async coordinator. Blocking on the semaphore is safe only because
+    /// callers run on the dedicated client threads created in `acceptIncoming`, never on the cooperative pool.
+    /// The wait is unbounded on purpose: a sign request may sit on a user approval prompt, which is always
+    /// resolved (approve/deny/close, or deny-on-lock).
+    private static func runBlocking<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> T {
+        let box = BlockingResultBox<T>()
+        let done = DispatchSemaphore(value: 0)
+        Task {
+            box.set(await operation())
+            done.signal()
+        }
+        done.wait()
+        return box.take()
     }
 
     private static func readExact(fd: Int32, count: Int) -> Data? {
@@ -483,5 +507,19 @@ public final class SSHAgentServer: @unchecked Sendable {
             written += n
         }
         return true
+    }
+}
+
+private final class BlockingResultBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T?
+
+    func set(_ newValue: T) {
+        lock.withLock { value = newValue }
+    }
+
+    /// Only called after the producing task has signalled, so the value is always present.
+    func take() -> T {
+        lock.withLock { value! }
     }
 }

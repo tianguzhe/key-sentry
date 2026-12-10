@@ -330,7 +330,8 @@ public actor VaultStore {
     }
 
     /// Imports keys and hosts from an encrypted `.keysentry` bundle, deduplicating by SHA-256 fingerprint.
-    public func importEncryptedBundle(from sourceURL: URL, exportPassword: String) throws -> (addedKeys: Int, addedHosts: Int) {
+    /// Bundles are untrusted input: hosts failing `ManagedHost.validate()` are dropped and counted in `skippedHosts`.
+    public func importEncryptedBundle(from sourceURL: URL, exportPassword: String) throws -> (addedKeys: Int, addedHosts: Int, skippedHosts: Int) {
         let envelope = try readEnvelope(from: sourceURL)
         let imported = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
         guard var current = payload, let activeKey, let salt, let vaultID else {
@@ -350,7 +351,8 @@ public actor VaultStore {
             }
         }
         let existingAliases = Set(current.hosts.map(\.alias))
-        for var host in imported.hosts {
+        let (safeHosts, skippedHosts) = Self.partitionSafeHosts(imported.hosts)
+        for var host in safeHosts {
             if let kid = host.keyID, let mapped = keyIDRemap[kid] {
                 host.keyID = mapped
             }
@@ -369,14 +371,17 @@ public actor VaultStore {
         )
         try writeEnvelope(outEnvelope)
         self.payload = current
-        return (addedKeys, addedHosts)
+        return (addedKeys, addedHosts, skippedHosts)
     }
 
     /// Creates a brand new vault directly from an encrypted `.keysentry` backup (migration to a new Mac).
-    public func restoreNewVault(from sourceURL: URL, exportPassword: String, newMasterPassword: String) throws -> VaultPayload {
+    /// Hosts failing `ManagedHost.validate()` are dropped (see `importEncryptedBundle`).
+    public func restoreNewVault(from sourceURL: URL, exportPassword: String, newMasterPassword: String) throws -> (payload: VaultPayload, skippedHosts: Int) {
         guard !isInitialized else { throw VaultError.alreadyExists }
         let envelope = try readEnvelope(from: sourceURL)
-        let restored = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
+        var restored = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
+        let (safeHosts, skippedHosts) = Self.partitionSafeHosts(restored.hosts)
+        restored.hosts = safeHosts
         let id = envelope.vaultID
         let salt = try VaultCrypto.randomBytes(16)
         let key = try VaultCrypto.deriveKey(password: newMasterPassword, salt: salt, params: kdfParameters)
@@ -392,7 +397,12 @@ public actor VaultStore {
         self.salt = salt
         self.activeKey = key
         self.payload = restored
-        return restored
+        return (restored, skippedHosts)
+    }
+
+    private static func partitionSafeHosts(_ hosts: [ManagedHost]) -> (safe: [ManagedHost], skipped: Int) {
+        let safe = hosts.filter { (try? $0.validate()) != nil }
+        return (safe, hosts.count - safe.count)
     }
 
     private func writeEnvelope(_ envelope: VaultEnvelope, to url: URL? = nil) throws {

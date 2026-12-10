@@ -76,10 +76,10 @@ final class KeySentryKitTests: XCTestCase {
             exportPassword: "Export#StrongPass99",
             newMasterPassword: "NewMac#MasterPass"
         )
-        XCTAssertEqual(restored.keys.count, 1)
-        XCTAssertEqual(restored.keys[0].fingerprintSHA256, ed.fingerprintSHA256)
-        XCTAssertEqual(restored.hosts.count, 1)
-        XCTAssertEqual(restored.hosts[0].alias, "rn")
+        XCTAssertEqual(restored.payload.keys.count, 1)
+        XCTAssertEqual(restored.payload.keys[0].fingerprintSHA256, ed.fingerprintSHA256)
+        XCTAssertEqual(restored.payload.hosts.count, 1)
+        XCTAssertEqual(restored.payload.hosts[0].alias, "rn")
     }
 
     // MARK: - 2. Ed25519 / ECDSA / RSA In-Memory Signing & High-Strength OpenSSH bcrypt Export
@@ -399,5 +399,140 @@ final class KeySentryKitTests: XCTestCase {
         let reverted = try String(contentsOf: mainConfig, encoding: .utf8)
         XCTAssertTrue(reverted.contains("Host custom-manual"))
         XCTAssertFalse(reverted.contains("keysentry.conf"))
+    }
+
+    // MARK: - 6. Hardening Regressions
+
+    /// Idle clients (ControlMaster / ForwardAgent / stuck sockets) must not starve the agent.
+    /// Deliberately synchronous so the test itself never occupies a cooperative-pool thread.
+    func testAgentStaysResponsiveWithManyIdleClients() throws {
+        let dir = try makeTempDir("agent-idle")
+        let sockURL = dir.appendingPathComponent("a.sock")
+        let server = SSHAgentServer(socketURL: sockURL)
+        try server.start()
+        defer { server.stop() }
+
+        var idleClients: [Int32] = []
+        defer { idleClients.forEach { close($0) } }
+        for _ in 0..<(ProcessInfo.processInfo.activeProcessorCount * 2 + 4) {
+            idleClients.append(try connectUnixSocket(sockURL.path))
+        }
+        Thread.sleep(forTimeInterval: 0.3) // let the server accept all idle clients first
+
+        let fd = try connectUnixSocket(sockURL.path)
+        defer { close(fd) }
+        var timeout = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        let request: [UInt8] = [0, 0, 0, 1, 11] // SSH_AGENTC_REQUEST_IDENTITIES
+        XCTAssertEqual(request.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }, request.count)
+        var reply = [UInt8](repeating: 0, count: 9)
+        let n = reply.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, MSG_WAITALL) }
+        XCTAssertEqual(n, 9, "agent did not answer while idle clients were connected")
+        XCTAssertEqual(reply[4], 12) // SSH_AGENT_IDENTITIES_ANSWER
+    }
+
+    func testHostValidationBlocksSSHConfigInjection() throws {
+        let valid = ManagedHost(alias: "prod-web", hostName: "10.0.0.1", user: "deploy", extraOptions: "ProxyJump bastion\nForwardAgent no")
+        XCTAssertNoThrow(try valid.validate())
+
+        let malicious: [ManagedHost] = [
+            ManagedHost(alias: "x\n    ProxyCommand touch /tmp/pwn", hostName: "h"),
+            ManagedHost(alias: "x", hostName: "h\nHost *"),
+            ManagedHost(alias: "x", hostName: "h", user: "-oProxyCommand=sh"),
+            ManagedHost(alias: "-x", hostName: "h"),
+            ManagedHost(alias: "x", hostName: "h", port: 70_000),
+            ManagedHost(alias: "x", hostName: "h", extraOptions: "ProxyCommand nc %h %p"),
+            ManagedHost(alias: "x", hostName: "h", extraOptions: "  localcommand=open -a Calculator"),
+            ManagedHost(alias: "x", hostName: "h", extraOptions: "PKCS11Provider /tmp/evil.dylib"),
+            ManagedHost(alias: "x", hostName: "h", extraOptions: "Match exec \"sh -c id\""),
+            ManagedHost(alias: "x", hostName: "h", extraOptions: "Include /tmp/evil.conf"),
+        ]
+        for host in malicious {
+            XCTAssertThrowsError(try host.validate(), "should reject: \(host)")
+        }
+
+        // The config writer refuses to render an unsafe host even if validation was bypassed upstream.
+        let dir = try makeTempDir("config-inject")
+        let sshDir = dir.appendingPathComponent(".ssh", isDirectory: true)
+        XCTAssertThrowsError(try SSHConfigManager.syncManagedConfig(
+            keys: [],
+            hosts: [malicious[0]],
+            sshDirectory: sshDir,
+            pubDirectory: dir.appendingPathComponent("pub", isDirectory: true),
+            agentSocketURL: dir.appendingPathComponent("agent.sock")
+        ))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sshDir.appendingPathComponent("config.d/keysentry.conf").path))
+    }
+
+    func testImportedBundleDropsUnsafeHosts() async throws {
+        let dir = try makeTempDir("bundle-inject")
+        let source = VaultStore(vaultURL: dir.appendingPathComponent("src.ks"), kdfParameters: .fastForTests)
+        _ = try await source.createNew(masterPassword: "Master#Password2026")
+        // Simulate a crafted bundle: hosts are written directly, bypassing UI validation.
+        _ = try await source.update { p in
+            p.hosts = [
+                ManagedHost(alias: "good", hostName: "10.0.0.1"),
+                ManagedHost(alias: "evil", hostName: "10.0.0.2", extraOptions: "ProxyCommand touch /tmp/pwn"),
+            ]
+        }
+        let bundleURL = dir.appendingPathComponent("b.keysentry")
+        try await source.exportEncryptedBundle(to: bundleURL, exportPassword: "Export#StrongPass99")
+
+        let target = VaultStore(vaultURL: dir.appendingPathComponent("dst.ks"), kdfParameters: .fastForTests)
+        _ = try await target.createNew(masterPassword: "Master#Password2026")
+        let result = try await target.importEncryptedBundle(from: bundleURL, exportPassword: "Export#StrongPass99")
+        XCTAssertEqual(result.addedHosts, 1)
+        XCTAssertEqual(result.skippedHosts, 1)
+        let merged = try await target.currentPayload()
+        XCTAssertEqual(merged.hosts.map(\.alias), ["good"])
+
+        let restoreStore = VaultStore(vaultURL: dir.appendingPathComponent("restored.ks"), kdfParameters: .fastForTests)
+        let restored = try await restoreStore.restoreNewVault(
+            from: bundleURL,
+            exportPassword: "Export#StrongPass99",
+            newMasterPassword: "NewMac#MasterPass"
+        )
+        XCTAssertEqual(restored.payload.hosts.map(\.alias), ["good"])
+        XCTAssertEqual(restored.skippedHosts, 1)
+    }
+
+    /// A destination that looks like an option must never be parsed as one by /usr/bin/ssh.
+    func testRemoteSSHDestinationCannotInjectOptions() async throws {
+        let dir = try makeTempDir("ssh-argv")
+        let marker = dir.appendingPathComponent("pwned")
+        let evil = "-oProxyCommand=/usr/bin/touch \(marker.path)"
+
+        _ = try? await RemoteSSHTools.verifyHostConnectivity(alias: evil, agentSocketURL: dir.appendingPathComponent("none.sock"))
+        _ = try? await RemoteSSHTools.deployPublicKey(
+            publicKeyLine: "ssh-ed25519 AAAA test",
+            user: evil,
+            host: "127.0.0.1",
+            agentSocketURL: dir.appendingPathComponent("none.sock")
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "ssh executed an injected ProxyCommand")
+
+        let snippet = RemoteSSHTools.deployCommandSnippet(publicKeyLine: "ssh-ed25519 AAAA c", user: "u;id", host: "h", port: 22)
+        XCTAssertTrue(snippet.hasPrefix("ssh -- 'u;id@h' "), snippet)
+    }
+
+    private func connectUnixSocket(_ path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (i, b) in path.utf8.enumerated() { raw[i] = b }
+        }
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else {
+            close(fd)
+            throw POSIXError(.ECONNREFUSED)
+        }
+        return fd
     }
 }

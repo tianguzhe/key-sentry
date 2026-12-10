@@ -105,6 +105,12 @@ public enum SSHConfigManager {
         agentSocketURL: URL = KeySentryPaths.agentSocketURL,
         enableGlobalIdentityAgent: Bool = true
     ) throws {
+        // Defense in depth: hosts are rendered verbatim into ssh_config, so refuse to write anything
+        // if any host could inject directives, even if an upstream entry point forgot to validate.
+        for host in hosts {
+            try host.validate()
+        }
+
         let fm = FileManager.default
         let configDDir = sshDirectory.appendingPathComponent("config.d", isDirectory: true)
         let managedConfURL = configDDir.appendingPathComponent("keysentry.conf")
