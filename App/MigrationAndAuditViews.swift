@@ -177,9 +177,9 @@ struct MigrationWizardView: View {
                 }
 
                 // Step 3: Securely Shred Original Plaintext Private Keys
-                GroupBox("第 3 步：安全覆写并销毁 ~/.ssh/ 中的原明文私钥") {
+                GroupBox("第 3 步：删除 ~/.ssh/ 中的原明文私钥") {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("仅允许销毁已经成功迁入 KeySentry 加密保险库的磁盘私钥。销毁时将先随机字节覆写、再零字节覆写后删除文件。")
+                        Text("仅允许删除已经成功迁入 KeySentry 加密保险库的磁盘私钥。删除前会先用随机字节和零字节覆写文件内容；但 APFS 写时复制与 SSD 磨损均衡使覆写无法保证物理擦除旧数据块，请确保已开启 FileVault 全盘加密。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -206,11 +206,11 @@ struct MigrationWizardView: View {
             ConnectivityTestSheet(appState: appState, initialKeyID: nil)
         }
         .confirmationDialog("确认永久安全销毁 \(readyToShredKeys.count) 个本地明文私钥？", isPresented: $showShredConfirm) {
-            Button("确认覆写并删除原文件", role: .destructive) {
+            Button("确认删除原文件", role: .destructive) {
                 appState.shredMigratedLocalFiles(readyToShredKeys)
             }
         } message: {
-            Text("这些密钥已安全保存在 KeySentry 加密保险库中。原磁盘文件被覆写删除后无法从磁盘恢复。")
+            Text("这些密钥已安全保存在 KeySentry 加密保险库中。原文件删除后，磁盘上可能残留的旧数据块需依赖 FileVault 保护。")
         }
     }
 

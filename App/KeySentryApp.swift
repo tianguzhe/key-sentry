@@ -154,7 +154,7 @@ struct MenuBarContentView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("KeySentry")
                         .font(.headline)
-                    Text(appState.isUnlocked ? "已解锁 · 托管 \(appState.payload.keys.count) 把密钥" : "保险库已锁定（内存已清零）")
+                    Text(appState.isUnlocked ? "已解锁 · 托管 \(appState.payload.keys.count) 把密钥" : "保险库已锁定（已从内存释放私钥）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

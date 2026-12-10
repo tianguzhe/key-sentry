@@ -507,7 +507,7 @@ public final class AppState {
             case .shredPlaintextFile(let path):
                 try OpenSSHKeyCodec.secureDeleteFile(at: URL(fileURLWithPath: path))
                 refreshScan()
-                statusBanner = "已安全覆写并销毁本地明文私钥：\(URL(fileURLWithPath: path).lastPathComponent)"
+                statusBanner = "已删除本地明文私钥：\(URL(fileURLWithPath: path).lastPathComponent)"
             case .rotateWeakKey(let keyID):
                 await rotateWeakKeyToEd25519(keyID)
                 selectedSection = .keys
@@ -610,7 +610,7 @@ public final class AppState {
         }
         refreshScan()
         if errors.isEmpty {
-            statusBanner = "已安全覆写并销毁 \(deleted) 个本地明文私钥文件！当前 ~/.ssh/ 残余私钥：\(scanReport.localPrivateKeys.count)"
+            statusBanner = "已删除 \(deleted) 个本地明文私钥文件，当前 ~/.ssh/ 残余私钥：\(scanReport.localPrivateKeys.count)"
         } else {
             errorBanner = errors.joined(separator: "；")
         }

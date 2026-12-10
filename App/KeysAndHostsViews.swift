@@ -549,7 +549,7 @@ struct ImportKeySheet: View {
                 }
             }
 
-            Toggle("导入成功后立即安全覆写并销毁原磁盘文件", isOn: $shredSourceAfterImport)
+            Toggle("导入成功后删除原磁盘文件（先覆写再删除）", isOn: $shredSourceAfterImport)
                 .font(.caption)
 
             if let localError {
@@ -571,7 +571,15 @@ struct ImportKeySheet: View {
                                 policy: category.isHighValue ? .alwaysAsk : .approveForMinutes(5)
                             )
                             if shredSourceAfterImport {
-                                try? OpenSSHKeyCodec.secureDeleteFile(at: url)
+                                do {
+                                    try OpenSSHKeyCodec.secureDeleteFile(at: url)
+                                } catch {
+                                    // The key is already in the vault; report the leftover plaintext file instead of claiming success.
+                                    appState.refreshScan()
+                                    appState.errorBanner = "已导入「\(imported.name)」，但删除原文件失败：\(error.localizedDescription)"
+                                    dismiss()
+                                    return
+                                }
                                 appState.refreshScan()
                             }
                             appState.statusBanner = "已导入「\(imported.name)」"

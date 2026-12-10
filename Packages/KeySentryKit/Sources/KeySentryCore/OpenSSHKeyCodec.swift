@@ -137,7 +137,8 @@ public enum OpenSSHKeyCodec {
         guard bits >= 2048 else {
             throw SSHKeyCodecError.unsupportedKeyType("拒绝生成弱 RSA-\(bits) 密钥，最低要求 2048 位（推荐 4096 位或 Ed25519）")
         }
-        // Generate RSA key cleanly via ephemeral 0700 temp dir with ssh-keygen (guaranteed canonical OpenSSH format), then shred immediately.
+        // Generate via ssh-keygen in an ephemeral 0700 temp dir (canonical OpenSSH format). The unencrypted key touches
+        // disk briefly and is deleted right after; see secureDeleteFile for why that is not a guaranteed erase.
         return try withEphemeralSecureDirectory { dir in
             let keyFile = dir.appendingPathComponent("id_rsa")
             let res = try runProcess(
@@ -254,7 +255,8 @@ public enum OpenSSHKeyCodec {
         if meta.isEncrypted && passphrase == nil {
             throw SSHKeyCodecError.passphraseRequired
         }
-        // Use system ssh-keygen in ephemeral 0700 directory to safely decrypt / normalize into OpenSSH format, then shred.
+        // Use system ssh-keygen in an ephemeral 0700 directory to decrypt / normalize into OpenSSH format, then delete.
+        // The decrypted key touches disk briefly (see secureDeleteFile).
         return try withEphemeralSecureDirectory { dir in
             let tempKey = dir.appendingPathComponent("import_key")
             FileManager.default.createFile(atPath: tempKey.path, contents: data, attributes: [.posixPermissions: 0o600])
@@ -772,6 +774,11 @@ public enum OpenSSHKeyCodec {
 
     // MARK: - Ephemeral Secure Temp File & Secure Shredding
 
+    /// Overwrites a file with random bytes and zeros, then deletes it.
+    ///
+    /// Best effort only: on APFS (copy-on-write) and SSDs (wear levelling, TRIM) the overwrite usually lands on new
+    /// blocks, so the original data may remain physically recoverable. Real protection for data at rest is FileVault.
+    /// UI copy must not promise an unrecoverable erase.
     public static func secureDeleteFile(at url: URL) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { return }
