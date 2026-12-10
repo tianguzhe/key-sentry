@@ -3,8 +3,18 @@ import KeySentryAgent
 import KeySentryCore
 import SwiftUI
 
+@MainActor
+final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
+    var onWillTerminate: (@MainActor () -> Void)?
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
+    }
+}
+
 @main
 struct KeySentryApp: App {
+    @NSApplicationDelegateAdaptor(KeySentryAppDelegate.self) private var appDelegate
     @State private var appState: AppState
 
     init() {
@@ -21,6 +31,11 @@ struct KeySentryApp: App {
         WindowGroup("KeySentry · SSH 密钥安全托管", id: "main") {
             RootContainerView(appState: appState)
                 .frame(minWidth: 980, minHeight: 640)
+                .onAppear {
+                    appDelegate.onWillTerminate = { [appState] in
+                        appState.shutdown()
+                    }
+                }
         }
         .defaultSize(width: 1100, height: 720)
 
@@ -126,16 +141,6 @@ struct RootContainerView: View {
                 MainWorkspaceView(appState: appState)
             } else {
                 VaultGateView(appState: appState)
-            }
-        }
-        .onChange(of: appState.pendingApproval?.id) { _, _ in
-            SigningApprovalPanelController.shared.sync(request: appState.pendingApproval) { outcome, id in
-                appState.resolvePendingApproval(outcome, requestID: id)
-            }
-        }
-        .onAppear {
-            SigningApprovalPanelController.shared.sync(request: appState.pendingApproval) { outcome, id in
-                appState.resolvePendingApproval(outcome, requestID: id)
             }
         }
     }
@@ -247,7 +252,7 @@ struct MenuBarContentView: View {
                 }
 
                 Button("退出") {
-                    appState.agentServer.stop()
+                    appState.shutdown()
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.plain)

@@ -11,6 +11,7 @@ struct KeysWorkspaceView: View {
     @State private var showGenerateSheet: Bool = false
     @State private var showImportSheet: Bool = false
     @State private var editingKey: ManagedSSHKey?
+    @State private var keyPendingDeletion: ManagedSSHKey?
 
     private var filteredKeys: [ManagedSSHKey] {
         if searchText.isEmpty { return appState.payload.keys }
@@ -96,7 +97,7 @@ struct KeysWorkspaceView: View {
                             }
                             Divider()
                             Button("删除", role: .destructive) {
-                                Task { await appState.deleteKey(key.id) }
+                                keyPendingDeletion = key
                             }
                         }
                     }
@@ -121,6 +122,22 @@ struct KeysWorkspaceView: View {
         }
         .sheet(item: $editingKey) { key in
             EditKeyMetadataSheet(appState: appState, key: key)
+        }
+        .confirmationDialog(
+            "确认删除密钥「\(keyPendingDeletion?.name ?? "")」？",
+            isPresented: Binding(
+                get: { keyPendingDeletion != nil },
+                set: { if !$0 { keyPendingDeletion = nil } }
+            )
+        ) {
+            Button("确认删除", role: .destructive) {
+                if let target = keyPendingDeletion {
+                    keyPendingDeletion = nil
+                    Task { await appState.deleteKey(target.id) }
+                }
+            }
+        } message: {
+            Text("删除后将无法恢复，请确保已导出 .keysentry 备份或不再需要登录关联服务器。")
         }
     }
 }
@@ -561,15 +578,17 @@ struct ImportKeySheet: View {
                 Button("取消") { dismiss() }
                 Button("导入") {
                     guard let url = fileURL else { return }
+                    let pass = passphrase
                     Task {
                         do {
                             let imported = try await appState.importPrivateKeyFile(
                                 url: url,
-                                passphrase: passphrase.isEmpty ? nil : passphrase,
+                                passphrase: pass.isEmpty ? nil : pass,
                                 name: name,
                                 category: category,
                                 policy: category.isHighValue ? .alwaysAsk : .approveForMinutes(5)
                             )
+                            passphrase = ""
                             if shredSourceAfterImport {
                                 do {
                                     try OpenSSHKeyCodec.secureDeleteFile(at: url)
@@ -693,6 +712,8 @@ struct HighStrengthOpenSSHExportSheet: View {
                     panel.nameFieldStringValue = "id_\(key.name.replacingOccurrences(of: " ", with: "_"))_encrypted"
                     if panel.runModal() == .OK, let url = panel.url {
                         let pw = passphrase
+                        passphrase = ""
+                        confirm = ""
                         dismiss()
                         Task {
                             await appState.exportHighStrengthOpenSSHKey(key: key, to: url, passphrase: pw)
@@ -789,6 +810,7 @@ struct HostDetailInspector: View {
     @Bindable var appState: AppState
     let host: ManagedHost
     @State private var showEdit = false
+    @State private var confirmDeleteHost = false
 
     var body: some View {
         ScrollView {
@@ -854,6 +876,14 @@ struct HostDetailInspector: View {
                             Text("ServerAliveInterval \(host.serverAliveInterval)s × \(host.serverAliveCountMax)")
                                 .font(.caption)
                         }
+                        if !host.extraOptions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            LabeledContent("附加 SSH 选项") {
+                                Text(host.extraOptions.trimmingCharacters(in: .whitespacesAndNewlines))
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
                     }
                     .padding(6)
                 }
@@ -907,7 +937,7 @@ struct HostDetailInspector: View {
                 HStack {
                     Spacer()
                     Button("删除主机配置", role: .destructive) {
-                        Task { await appState.deleteHost(host.id) }
+                        confirmDeleteHost = true
                     }
                 }
             }
@@ -915,6 +945,13 @@ struct HostDetailInspector: View {
         }
         .sheet(isPresented: $showEdit) {
             EditHostSheet(appState: appState, existing: host)
+        }
+        .confirmationDialog("确认删除主机「\(host.alias)」？", isPresented: $confirmDeleteHost) {
+            Button("确认删除", role: .destructive) {
+                Task { await appState.deleteHost(host.id) }
+            }
+        } message: {
+            Text("将从 KeySentry 受管主机列表及 ~/.ssh/config.d/keysentry.conf 中移除该配置（不会删除保险库内的密钥）。")
         }
     }
 }

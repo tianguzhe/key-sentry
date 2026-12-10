@@ -160,137 +160,186 @@ public enum RiskScanner {
                 ))
             }
 
-            if let items = try? fm.contentsOfDirectory(at: sshDirectory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
-                for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let resolvedSSHRoot = sshDirectory.resolvingSymlinksInPath().path
+            var candidateURLs: [URL] = []
+            if let enumerator = fm.enumerator(
+                at: sshDirectory,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey],
+                options: [.skipsPackageDescendants]
+            ) {
+                for case let url as URL in enumerator {
                     let name = url.lastPathComponent
                     if ignoredFilenames.contains(name) { continue }
-                    let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
-                    guard values?.isRegularFile == true else { continue }
-
-                    // Check OpenSSH CA cert files (*.pub with -cert)
-                    if name.hasSuffix(".pub") {
-                        if let text = try? String(contentsOf: url, encoding: .utf8),
-                           text.contains("-cert-v01@openssh.com"),
-                           let parsed = try? OpenSSHKeyCodec.parseCertificateLine(text) {
-                            if parsed.info.isExpired(at: now) {
-                                findings.append(RiskFinding(
-                                    severity: .critical,
-                                    category: .expiredCertificate,
-                                    title: "本地证书已过期：\(name)",
-                                    detail: "证书 Key ID「\(parsed.info.keyID)」已于 \(formatDate(parsed.info.validBefore)) 过期。",
-                                    recommendation: "请向 CA 重新签发证书并移除过期文件。",
-                                    targetPath: url.path
-                                ))
-                            } else if parsed.info.isExpiringSoon(withinDays: 7, at: now) {
-                                findings.append(RiskFinding(
-                                    severity: .warning,
-                                    category: .expiringCertificate,
-                                    title: "本地证书即将过期：\(name)",
-                                    detail: "证书将于 \(formatDate(parsed.info.validBefore)) 到期。",
-                                    recommendation: "请尽快续签证书。",
-                                    targetPath: url.path
-                                ))
-                            }
-                        } else if let text = try? String(contentsOf: url, encoding: .utf8),
-                                  let parsedPub = try? OpenSSHKeyCodec.parsePublicKeyLine(text),
-                                  parsedPub.algorithm.securityLevel >= .warning {
-                            findings.append(RiskFinding(
-                                severity: parsedPub.algorithm.securityLevel,
-                                category: .weakAlgorithm,
-                                title: "弱算法公钥：\(name)（\(parsedPub.algorithm.displayName)）",
-                                detail: parsedPub.algorithm.securityReason,
-                                recommendation: "建议替换为 Ed25519 密钥并同步清理远端 authorized_keys。",
-                                targetPath: url.path
-                            ))
+                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
+                    if values?.isDirectory == true {
+                        // Skip config.d (holds SSH config fragments, e.g. keysentry.conf) and nested .git directories.
+                        if name == "config.d" || name == ".git" {
+                            enumerator.skipDescendants()
                         }
                         continue
                     }
-
-                    // Inspect potential private keys
-                    guard let fileData = try? Data(contentsOf: url),
-                          fileData.count <= 256_000,
-                          let meta = try? OpenSSHKeyCodec.inspectPrivateKeyData(fileData) else {
-                        continue
-                    }
-
-                    let perms = posixPermissions(of: url) ?? 0o600
-                    let pubURL = URL(fileURLWithPath: url.path + ".pub")
-                    let certURL = URL(fileURLWithPath: url.path + "-cert.pub")
-                    let inVault = meta.fingerprintSHA256.map { vaultFingerprints.contains($0) } ?? false
-
-                    discoveredKeys.append(DiscoveredLocalKey(
-                        fileURL: url,
-                        fileName: name,
-                        metadata: meta,
-                        posixPermissions: perms,
-                        companionPublicKeyURL: fm.fileExists(atPath: pubURL.path) ? pubURL : nil,
-                        companionCertURL: fm.fileExists(atPath: certURL.path) ? certURL : nil,
-                        alreadyInVault: inVault
-                    ))
-
-                    // Finding: loose permissions (e.g. 0644)
-                    if (perms & 0o077) != 0 {
-                        findings.append(RiskFinding(
-                            severity: .critical,
-                            category: .loosePermissions,
-                            title: "私钥权限过宽：\(name)（\(String(format: "%04o", perms))）",
-                            detail: "私钥文件 \(url.path) 允许同机其他用户读取，OpenSSH 会直接忽略该私钥。",
-                            recommendation: "建议迁入 KeySentry 保险库并销毁原文件，或先修复权限为 0600。",
-                            targetPath: url.path,
-                            action: .fixPermissions(path: url.path, targetMode: 0o600)
-                        ))
-                    }
-
-                    // Finding: weak algorithm (RSA < 2048, DSA, RSA 2048)
-                    if meta.algorithm.securityLevel >= .warning {
-                        findings.append(RiskFinding(
-                            severity: meta.algorithm.securityLevel,
-                            category: .weakAlgorithm,
-                            title: "本地弱算法私钥：\(name)（\(meta.algorithm.displayName)）",
-                            detail: meta.algorithm.securityReason,
-                            recommendation: "立即在 KeySentry 生成新的 Ed25519 密钥替换该旧密钥，并销毁本地文件。",
-                            targetPath: url.path
-                        ))
-                    }
-
-                    // Finding: unencrypted plaintext key on disk
-                    if !meta.isEncrypted {
-                        findings.append(RiskFinding(
-                            severity: .critical,
-                            category: .noPassphrase,
-                            title: "磁盘存在无口令明文私钥：\(name)",
-                            detail: "文件 \(url.path) 未设口令且直接暴露在 ~/.ssh/，本机任意非沙盒软件或脚本均可直接读取上传。",
-                            recommendation: inVault
-                                ? "该密钥已在 KeySentry 保险库托管，验证连通后请立即安全销毁本地明文文件。"
-                                : "请使用「零明文迁移向导」将其迁入 KeySentry 加密保险库，验证后销毁原文件。",
-                            targetPath: url.path,
-                            action: inVault ? .shredPlaintextFile(path: url.path) : .migrateToVault(path: url.path)
-                        ))
-                    } else {
-                        findings.append(RiskFinding(
-                            severity: .warning,
-                            category: .plaintextOnDisk,
-                            title: "磁盘仍留存私钥文件：\(name)",
-                            detail: "尽管已加密，但文件仍位于 ~/.ssh/ 目录，可被离线窃取爆破。",
-                            recommendation: inVault
-                                ? "已在保险库中托管，建议验证后安全清理磁盘副本。"
-                                : "建议迁入 KeySentry 统一托管以实现本地零私钥落盘。",
-                            targetPath: url.path,
-                            action: inVault ? .shredPlaintextFile(path: url.path) : .migrateToVault(path: url.path)
-                        ))
+                    // Inspect both regular files and symlinks pointing to regular files so hidden or linked keys aren't missed.
+                    if values?.isRegularFile == true {
+                        candidateURLs.append(url)
+                    } else if values?.isSymbolicLink == true {
+                        var isDir: ObjCBool = false
+                        if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
+                            candidateURLs.append(url)
+                        }
                     }
                 }
             }
 
-            // Scan ~/.ssh/config for weak SHA-1 / ssh-dss algorithms
-            let configURL = sshDirectory.appendingPathComponent("config")
-            if let cfgText = try? String(contentsOf: configURL, encoding: .utf8) {
-                let lower = cfgText.lowercased()
-                if lower.contains("ssh-dss") || lower.contains("+ssh-rsa") || lower.contains("diffie-hellman-group1-sha1") {
+            for url in candidateURLs.sorted(by: { $0.path < $1.path }) {
+                let resolvedPath = url.resolvingSymlinksInPath().path
+                let relativeName: String
+                if url.deletingLastPathComponent().resolvingSymlinksInPath().path == resolvedSSHRoot {
+                    relativeName = url.lastPathComponent
+                } else if resolvedPath.hasPrefix(resolvedSSHRoot + "/") {
+                    relativeName = String(resolvedPath.dropFirst(resolvedSSHRoot.count + 1))
+                } else {
+                    relativeName = url.lastPathComponent
+                }
+                let name = relativeName
+
+                // Check OpenSSH CA cert files (*.pub with -cert)
+                if name.hasSuffix(".pub") {
+                    if let text = try? String(contentsOf: url, encoding: .utf8),
+                       text.contains("-cert-v01@openssh.com"),
+                       let parsed = try? OpenSSHKeyCodec.parseCertificateLine(text) {
+                        if parsed.info.isExpired(at: now) {
+                            findings.append(RiskFinding(
+                                severity: .critical,
+                                category: .expiredCertificate,
+                                title: "本地证书已过期：\(name)",
+                                detail: "证书 Key ID「\(parsed.info.keyID)」已于 \(formatDate(parsed.info.validBefore)) 过期。",
+                                recommendation: "请向 CA 重新签发证书并移除过期文件。",
+                                targetPath: url.path
+                            ))
+                        } else if parsed.info.isExpiringSoon(withinDays: 7, at: now) {
+                            findings.append(RiskFinding(
+                                severity: .warning,
+                                category: .expiringCertificate,
+                                title: "本地证书即将过期：\(name)",
+                                detail: "证书将于 \(formatDate(parsed.info.validBefore)) 到期。",
+                                recommendation: "请尽快续签证书。",
+                                targetPath: url.path
+                            ))
+                        }
+                    } else if let text = try? String(contentsOf: url, encoding: .utf8),
+                              let parsedPub = try? OpenSSHKeyCodec.parsePublicKeyLine(text),
+                              parsedPub.algorithm.securityLevel >= .warning {
+                        findings.append(RiskFinding(
+                            severity: parsedPub.algorithm.securityLevel,
+                            category: .weakAlgorithm,
+                            title: "弱算法公钥：\(name)（\(parsedPub.algorithm.displayName)）",
+                            detail: parsedPub.algorithm.securityReason,
+                            recommendation: "建议替换为 Ed25519 密钥并同步清理远端 authorized_keys。",
+                            targetPath: url.path
+                        ))
+                    }
+                    continue
+                }
+
+                // Inspect potential private keys
+                guard let fileData = try? Data(contentsOf: url),
+                      fileData.count <= 256_000,
+                      let meta = try? OpenSSHKeyCodec.inspectPrivateKeyData(fileData) else {
+                    continue
+                }
+
+                let perms = posixPermissions(of: url) ?? 0o600
+                let pubURL = URL(fileURLWithPath: url.path + ".pub")
+                let certURL = URL(fileURLWithPath: url.path + "-cert.pub")
+                let inVault = meta.fingerprintSHA256.map { vaultFingerprints.contains($0) } ?? false
+
+                discoveredKeys.append(DiscoveredLocalKey(
+                    fileURL: url,
+                    fileName: name,
+                    metadata: meta,
+                    posixPermissions: perms,
+                    companionPublicKeyURL: fm.fileExists(atPath: pubURL.path) ? pubURL : nil,
+                    companionCertURL: fm.fileExists(atPath: certURL.path) ? certURL : nil,
+                    alreadyInVault: inVault
+                ))
+
+                // Finding: loose permissions (e.g. 0644)
+                if (perms & 0o077) != 0 {
+                    findings.append(RiskFinding(
+                        severity: .critical,
+                        category: .loosePermissions,
+                        title: "私钥权限过宽：\(name)（\(String(format: "%04o", perms))）",
+                        detail: "私钥文件 \(url.path) 允许同机其他用户读取，OpenSSH 会直接忽略该私钥。",
+                        recommendation: "建议迁入 KeySentry 保险库并销毁原文件，或先修复权限为 0600。",
+                        targetPath: url.path,
+                        action: .fixPermissions(path: url.path, targetMode: 0o600)
+                    ))
+                }
+
+                // Finding: weak algorithm (RSA < 2048, DSA, RSA 2048)
+                if meta.algorithm.securityLevel >= .warning {
+                    findings.append(RiskFinding(
+                        severity: meta.algorithm.securityLevel,
+                        category: .weakAlgorithm,
+                        title: "本地弱算法私钥：\(name)（\(meta.algorithm.displayName)）",
+                        detail: meta.algorithm.securityReason,
+                        recommendation: "立即在 KeySentry 生成新的 Ed25519 密钥替换该旧密钥，并销毁本地文件。",
+                        targetPath: url.path
+                    ))
+                }
+
+                // Finding: unencrypted plaintext key on disk
+                if !meta.isEncrypted {
+                    findings.append(RiskFinding(
+                        severity: .critical,
+                        category: .noPassphrase,
+                        title: "磁盘存在无口令明文私钥：\(name)",
+                        detail: "文件 \(url.path) 未设口令且直接暴露在 ~/.ssh/，本机任意非沙盒软件或脚本均可直接读取上传。",
+                        recommendation: inVault
+                            ? "该密钥已在 KeySentry 保险库托管，验证连通后请立即安全销毁本地明文文件。"
+                            : "请使用「零明文迁移向导」将其迁入 KeySentry 加密保险库，验证后销毁原文件。",
+                        targetPath: url.path,
+                        action: inVault ? .shredPlaintextFile(path: url.path) : .migrateToVault(path: url.path)
+                    ))
+                } else {
+                    findings.append(RiskFinding(
+                        severity: .warning,
+                        category: .plaintextOnDisk,
+                        title: "磁盘仍留存私钥文件：\(name)",
+                        detail: "尽管已加密，但文件仍位于 ~/.ssh/ 目录，可被离线窃取爆破。",
+                        recommendation: inVault
+                            ? "已在保险库中托管，建议验证后安全清理磁盘副本。"
+                            : "建议迁入 KeySentry 统一托管以实现本地零私钥落盘。",
+                        targetPath: url.path,
+                        action: inVault ? .shredPlaintextFile(path: url.path) : .migrateToVault(path: url.path)
+                    ))
+                }
+            }
+
+            // Scan ~/.ssh/config and ~/.ssh/config.d/*.conf (ignoring comment lines) for weak SHA-1 / ssh-dss algorithms
+            var configFilesToScan: [URL] = [sshDirectory.appendingPathComponent("config")]
+            let configDURL = sshDirectory.appendingPathComponent("config.d", isDirectory: true)
+            if let fragments = try? fm.contentsOfDirectory(at: configDURL, includingPropertiesForKeys: nil) {
+                configFilesToScan.append(contentsOf: fragments.filter {
+                    $0.lastPathComponent != "keysentry.conf" && $0.pathExtension == "conf"
+                }.sorted(by: { $0.path < $1.path }))
+            }
+            for configURL in configFilesToScan {
+                guard let cfgText = try? String(contentsOf: configURL, encoding: .utf8) else { continue }
+                let hasWeakDirective = cfgText.components(separatedBy: .newlines).contains { rawLine in
+                    let line = rawLine.trimmingCharacters(in: .whitespaces)
+                    guard !line.isEmpty, !line.hasPrefix("#") else { return false }
+                    let lower = line.lowercased()
+                    return lower.contains("ssh-dss") || lower.contains("+ssh-rsa") || lower.contains("diffie-hellman-group1-sha1")
+                }
+                if hasWeakDirective {
+                    let displayName = configURL.lastPathComponent == "config"
+                        ? "~/.ssh/config"
+                        : "~/.ssh/config.d/\(configURL.lastPathComponent)"
                     findings.append(RiskFinding(
                         severity: .critical,
                         category: .weakSSHConfig,
-                        title: "~/.ssh/config 启用了不安全的传统算法",
+                        title: "\(displayName) 启用了不安全的传统算法",
                         detail: "检测到 ssh-dss、+ssh-rsa（SHA-1）或 diffie-hellman-group1-sha1，存在降级与碰撞攻击风险。",
                         recommendation: "请尽快升级目标主机 OpenSSH 并移除传统 SHA-1 / DSA 兼容项。",
                         targetPath: configURL.path

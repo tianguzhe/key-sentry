@@ -100,10 +100,10 @@ public enum ProcessInspector {
             return ("SSH 签名请求", "", "")
         }
 
-        // Options in OpenSSH that take a separate argument
-        let optsWithArg: Set<String> = [
-            "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J",
-            "-L", "-l", "-m", "-O", "-o", "-P", "-p", "-Q", "-R", "-S", "-W", "-w",
+        // Single-letter OpenSSH options that take an argument (either separate or glued, e.g. -lroot / -p2222 / -4l root).
+        let optsWithArgChars: Set<Character> = [
+            "B", "b", "c", "D", "E", "e", "F", "I", "i", "J",
+            "L", "l", "m", "O", "o", "P", "p", "Q", "R", "S", "W", "w",
         ]
 
         var loginUserFromFlag: String?
@@ -117,21 +117,32 @@ public enum ProcessInspector {
             if arg == "--" {
                 positional.append(contentsOf: argv[(i + 1)...])
                 break
-            } else if arg == "-l", i + 1 < argv.count {
-                loginUserFromFlag = argv[i + 1]
-                i += 2
-                continue
-            } else if arg == "-p", i + 1 < argv.count {
-                portFromFlag = argv[i + 1]
-                i += 2
-                continue
-            } else if optsWithArg.contains(arg) {
-                i += 2
-                continue
-            } else if arg.hasPrefix("-") {
-                if arg.contains("T") { hasNoTTYFlag = true }
-                i += 1
-                continue
+            }
+            if arg.hasPrefix("-"), arg.count >= 2 {
+                let chars = Array(arg.dropFirst())
+                var consumedNextArg = false
+                for idx in chars.indices {
+                    let ch = chars[idx]
+                    if optsWithArgChars.contains(ch) {
+                        let inlineVal = idx + 1 < chars.count ? String(chars[(idx + 1)...]) : nil
+                        let optVal: String?
+                        if let inlineVal, !inlineVal.isEmpty {
+                            optVal = inlineVal
+                        } else if i + 1 < argv.count {
+                            optVal = argv[i + 1]
+                            consumedNextArg = true
+                        } else {
+                            optVal = nil
+                        }
+                        if ch == "l", let optVal { loginUserFromFlag = optVal }
+                        if ch == "p", let optVal { portFromFlag = optVal }
+                        // Everything after an option-with-arg belongs to its argument, not further flags.
+                        break
+                    } else if ch == "T" {
+                        hasNoTTYFlag = true
+                    }
+                }
+                i += consumedNextArg ? 2 : 1
             } else {
                 positional.append(arg)
                 i += 1

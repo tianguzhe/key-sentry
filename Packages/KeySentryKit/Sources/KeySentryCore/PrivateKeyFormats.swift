@@ -60,7 +60,7 @@ extension OpenSSHKeyCodec {
     }
 
     static func ecdsaMaterial(curve: ECCurve, scalar: Data, comment: String) throws -> ParsedPrivateKeyMaterial {
-        let d = leftPad(scalar, to: curve.scalarLength)
+        let d = try leftPadStrict(scalar, to: curve.scalarLength)
         let q: Data
         switch curve {
         case .p256: q = try P256.Signing.PrivateKey(rawRepresentation: d).publicKey.x963Representation
@@ -545,15 +545,18 @@ extension OpenSSHKeyCodec {
         guard (1...10_000_000).contains(iterations) else { throw SSHKeyCodecError.corruptedKey("PBKDF2 迭代次数无效") }
 
         var encAlg = try params.readSequence()
-        let (algorithm, keyLength): (CCAlgorithm, Int)
+        let (algorithm, keyLength, blockSize): (CCAlgorithm, Int, Int)
         switch try encAlg.readOID() {
-        case OID.aes128CBC: (algorithm, keyLength) = (CCAlgorithm(kCCAlgorithmAES), 16)
-        case OID.aes192CBC: (algorithm, keyLength) = (CCAlgorithm(kCCAlgorithmAES), 24)
-        case OID.aes256CBC: (algorithm, keyLength) = (CCAlgorithm(kCCAlgorithmAES), 32)
-        case OID.desEDE3CBC: (algorithm, keyLength) = (CCAlgorithm(kCCAlgorithm3DES), 24)
+        case OID.aes128CBC: (algorithm, keyLength, blockSize) = (CCAlgorithm(kCCAlgorithmAES), 16, 16)
+        case OID.aes192CBC: (algorithm, keyLength, blockSize) = (CCAlgorithm(kCCAlgorithmAES), 24, 16)
+        case OID.aes256CBC: (algorithm, keyLength, blockSize) = (CCAlgorithm(kCCAlgorithmAES), 32, 16)
+        case OID.desEDE3CBC: (algorithm, keyLength, blockSize) = (CCAlgorithm(kCCAlgorithm3DES), 24, 8)
         default: throw SSHKeyCodecError.unsupportedKeyType("PKCS#8 加密算法")
         }
         let iv = try encAlg.readOctetString()
+        guard iv.count == blockSize else {
+            throw SSHKeyCodecError.corruptedKey("PKCS#8 IV 长度无效（期望 \(blockSize) 字节，实际 \(iv.count) 字节）")
+        }
         let encrypted = try info.readOctetString()
 
         var key = [UInt8](repeating: 0, count: keyLength)
@@ -751,9 +754,16 @@ private enum OID {
 }
 
 extension Array where Element == UInt8 {
-    /// Best-effort wipe of derived key material (Swift may have made copies; see README "known limitations").
+    /// Best-effort wipe of derived key material using `memset_s` so the compiler won't elide the store.
+    /// (Swift may still have made copies elsewhere; see README "known limitations".)
     mutating func resetBytes() {
-        for i in indices { self[i] = 0 }
+        let byteCount = count
+        guard byteCount > 0 else { return }
+        withUnsafeMutableBytes { buf in
+            if let base = buf.baseAddress {
+                _ = memset_s(base, byteCount, 0, byteCount)
+            }
+        }
     }
 }
 

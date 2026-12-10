@@ -499,15 +499,33 @@ public enum RemoteSSHTools {
         )
     }
 
+    /// Quotes an arbitrary string for safe single-quoted POSIX shell embedding.
+    private static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func sanitizeSingleLinePublicKey(_ publicKeyLine: String) throws -> String {
+        let trimmed = publicKeyLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.unicodeScalars.allSatisfy({ !CharacterSet.newlines.contains($0) && !CharacterSet.controlCharacters.contains($0) }) else {
+            throw RemoteSSHError.commandFailed("公钥内容为空或包含非法换行/控制字符")
+        }
+        return trimmed
+    }
+
     /// Generates a safe copy-pasteable command to deploy a public key to any remote server.
     public static func deployCommandSnippet(publicKeyLine: String, user: String, host: String, port: Int = 22) -> String {
-        let escapedPub = publicKeyLine.replacingOccurrences(of: "'", with: "'\"'\"'")
-        let portFlag = port == 22 ? "" : "-p \(port) "
-        // The snippet is pasted into the user's shell, so the destination is shell-quoted and preceded by "--".
-        let destination = "'" + "\(user)@\(host)".replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-        return """
-        ssh \(portFlag)-- \(destination) 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -Fqx '\''\(escapedPub)'\'' ~/.ssh/authorized_keys || printf "%s\\n" '\''\(escapedPub)'\'' >> ~/.ssh/authorized_keys'
-        """
+        let safePub = OpenSSHKeyCodec.sanitizePublicKeyComment(publicKeyLine)
+        let safeUser = OpenSSHKeyCodec.sanitizePublicKeyComment(user)
+        let safeHost = OpenSSHKeyCodec.sanitizePublicKeyComment(host)
+        let quotedPub = shellSingleQuote(safePub)
+        let remoteCmd = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -Fqx \(quotedPub) ~/.ssh/authorized_keys || printf '%s\\n' \(quotedPub) >> ~/.ssh/authorized_keys)"
+        let safePort = (1...65_535).contains(port) ? port : 22
+        let portFlag = safePort == 22 ? "" : "-p \(safePort) "
+        // Both destination and remote command are POSIX single-quoted so arbitrary characters (including quotes
+        // in a key comment) can never break out into the local shell.
+        let destination = shellSingleQuote("\(safeUser)@\(safeHost)")
+        return "ssh \(portFlag)-- \(destination) \(shellSingleQuote(remoteCmd))"
     }
 
     /// Executes one-click public key deployment over an existing SSH authentication method (e.g. KeySentry Agent or current SSH session).
@@ -518,8 +536,17 @@ public enum RemoteSSHTools {
         port: Int = 22,
         agentSocketURL: URL = KeySentryPaths.agentSocketURL
     ) async throws -> String {
-        let escapedPub = publicKeyLine.replacingOccurrences(of: "'", with: "'\"'\"'")
-        let remoteCmd = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -Fqx '\(escapedPub)' ~/.ssh/authorized_keys && echo ALREADY_EXISTS || (printf '%s\\n' '\(escapedPub)' >> ~/.ssh/authorized_keys && echo DEPLOYED))"
+        let safePub = try sanitizeSingleLinePublicKey(publicKeyLine)
+        guard (1...65_535).contains(port) else {
+            throw RemoteSSHError.commandFailed("端口号 \(port) 超出合法范围（1–65535）")
+        }
+        guard !user.isEmpty, !host.isEmpty,
+              user.unicodeScalars.allSatisfy({ !CharacterSet.newlines.contains($0) && !CharacterSet.controlCharacters.contains($0) }),
+              host.unicodeScalars.allSatisfy({ !CharacterSet.newlines.contains($0) && !CharacterSet.controlCharacters.contains($0) }) else {
+            throw RemoteSSHError.commandFailed("用户名或主机地址包含非法字符")
+        }
+        let quotedPub = shellSingleQuote(safePub)
+        let remoteCmd = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -Fqx \(quotedPub) ~/.ssh/authorized_keys && echo ALREADY_EXISTS || (printf '%s\\n' \(quotedPub) >> ~/.ssh/authorized_keys && echo DEPLOYED))"
         let args = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=8",
@@ -652,7 +679,7 @@ public enum RemoteSSHTools {
         PermitRootLogin prohibit-password
         MaxAuthTries 4
         EOF
-        sudo sshd -t && sudo systemctl reload ssh || sudo systemctl reload sshd
+        sudo sshd -t && (sudo systemctl reload ssh || sudo systemctl reload sshd)
         """
 
         return RemoteSSHAuditReport(

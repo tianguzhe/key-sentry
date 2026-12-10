@@ -127,12 +127,16 @@ struct VaultGateView: View {
                     Button("取消") { showRestoreSheet = false }
                     Button("恢复并解锁") {
                         guard let url = restoreBundleURL else { return }
+                        let expPass = restoreExportPassword
+                        let newMaster = restoreNewMasterPassword
+                        restoreExportPassword = ""
+                        restoreNewMasterPassword = ""
                         showRestoreSheet = false
                         Task {
                             await appState.restoreVault(
                                 from: url,
-                                exportPassword: restoreExportPassword,
-                                newMasterPassword: restoreNewMasterPassword
+                                exportPassword: expPass,
+                                newMasterPassword: newMaster
                             )
                         }
                     }

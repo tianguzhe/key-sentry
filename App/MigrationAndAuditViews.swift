@@ -120,11 +120,13 @@ struct MigrationWizardView: View {
 
                             Button {
                                 let chosen = localKeys.filter { selectedPaths.contains($0.id) && !$0.alreadyInVault }
+                                let capturedPassphrases = passphrases
+                                passphrases.removeAll()
                                 Task {
                                     _ = await appState.migrateLocalSelection(
                                         keys: chosen,
                                         customNames: customNames,
-                                        passphrases: passphrases,
+                                        passphrases: capturedPassphrases,
                                         importHosts: importExistingHosts
                                     )
                                     syncSelection()
@@ -234,6 +236,7 @@ struct MigrationWizardView: View {
 
 struct RiskAuditView: View {
     @Bindable var appState: AppState
+    @State private var findingPendingShred: RiskFinding?
 
     var body: some View {
         ScrollView {
@@ -296,6 +299,26 @@ struct RiskAuditView: View {
             .padding(20)
         }
         .onAppear { appState.refreshScan() }
+        .confirmationDialog(
+            "确认永久删除本地明文私钥文件？",
+            isPresented: Binding(
+                get: { findingPendingShred != nil },
+                set: { if !$0 { findingPendingShred = nil } }
+            )
+        ) {
+            Button("确认覆写并删除", role: .destructive) {
+                if let target = findingPendingShred {
+                    findingPendingShred = nil
+                    Task { await appState.remediate(target) }
+                }
+            }
+        } message: {
+            if !appState.isTakeoverEnabled {
+                Text("当前尚未启用 KeySentry SSH 自动接管。建议先在左下角开启「SSH 自动接管」并验证连通后再删除原文件。删除文件：\(findingPendingShred?.targetPath ?? "")")
+            } else {
+                Text("该密钥已在 KeySentry 加密保险库托管，将覆写并删除原文件：\(findingPendingShred?.targetPath ?? "")")
+            }
+        }
     }
 
     private var scoreColor: Color {
@@ -318,7 +341,7 @@ struct RiskAuditView: View {
                 .tint(.orange)
                 .controlSize(.small)
         case .shredPlaintextFile:
-            Button("销毁磁盘明文", role: .destructive) { Task { await appState.remediate(finding) } }
+            Button("销毁磁盘明文", role: .destructive) { findingPendingShred = finding }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
                 .controlSize(.small)
@@ -416,6 +439,9 @@ struct BackupAndExportView: View {
     @State private var importPassword = ""
     @State private var importURL: URL?
     @State private var showImportPasswordSheet = false
+    @State private var currentMasterPassword = ""
+    @State private var newMasterPassword = ""
+    @State private var confirmNewMasterPassword = ""
 
     var body: some View {
         ScrollView {
@@ -478,6 +504,43 @@ struct BackupAndExportView: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+
+                GroupBox("保险库安全：修改主密码") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("修改主密码将生成新盐值并用当前标准 Argon2id 参数重新派生密钥、加密保存 ~/.keysentry/vault.ks。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        SecureField("当前主密码", text: $currentMasterPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 360)
+                        SecureField("新主密码（至少 8 位）", text: $newMasterPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 360)
+                        SecureField("确认新主密码", text: $confirmNewMasterPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 360)
+                        Button("更新主密码") {
+                            let cur = currentMasterPassword
+                            let next = newMasterPassword
+                            currentMasterPassword = ""
+                            newMasterPassword = ""
+                            confirmNewMasterPassword = ""
+                            Task {
+                                _ = await appState.changeMasterPassword(currentPassword: cur, newPassword: next)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.ksAccent)
+                        .disabled(
+                            currentMasterPassword.isEmpty
+                                || newMasterPassword.count < 8
+                                || newMasterPassword != confirmNewMasterPassword
+                                || appState.isBusy
+                        )
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(20)
         }
@@ -493,6 +556,7 @@ struct BackupAndExportView: View {
                     Button("解密并合并导入") {
                         guard let url = importURL else { return }
                         let pw = importPassword
+                        importPassword = ""
                         showImportPasswordSheet = false
                         Task { await appState.importEncryptedVault(from: url, password: pw) }
                     }

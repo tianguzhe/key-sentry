@@ -91,6 +91,10 @@ public enum SSHConfigManager {
                 identityFile = nil
                 aliveInterval = 15
                 aliveCountMax = 6
+            case "match":
+                // A Match block starts a new conditional section; do not bleed its options into the previous Host.
+                flush()
+                currentAlias = nil
             case "hostname":
                 hostName = val
             case "user":
@@ -98,7 +102,7 @@ public enum SSHConfigManager {
             case "port":
                 port = Int(val) ?? 22
             case "identityfile":
-                identityFile = expandTilde(val)
+                identityFile = expandTilde(unquote(val))
             case "serveraliveinterval":
                 aliveInterval = Int(val) ?? 15
             case "serveralivecountmax":
@@ -143,31 +147,33 @@ public enum SSHConfigManager {
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: pubDirectory.path)
 
         // 1. Sync public key files ONLY (never any private key!)
-        let activeKeyIDs = Set(keys.map { $0.id.uuidString })
-        if let existing = try? fm.contentsOfDirectory(at: pubDirectory, includingPropertiesForKeys: nil) {
-            for file in existing {
-                let stem = file.lastPathComponent
-                    .replacingOccurrences(of: "-cert.pub", with: "")
-                    .replacingOccurrences(of: ".pub", with: "")
-                if !activeKeyIDs.contains(stem) {
-                    try? fm.removeItem(at: file)
-                }
-            }
-        }
-
+        let now = Date()
         var pubPathByKeyID: [UUID: URL] = [:]
         var certPathByKeyID: [UUID: URL] = [:]
+        var expectedPubFiles = Set<String>()
         for key in keys {
-            let pubURL = pubDirectory.appendingPathComponent("\(key.id.uuidString).pub")
-            try Data((key.publicKeyLine + "\n").utf8).write(to: pubURL, options: .atomic)
+            let pubName = "\(key.id.uuidString).pub"
+            let pubURL = pubDirectory.appendingPathComponent(pubName)
+            let safePubLine = OpenSSHKeyCodec.sanitizePublicKeyComment(key.publicKeyLine)
+            try Data((safePubLine + "\n").utf8).write(to: pubURL, options: .atomic)
             try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: pubURL.path)
             pubPathByKeyID[key.id] = pubURL
+            expectedPubFiles.insert(pubName)
 
-            if let cert = key.certificate, !cert.isExpired() {
-                let certURL = pubDirectory.appendingPathComponent("\(key.id.uuidString)-cert.pub")
-                try Data((cert.rawCertLine + "\n").utf8).write(to: certURL, options: .atomic)
+            if let cert = key.certificate, !cert.isExpired(at: now), !cert.isNotYetValid(at: now) {
+                let certName = "\(key.id.uuidString)-cert.pub"
+                let certURL = pubDirectory.appendingPathComponent(certName)
+                let safeCertLine = OpenSSHKeyCodec.sanitizePublicKeyComment(cert.rawCertLine)
+                try Data((safeCertLine + "\n").utf8).write(to: certURL, options: .atomic)
                 try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: certURL.path)
                 certPathByKeyID[key.id] = certURL
+                expectedPubFiles.insert(certName)
+            }
+        }
+        // Remove stale .pub and expired/detached -cert.pub files no longer referenced by active keys.
+        if let existing = try? fm.contentsOfDirectory(at: pubDirectory, includingPropertiesForKeys: nil) {
+            for file in existing where !expectedPubFiles.contains(file.lastPathComponent) {
+                try? fm.removeItem(at: file)
             }
         }
 
@@ -219,10 +225,10 @@ public enum SSHConfigManager {
         try Data(rendered.utf8).write(to: managedConfURL, options: .atomic)
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: managedConfURL.path)
 
-        // 3. Ensure top-level Include in ~/.ssh/config (idempotent, non-destructive)
+        // 3. Ensure top-level Include in ~/.ssh/config (idempotent, non-destructive, ignores commented-out lines)
         let includeLine = "Include \(quoteIfNeeded(managedConfURL.path))"
         var existingConfig = (try? String(contentsOf: mainConfigURL, encoding: .utf8)) ?? ""
-        if !existingConfig.contains(managedConfURL.path) {
+        if !hasActiveInclude(in: existingConfig, managedPath: managedConfURL.path) {
             if existingConfig.isEmpty {
                 existingConfig = "\(includeLine)\n"
             } else {
@@ -240,7 +246,19 @@ public enum SSHConfigManager {
               let content = try? String(contentsOf: mainConfigURL, encoding: .utf8) else {
             return false
         }
-        return content.contains(managedConfURL.path)
+        return hasActiveInclude(in: content, managedPath: managedConfURL.path)
+    }
+
+    private static func hasActiveInclude(in configContent: String, managedPath: String) -> Bool {
+        for rawLine in configContent.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            let keyword = line.prefix { !$0.isWhitespace && $0 != "=" }.lowercased()
+            if keyword == "include", line.contains(managedPath) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Cleanly removes KeySentry's Include line and managed config file without touching user's own config.
@@ -309,15 +327,17 @@ public enum SSHConfigManager {
                 case "host", "match":
                     block = line
                 case "include":
-                    for token in value.split(whereSeparator: \.isWhitespace) {
-                        let raw = expand(token.trimmingCharacters(in: CharacterSet(charactersIn: "\"")))
+                    for token in splitSSHConfigTokens(value) {
+                        let raw = expand(token)
                         let pattern = raw.hasPrefix("/") ? raw : sshDirectory.appendingPathComponent(raw).path
                         for match in globPaths(pattern) {
                             scanConfig(URL(fileURLWithPath: match), depth: depth + 1)
                         }
                     }
                 case "identityagent":
-                    let agent = expand(value.trimmingCharacters(in: CharacterSet(charactersIn: "\"")))
+                    let unquoted = unquote(value)
+                    if unquoted.lowercased() == "none" { continue }
+                    let agent = expand(unquoted)
                     if URL(fileURLWithPath: agent).standardizedFileURL.path == ourSocket { continue }
                     conflicts.append(AgentConflict(
                         location: "\(display(path)):\(index + 1)",
@@ -342,8 +362,7 @@ public enum SSHConfigManager {
             guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
             for (index, rawLine) in text.components(separatedBy: .newlines).enumerated() {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
-                guard !line.hasPrefix("#"), line.contains("SSH_AUTH_SOCK"),
-                      line.contains("=") || line.hasPrefix("set ") else { continue }
+                guard isSSHAuthSockAssignment(line) else { continue }
                 conflicts.append(AgentConflict(
                     location: "\(display(url.path)):\(index + 1)",
                     detail: "Shell 启动文件设置了 SSH_AUTH_SOCK（\(line)）"
@@ -351,6 +370,55 @@ public enum SSHConfigManager {
             }
         }
         return conflicts
+    }
+
+    private static func isSSHAuthSockAssignment(_ trimmedLine: String) -> Bool {
+        guard !trimmedLine.isEmpty, !trimmedLine.hasPrefix("#") else { return false }
+        // Strip inline comments only outside quotes (simple split is fine for startup lines).
+        let code = trimmedLine.split(separator: "#", maxSplits: 1).first.map(String.init) ?? trimmedLine
+        let tokens = code.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let first = tokens.first else { return false }
+        // POSIX/zsh/bash: `SSH_AUTH_SOCK=...` or `export SSH_AUTH_SOCK=...` or `typeset -x SSH_AUTH_SOCK=...`
+        if first.hasPrefix("SSH_AUTH_SOCK=") { return true }
+        if (first == "export" || first == "typeset" || first == "declare"),
+           tokens.dropFirst().contains(where: { $0.hasPrefix("SSH_AUTH_SOCK=") }) {
+            return true
+        }
+        // fish: `set -gx SSH_AUTH_SOCK ...` / csh: `setenv SSH_AUTH_SOCK ...`
+        if first == "set" || first == "setenv" {
+            let nonFlagTokens = tokens.dropFirst().filter { !$0.hasPrefix("-") }
+            if nonFlagTokens.first == "SSH_AUTH_SOCK" { return true }
+        }
+        return false
+    }
+
+    /// Splits whitespace-separated tokens while preserving quoted segments (e.g. `Include "my dir/*.conf"`).
+    private static func splitSSHConfigTokens(_ value: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var inQuotes = false
+        for ch in value {
+            if ch == "\"" {
+                inQuotes.toggle()
+            } else if ch.isWhitespace && !inQuotes {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
+    }
+
+    private static func unquote(_ value: String) -> String {
+        let t = value.trimmingCharacters(in: .whitespaces)
+        if t.count >= 2, (t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'")) {
+            return String(t.dropFirst().dropLast())
+        }
+        return t
     }
 
     private static func globPaths(_ pattern: String) -> [String] {

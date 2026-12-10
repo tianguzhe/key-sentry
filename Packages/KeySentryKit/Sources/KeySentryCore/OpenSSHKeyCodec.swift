@@ -148,14 +148,20 @@ public enum OpenSSHKeyCodec {
             )
         }
         if text.contains("BEGIN RSA PRIVATE KEY") {
-            var bits = 0
             if !isEncrypted,
                let body = try? extractPEMBody(text, beginMarker: "-----BEGIN RSA PRIVATE KEY-----", endMarker: "-----END RSA PRIVATE KEY-----"),
-               let parsedBits = parsePKCS1RSAModulusBits(body) {
-                bits = parsedBits
+               let parsedBits = parsePKCS1RSAModulusBits(body), parsedBits > 0 {
+                return InspectedPrivateKeyMetadata(
+                    algorithm: .rsa(bits: parsedBits),
+                    isEncrypted: false,
+                    comment: "",
+                    publicKeyBlob: nil,
+                    fingerprintSHA256: nil,
+                    formatDescription: "Legacy PEM RSA (明文无口令)"
+                )
             }
             return InspectedPrivateKeyMetadata(
-                algorithm: .rsa(bits: bits > 0 ? bits : 2048),
+                algorithm: .unknown(isEncrypted ? "加密 RSA (Legacy PEM，需解密检测位数)" : "RSA (Legacy PEM)"),
                 isEncrypted: isEncrypted,
                 comment: "",
                 publicKeyBlob: nil,
@@ -165,7 +171,7 @@ public enum OpenSSHKeyCodec {
         }
         if text.contains("BEGIN EC PRIVATE KEY") {
             return InspectedPrivateKeyMetadata(
-                algorithm: .ecdsaP256,
+                algorithm: .unknown(isEncrypted ? "加密 EC (Legacy PEM，需解密检测曲线)" : "EC (Legacy PEM)"),
                 isEncrypted: isEncrypted,
                 comment: "",
                 publicKeyBlob: nil,
@@ -300,7 +306,10 @@ public enum OpenSSHKeyCodec {
         }
 
         let serial = try r.readUInt64()
-        _ = try r.readUInt32() // cert type (1=user, 2=host)
+        let certKind = try r.readUInt32() // 1 = SSH2_CERT_TYPE_USER, 2 = SSH2_CERT_TYPE_HOST
+        guard certKind == 1 else {
+            throw SSHKeyCodecError.unsupportedKeyType("仅支持用户证书（SSH2_CERT_TYPE_USER），当前证书类型为 \(certKind)")
+        }
         let keyID = try r.readString()
 
         let principalsData = try r.readData()
@@ -399,7 +408,7 @@ public enum OpenSSHKeyCodec {
         case "ecdsa-sha2-nistp256":
             _ = try pr.readString() // curve
             _ = try pr.readData() // Q
-            let d = leftPad(try pr.readMPIntMagnitude(), to: 32)
+            let d = try leftPadStrict(try pr.readMPIntMagnitude(), to: 32)
             let key = try P256.Signing.PrivateKey(rawRepresentation: d)
             let sig = try key.signature(for: dataToSign)
             return encodeECDSASignature(alg: keyType, rawSig: sig.rawRepresentation, halfLen: 32)
@@ -407,7 +416,7 @@ public enum OpenSSHKeyCodec {
         case "ecdsa-sha2-nistp384":
             _ = try pr.readString()
             _ = try pr.readData()
-            let d = leftPad(try pr.readMPIntMagnitude(), to: 48)
+            let d = try leftPadStrict(try pr.readMPIntMagnitude(), to: 48)
             let key = try P384.Signing.PrivateKey(rawRepresentation: d)
             let sig = try key.signature(for: dataToSign)
             return encodeECDSASignature(alg: keyType, rawSig: sig.rawRepresentation, halfLen: 48)
@@ -415,7 +424,7 @@ public enum OpenSSHKeyCodec {
         case "ecdsa-sha2-nistp521":
             _ = try pr.readString()
             _ = try pr.readData()
-            let d = leftPad(try pr.readMPIntMagnitude(), to: 66)
+            let d = try leftPadStrict(try pr.readMPIntMagnitude(), to: 66)
             let key = try P521.Signing.PrivateKey(rawRepresentation: d)
             let sig = try key.signature(for: dataToSign)
             return encodeECDSASignature(alg: keyType, rawSig: sig.rawRepresentation, halfLen: 66)
@@ -453,7 +462,7 @@ public enum OpenSSHKeyCodec {
         }
         _ = try reader.readData() // kdfoptions
         let numKeys = try reader.readUInt32()
-        guard numKeys >= 1 else { throw SSHKeyCodecError.corruptedKey("未包含公钥") }
+        guard numKeys == 1 else { throw SSHKeyCodecError.corruptedKey("仅支持单密钥 OpenSSH 文件") }
         let pubBlob = try reader.readData()
         let privSection = try reader.readData()
         let parsedPriv = try parseOpenSSHPrivateSection(privSection)
@@ -517,7 +526,17 @@ public enum OpenSSHKeyCodec {
             throw SSHKeyCodecError.unsupportedKeyType(keyType)
         }
         let comment = try r.readString()
-        return (keyType, comment, r.offset)
+        let contentLength = r.offset
+        // OpenSSH pads the private section to the cipher block size with sequential bytes 1, 2, 3, ...
+        if r.remaining > 0 {
+            let padding = try r.readBytes(r.remaining)
+            for (i, byte) in padding.enumerated() {
+                guard byte == UInt8((i + 1) & 0xff) else {
+                    throw SSHKeyCodecError.corruptedKey("私钥填充字节校验失败")
+                }
+            }
+        }
+        return (keyType, comment, contentLength)
     }
 
     static func encodeOpenSSHPrivateKeyPEM(publicKeyBlob: Data, privateSection: Data) -> Data {
@@ -556,9 +575,19 @@ public enum OpenSSHKeyCodec {
         }
     }
 
+    public static func sanitizePublicKeyComment(_ comment: String) -> String {
+        comment
+            .unicodeScalars
+            .filter { !CharacterSet.newlines.contains($0) && !CharacterSet.controlCharacters.contains($0) }
+            .map(String.init)
+            .joined()
+            .trimmingCharacters(in: .whitespaces)
+    }
+
     public static func formatPublicKeyLine(keyType: String, blob: Data, comment: String) -> String {
         let b64 = blob.base64EncodedString()
-        return comment.isEmpty ? "\(keyType) \(b64)" : "\(keyType) \(b64) \(comment)"
+        let safeComment = sanitizePublicKeyComment(comment)
+        return safeComment.isEmpty ? "\(keyType) \(b64)" : "\(keyType) \(b64) \(safeComment)"
     }
 
     static func extractPEMBody(_ text: String, beginMarker: String, endMarker: String) throws -> Data {
@@ -595,6 +624,19 @@ public enum OpenSSHKeyCodec {
         var out = Data(repeating: 0, count: length - data.count)
         out.append(data)
         return out
+    }
+
+    /// Trims leading zero bytes and left-pads to `length`; throws if magnitude still exceeds `length`
+    /// instead of silently truncating high-order key bits.
+    static func leftPadStrict(_ data: Data, to length: Int) throws -> Data {
+        var trimmed = data
+        while trimmed.count > 1 && trimmed.first == 0 {
+            trimmed.removeFirst()
+        }
+        guard trimmed.count <= length else {
+            throw SSHKeyCodecError.corruptedKey("密钥标量长度超出预期（\(trimmed.count) > \(length)）")
+        }
+        return leftPad(Data(trimmed), to: length)
     }
 
     // MARK: - In-Memory RSA Signing via PKCS#1 DER + Security.framework
@@ -700,10 +742,19 @@ public enum OpenSSHKeyCodec {
     /// UI copy must not promise an unrecoverable erase.
     public static func secureDeleteFile(at url: URL) throws {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return }
-        if let attrs = try? fm.attributesOfItem(atPath: url.path),
-           let size = attrs[.size] as? Int, size > 0 {
-            if let handle = try? FileHandle(forWritingTo: url) {
+        let path = url.path
+        var st = stat()
+        guard lstat(path, &st) == 0 else {
+            if errno == ENOENT { return }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let fileType = st.st_mode & S_IFMT
+        // Never follow symlinks when overwriting: doing so would corrupt whatever the symlink points to.
+        if fileType == S_IFREG, st.st_size > 0 {
+            let size = Int(min(st.st_size, Int64(16 * 1024 * 1024)))
+            let fd = open(path, O_WRONLY | O_NOFOLLOW)
+            if fd >= 0 {
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 defer { try? handle.close() }
                 if let rand = try? VaultCrypto.randomBytes(size) {
                     try? handle.seek(toOffset: 0)

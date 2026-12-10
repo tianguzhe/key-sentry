@@ -314,12 +314,19 @@ extension ManagedHost {
     /// Hosts can arrive from imported `.keysentry` bundles, i.e. untrusted input, and are rendered into
     /// `~/.ssh/config.d/keysentry.conf`. These keywords run local commands or load native code on the next
     /// `ssh` invocation (ProxyCommand, LocalCommand, KnownHostsCommand, PKCS11Provider, SecurityKeyProvider,
-    /// XAuthLocation, `Match exec`), or escape this host's block (Host, Match, Include).
-    /// Same policy as 1Password's managed SSH config: a deny-list of exec-capable directives; ProxyJump stays allowed.
+    /// XAuthLocation, `Match exec`), escape this host's block (Host, Match, Include), hijack agent/key routing
+    /// (IdentityAgent, IdentityFile, IdentitiesOnly, CertificateFile), expose local ports/sockets via tunnels
+    /// (LocalForward, RemoteForward, DynamicForward, Tunnel, ControlMaster/ControlPath/ControlPersist), or
+    /// disable host-key verification (UserKnownHostsFile) / run arbitrary RemoteCommand.
+    /// ProxyJump stays allowed.
     static let forbiddenExtraOptionKeywords: Set<String> = [
         "host", "match", "include",
         "proxycommand", "localcommand", "permitlocalcommand", "knownhostscommand",
         "pkcs11provider", "securitykeyprovider", "xauthlocation",
+        "identityagent", "identityfile", "identitiesonly", "certificatefile",
+        "localforward", "remoteforward", "dynamicforward", "tunnel", "permitremoteopen",
+        "controlmaster", "controlpath", "controlpersist",
+        "userknownhostsfile", "remotecommand",
     ]
 
     /// Characters that would break out of a single ssh_config token or be re-parsed as a pattern/comment.
@@ -347,8 +354,21 @@ extension ManagedHost {
             }
             // ssh_config accepts both "Keyword value" and "Keyword=value".
             let keyword = line.prefix { !$0.isWhitespace && $0 != "=" }
-            if Self.forbiddenExtraOptionKeywords.contains(keyword.lowercased()) {
+            let lowerKeyword = keyword.lowercased()
+            if Self.forbiddenExtraOptionKeywords.contains(lowerKeyword) {
                 throw HostValidationError.forbiddenOption(String(keyword))
+            }
+            let value = line.dropFirst(keyword.count)
+                .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "=")))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                .lowercased()
+            // Allow explicitly disabling agent forwarding ("ForwardAgent no"), but reject enabling/redirecting it.
+            if lowerKeyword == "forwardagent" && value != "no" {
+                throw HostValidationError.forbiddenOption(String(keyword))
+            }
+            // Reject disabling host-key verification.
+            if lowerKeyword == "stricthostkeychecking" && (value == "no" || value == "off") {
+                throw HostValidationError.forbiddenOption("\(keyword) \(value)")
             }
         }
     }

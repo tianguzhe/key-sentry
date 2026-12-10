@@ -1,5 +1,6 @@
 import CArgon2
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
@@ -77,14 +78,40 @@ public enum VaultCrypto {
         return data
     }
 
+    /// Allowed bounds when opening an untrusted `.keysentry` or vault file so a crafted header cannot trigger OOM or hang.
+    public static let minMemoryKiB: UInt32 = 8_192        // 8 MiB (matches fastForTests)
+    public static let maxMemoryKiB: UInt32 = 524_288      // 512 MiB
+    public static let maxIterations: UInt32 = 20
+    public static let maxParallelism: UInt32 = 16
+
+    public static func validateKDF(_ params: Argon2Parameters, saltLength: Int) throws {
+        guard (minMemoryKiB...maxMemoryKiB).contains(params.memoryKiB) else {
+            throw VaultError.invalidEnvelope("Argon2 内存参数 \(params.memoryKiB) KiB 超出允许范围（\(minMemoryKiB)–\(maxMemoryKiB)）")
+        }
+        guard (1...maxIterations).contains(params.iterations) else {
+            throw VaultError.invalidEnvelope("Argon2 迭代次数 \(params.iterations) 超出允许范围（1–\(maxIterations)）")
+        }
+        guard (1...maxParallelism).contains(params.parallelism) else {
+            throw VaultError.invalidEnvelope("Argon2 并行度 \(params.parallelism) 超出允许范围（1–\(maxParallelism)）")
+        }
+        guard (8...64).contains(saltLength) else {
+            throw VaultError.invalidEnvelope("盐值长度 \(saltLength) 无效")
+        }
+    }
+
     public static func deriveKey(
         password: String,
         salt: Data,
         params: Argon2Parameters = .standard
     ) throws -> SymmetricKey {
-        let pwdBytes = Array(password.utf8)
+        try validateKDF(params, saltLength: salt.count)
+        var pwdBytes = Array(password.utf8)
         let saltBytes = Array(salt)
         var output = [UInt8](repeating: 0, count: 32)
+        defer {
+            pwdBytes.resetBytes()
+            output.resetBytes()
+        }
         let rc: Int32 = pwdBytes.withUnsafeBufferPointer { pwdPtr in
             saltBytes.withUnsafeBufferPointer { saltPtr in
                 output.withUnsafeMutableBufferPointer { outPtr in
@@ -105,9 +132,7 @@ public enum VaultCrypto {
         guard rc == 0 else {
             throw VaultError.kdfFailed(rc)
         }
-        let key = SymmetricKey(data: output)
-        for i in output.indices { output[i] = 0 }
-        return key
+        return SymmetricKey(data: output)
     }
 
     private static func aad(formatVersion: Int, purpose: String, vaultID: UUID) -> Data {
@@ -218,6 +243,7 @@ public actor VaultStore {
 
     private var vaultID: UUID?
     private var salt: Data?
+    private var activeKDF: Argon2Parameters?
     private var activeKey: SymmetricKey?
     private var payload: VaultPayload?
 
@@ -250,6 +276,7 @@ public actor VaultStore {
         try writeEnvelope(envelope)
         self.vaultID = id
         self.salt = salt
+        self.activeKDF = kdfParameters
         self.activeKey = key
         self.payload = initial
         return initial
@@ -260,12 +287,14 @@ public actor VaultStore {
         let (opened, key) = try VaultCrypto.openReturningKey(envelope: envelope, password: masterPassword, expectedPurpose: "vault")
         self.vaultID = envelope.vaultID
         self.salt = envelope.salt
+        self.activeKDF = envelope.kdf
         self.activeKey = key
         self.payload = opened
         return opened
     }
 
     public func lock() {
+        self.activeKDF = nil
         self.activeKey = nil
         self.payload = nil
     }
@@ -286,7 +315,7 @@ public actor VaultStore {
             symmetricKey: activeKey,
             salt: salt,
             vaultID: vaultID,
-            kdf: kdfParameters
+            kdf: activeKDF ?? kdfParameters
         )
         try writeEnvelope(envelope)
         self.payload = current
@@ -308,6 +337,7 @@ public actor VaultStore {
         try writeEnvelope(envelope)
         self.vaultID = newID
         self.salt = newSalt
+        self.activeKDF = kdfParameters
         self.activeKey = newKey
         self.payload = current
     }
@@ -339,7 +369,8 @@ public actor VaultStore {
     }
 
     /// Imports keys and hosts from an encrypted `.keysentry` bundle, deduplicating by SHA-256 fingerprint.
-    /// Bundles are untrusted input: hosts failing `ManagedHost.validate()` are dropped and counted in `skippedHosts`.
+    /// Bundles are untrusted input: keys are re-parsed and self-tested (recomputing public blobs/fingerprints/lines),
+    /// and hosts failing `ManagedHost.validate()` are dropped and counted in `skippedHosts`.
     public func importEncryptedBundle(from sourceURL: URL, exportPassword: String) throws -> (addedKeys: Int, addedHosts: Int, skippedHosts: Int) {
         let envelope = try readEnvelope(from: sourceURL)
         let imported = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
@@ -348,24 +379,30 @@ public actor VaultStore {
         }
         var addedKeys = 0
         var addedHosts = 0
-        let existingFingerprints = Set(current.keys.map(\.fingerprintSHA256))
+        var existingFingerprints = Set(current.keys.map(\.fingerprintSHA256))
         var keyIDRemap: [UUID: UUID] = [:]
-        for key in imported.keys {
+        let verifiedKeys = Self.sanitizeImportedKeys(imported.keys)
+        for key in verifiedKeys {
             if let match = current.keys.first(where: { $0.fingerprintSHA256 == key.fingerprintSHA256 }) {
                 keyIDRemap[key.id] = match.id
-            } else if !existingFingerprints.contains(key.fingerprintSHA256) {
+            } else if existingFingerprints.insert(key.fingerprintSHA256).inserted {
                 current.keys.append(key)
                 keyIDRemap[key.id] = key.id
                 addedKeys += 1
             }
         }
-        let existingAliases = Set(current.hosts.map(\.alias))
+        var existingAliases = Set(current.hosts.map(\.alias))
         let (safeHosts, skippedHosts) = Self.partitionSafeHosts(imported.hosts)
+        let validKeyIDs = Set(current.keys.map(\.id))
         for var host in safeHosts {
-            if let kid = host.keyID, let mapped = keyIDRemap[kid] {
-                host.keyID = mapped
+            if let kid = host.keyID {
+                if let mapped = keyIDRemap[kid] {
+                    host.keyID = mapped
+                } else if !validKeyIDs.contains(kid) {
+                    host.keyID = nil
+                }
             }
-            if !existingAliases.contains(host.alias) {
+            if existingAliases.insert(host.alias).inserted {
                 current.hosts.append(host)
                 addedHosts += 1
             }
@@ -376,7 +413,7 @@ public actor VaultStore {
             symmetricKey: activeKey,
             salt: salt,
             vaultID: vaultID,
-            kdf: kdfParameters
+            kdf: activeKDF ?? kdfParameters
         )
         try writeEnvelope(outEnvelope)
         self.payload = current
@@ -384,13 +421,23 @@ public actor VaultStore {
     }
 
     /// Creates a brand new vault directly from an encrypted `.keysentry` backup (migration to a new Mac).
-    /// Hosts failing `ManagedHost.validate()` are dropped (see `importEncryptedBundle`).
+    /// Keys are re-validated via sign/verify self-test and hosts failing `ManagedHost.validate()` are dropped.
     public func restoreNewVault(from sourceURL: URL, exportPassword: String, newMasterPassword: String) throws -> (payload: VaultPayload, skippedHosts: Int) {
         guard !isInitialized else { throw VaultError.alreadyExists }
         let envelope = try readEnvelope(from: sourceURL)
         var restored = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
+        restored.keys = Self.sanitizeImportedKeys(restored.keys)
+        let validKeyIDs = Set(restored.keys.map(\.id))
         let (safeHosts, skippedHosts) = Self.partitionSafeHosts(restored.hosts)
-        restored.hosts = safeHosts
+        var seenAliases = Set<String>()
+        restored.hosts = safeHosts.compactMap { host in
+            guard seenAliases.insert(host.alias).inserted else { return nil }
+            var copy = host
+            if let kid = copy.keyID, !validKeyIDs.contains(kid) {
+                copy.keyID = nil
+            }
+            return copy
+        }
         let id = envelope.vaultID
         let salt = try VaultCrypto.randomBytes(16)
         let key = try VaultCrypto.deriveKey(password: newMasterPassword, salt: salt, params: kdfParameters)
@@ -404,9 +451,44 @@ public actor VaultStore {
         try writeEnvelope(vaultEnv)
         self.vaultID = id
         self.salt = salt
+        self.activeKDF = kdfParameters
         self.activeKey = key
         self.payload = restored
         return (restored, skippedHosts)
+    }
+
+    /// Re-parses and self-tests keys coming from an untrusted `.keysentry` bundle so spoofed fingerprints,
+    /// mismatched public/private blobs, injected newlines in `publicKeyLine`, or mismatched certs cannot enter the vault.
+    private static func sanitizeImportedKeys(_ keys: [ManagedSSHKey]) -> [ManagedSSHKey] {
+        var result: [ManagedSSHKey] = []
+        var seenFingerprints = Set<String>()
+        for rawKey in keys {
+            guard let material = try? OpenSSHKeyCodec.importPrivateKey(rawKey.privateKeyOpenSSH, passphrase: nil),
+                  seenFingerprints.insert(material.fingerprintSHA256).inserted else {
+                continue
+            }
+            var verifiedCert: CertificateInfo?
+            if let cert = rawKey.certificate,
+               let parsedCert = try? OpenSSHKeyCodec.parseCertificateLine(cert.rawCertLine),
+               parsedCert.innerPublicKeyBlob == material.publicKeyBlob {
+                verifiedCert = parsedCert.info
+            }
+            let safeComment = OpenSSHKeyCodec.sanitizePublicKeyComment(rawKey.comment.isEmpty ? material.comment : rawKey.comment)
+            var copy = rawKey
+            copy.comment = safeComment
+            copy.algorithm = material.algorithm
+            copy.fingerprintSHA256 = material.fingerprintSHA256
+            copy.publicKeyBlob = material.publicKeyBlob
+            copy.publicKeyLine = OpenSSHKeyCodec.formatPublicKeyLine(
+                keyType: material.algorithm.sshKeyType,
+                blob: material.publicKeyBlob,
+                comment: safeComment
+            )
+            copy.privateKeyOpenSSH = material.normalizedOpenSSHPEM
+            copy.certificate = verifiedCert
+            result.append(copy)
+        }
+        return result
     }
 
     private static func partitionSafeHosts(_ hosts: [ManagedHost]) -> (safe: [ManagedHost], skipped: Int) {
@@ -418,7 +500,10 @@ public actor VaultStore {
         let target = url ?? vaultURL
         let dir = target.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        // Only tighten directory permissions on our own vault directory; never chmod user-chosen export folders (e.g. ~/Desktop).
+        if url == nil || dir.standardizedFileURL == vaultURL.deletingLastPathComponent().standardizedFileURL {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        }
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -426,7 +511,9 @@ public actor VaultStore {
         let data = try encoder.encode(envelope)
 
         let tmp = dir.appendingPathComponent(".\(target.lastPathComponent).tmp-\(UUID().uuidString)")
-        FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600])
+        guard FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw VaultError.ioFailed("无法创建临时文件（目录不可写或磁盘空间不足）：\(dir.path)")
+        }
         do {
             _ = try FileManager.default.replaceItemAt(target, withItemAt: tmp)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)

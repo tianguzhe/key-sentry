@@ -101,9 +101,10 @@ public actor SSHAgentCoordinator {
 
     public func advertisedIdentities() -> [(blob: Data, comment: String)] {
         guard isUnlocked else { return [] }
+        let now = Date()
         var list: [(Data, String)] = []
         for key in keys {
-            if let cert = key.certificate, !cert.isExpired() {
+            if let cert = key.certificate, !cert.isExpired(at: now), !cert.isNotYetValid(at: now) {
                 list.append((cert.rawCertBlob, "\(key.name) (cert)"))
             }
             list.append((key.publicKeyBlob, key.comment.isEmpty ? key.name : key.comment))
@@ -145,6 +146,21 @@ public actor SSHAgentCoordinator {
             return nil
         }
 
+        // Reject signing with an expired or not-yet-valid certificate even if a client asks for its blob directly.
+        if let cert = matched.certificate, cert.rawCertBlob == keyBlob {
+            let now = Date()
+            if cert.isExpired(at: now) || cert.isNotYetValid(at: now) {
+                await emitAudit(
+                    keyID: matched.id,
+                    keyName: matched.name,
+                    fingerprint: matched.fingerprintSHA256,
+                    caller: caller,
+                    decision: .failed
+                )
+                return nil
+            }
+        }
+
         // Enrich caller info with RFC 4252 SSH login username if targetHost didn't already include user@
         var enrichedCaller = caller
         if let authUser = ProcessInspector.extractSSHAuthUsername(from: dataToSign),
@@ -157,9 +173,13 @@ public actor SSHAgentCoordinator {
         }
 
         if let current = bindings.last {
-            var reader = SSHWireReader(dataToSign)
-            let requestSessionID = try? reader.readData()
-            guard !current.isForwarding, requestSessionID == current.sessionID else {
+            guard !current.isForwarding,
+                  Self.verifyBoundUserAuthPayload(
+                      dataToSign,
+                      expectedSessionID: current.sessionID,
+                      expectedKeyBlob: keyBlob,
+                      expectedHostKeyBlob: current.hostKeyBlob
+                  ) else {
                 await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedSessionBinding)
                 return nil
             }
@@ -167,13 +187,18 @@ public actor SSHAgentCoordinator {
         }
         enrichedCaller.isForwarded = bindings.contains(where: \.isForwarding)
 
+        let destination = enrichedCaller.boundHostKeyFingerprint.isEmpty
+            ? enrichedCaller.targetHost
+            : enrichedCaller.boundHostKeyFingerprint
         let cacheKey = CacheKey(
             keyID: matched.id,
             callerPath: enrichedCaller.executablePath.isEmpty ? enrichedCaller.processName : enrichedCaller.executablePath,
-            destination: enrichedCaller.boundHostKeyFingerprint.isEmpty ? enrichedCaller.targetHost : enrichedCaller.boundHostKeyFingerprint
+            destination: destination
         )
         let cacheable: Bool
-        if case .approveForMinutes = matched.approvalPolicy, !enrichedCaller.isForwarded {
+        // Never cache when destination is unknown (empty): otherwise unrelated targets without session-bind
+        // or argv host would share one approval window.
+        if case .approveForMinutes = matched.approvalPolicy, !enrichedCaller.isForwarded, !destination.isEmpty {
             cacheable = true
         } else {
             cacheable = false
@@ -186,6 +211,11 @@ public actor SSHAgentCoordinator {
             if cacheable {
                 while let pending = inflightApprovals[cacheKey] {
                     _ = await pending.value
+                }
+                // Re-check vault state after waiting so a lock during another prompt never opens a fresh dialog.
+                guard isUnlocked else {
+                    await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedLocked)
+                    return nil
                 }
             }
             if cacheable, let expiry = approvalCache[cacheKey], expiry > Date() {
@@ -253,6 +283,39 @@ public actor SSHAgentCoordinator {
         }
     }
 
+    /// Verifies that a sign request on a session-bound connection is an RFC 4252 `publickey` or OpenSSH
+    /// `publickey-hostbound-v00@openssh.com` userauth request bound to the expected session ID, key/certificate blob,
+    /// and (for hostbound auth) server host key blob.
+    private static func verifyBoundUserAuthPayload(
+        _ dataToSign: Data,
+        expectedSessionID: Data,
+        expectedKeyBlob: Data,
+        expectedHostKeyBlob: Data
+    ) -> Bool {
+        var r = SSHWireReader(dataToSign)
+        guard let sessionID = try? r.readData(), sessionID == expectedSessionID,
+              let msgType = try? r.readByte(), msgType == 50, // SSH_MSG_USERAUTH_REQUEST
+              (try? r.readString()) != nil, // username
+              let service = try? r.readString(), service == "ssh-connection",
+              let method = try? r.readString(),
+              let hasSignature = try? r.readByte(), hasSignature == 1,
+              (try? r.readString()) != nil, // public key algorithm name
+              let payloadKeyBlob = try? r.readData(), payloadKeyBlob == expectedKeyBlob else {
+            return false
+        }
+        switch method {
+        case "publickey":
+            return r.remaining == 0
+        case "publickey-hostbound-v00@openssh.com":
+            guard let hostKeyBlob = try? r.readData(), hostKeyBlob == expectedHostKeyBlob, r.remaining == 0 else {
+                return false
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
     private func requestApproval(
         for key: ManagedSSHKey,
         caller: AgentCallerInfo,
@@ -310,6 +373,7 @@ public final class SSHAgentServer: @unchecked Sendable {
     private static let msgSignResponse: UInt8 = 14
     private static let msgSuccess: UInt8 = 6
     private static let msgExtension: UInt8 = 27
+    private static let maxConcurrentClients = 64
 
     public let socketURL: URL
     public let coordinator: SSHAgentCoordinator
@@ -317,6 +381,7 @@ public final class SSHAgentServer: @unchecked Sendable {
     private let lock = NSLock()
     private var serverFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
+    private var activeClientFDs: Set<Int32> = []
     private let queue = DispatchQueue(label: "app.keysentry.ssh-agent", qos: .userInitiated, attributes: .concurrent)
 
     public init(socketURL: URL = KeySentryPaths.agentSocketURL, coordinator: SSHAgentCoordinator = SSHAgentCoordinator()) {
@@ -387,6 +452,12 @@ public final class SSHAgentServer: @unchecked Sendable {
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
+        // Non-blocking listen socket so accept() drains cleanly without stalling the dispatch source on client RST.
+        let fdFlags = fcntl(fd, F_GETFL, 0)
+        if fdFlags >= 0 {
+            _ = fcntl(fd, F_SETFL, fdFlags | O_NONBLOCK)
+        }
+
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setEventHandler { [weak self] in
             self?.acceptIncoming(serverFD: fd)
@@ -403,13 +474,18 @@ public final class SSHAgentServer: @unchecked Sendable {
     }
 
     public func stop() {
-        let sourceToCancel: DispatchSourceRead? = lock.withLock {
+        let (sourceToCancel, clientsToShutdown): (DispatchSourceRead?, [Int32]) = lock.withLock {
             let s = acceptSource
             acceptSource = nil
             serverFD = -1
-            return s
+            let clients = Array(activeClientFDs)
+            return (s, clients)
         }
         sourceToCancel?.cancel()
+        for fd in clientsToShutdown {
+            // Wake client threads blocked in read(); their own defer blocks handle close(fd).
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        }
         unlink(socketURL.path)
     }
 
@@ -418,31 +494,71 @@ public final class SSHAgentServer: @unchecked Sendable {
     }
 
     private func acceptIncoming(serverFD: Int32) {
-        var clientAddr = sockaddr_un()
-        var addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr -> Int32 in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                accept(serverFD, sockPtr, &addrLen)
+        let expectedUID = geteuid()
+        while true {
+            var clientAddr = sockaddr_un()
+            var addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr -> Int32 in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    accept(serverFD, sockPtr, &addrLen)
+                }
             }
-        }
-        guard clientFD >= 0 else { return }
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                break
+            }
 
-        var noSigPipe: Int32 = 1
-        setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            // Ensure client socket is blocking (the listener is O_NONBLOCK) and never emits SIGPIPE.
+            let cFlags = fcntl(clientFD, F_GETFL, 0)
+            if cFlags >= 0 && (cFlags & O_NONBLOCK) != 0 {
+                _ = fcntl(clientFD, F_SETFL, cFlags & ~O_NONBLOCK)
+            }
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
-        let caller = ProcessInspector.inspect(socketFD: clientFD)
-        let coord = self.coordinator
-        // One dedicated OS thread per client: the protocol loop blocks in read(), and clients may stay
-        // connected indefinitely (ControlMaster, ForwardAgent, idle sockets). Running this on the Swift
-        // cooperative pool (only ~CPU-count threads) would let a handful of idle clients starve every
-        // actor in the process, including this coordinator, and freeze all signing.
-        let thread = Thread {
-            Self.serveClient(fd: clientFD, caller: caller, coordinator: coord)
-            close(clientFD)
+            // Defense in depth beyond 0600 socket permissions: verify peer effective UID matches ours.
+            var peerUID: uid_t = 0
+            var peerGID: gid_t = 0
+            guard getpeereid(clientFD, &peerUID, &peerGID) == 0, peerUID == expectedUID else {
+                close(clientFD)
+                continue
+            }
+
+            let admitted: Bool = lock.withLock {
+                guard self.serverFD >= 0, activeClientFDs.count < Self.maxConcurrentClients else {
+                    return false
+                }
+                activeClientFDs.insert(clientFD)
+                return true
+            }
+            guard admitted else {
+                close(clientFD)
+                continue
+            }
+
+            let caller = ProcessInspector.inspect(socketFD: clientFD)
+            let coord = self.coordinator
+            // One dedicated OS thread per client: the protocol loop blocks in read(), and clients may stay
+            // connected indefinitely (ControlMaster, ForwardAgent, idle sockets). Running this on the Swift
+            // cooperative pool (only ~CPU-count threads) would let a handful of idle clients starve every
+            // actor in the process, including this coordinator, and freeze all signing.
+            let thread = Thread { [weak self] in
+                defer {
+                    self?.unregisterClient(fd: clientFD)
+                    close(clientFD)
+                }
+                Self.serveClient(fd: clientFD, caller: caller, coordinator: coord)
+            }
+            thread.name = "app.keysentry.ssh-agent.client"
+            thread.qualityOfService = .userInitiated
+            thread.start()
         }
-        thread.name = "app.keysentry.ssh-agent.client"
-        thread.qualityOfService = .userInitiated
-        thread.start()
+    }
+
+    private func unregisterClient(fd: Int32) {
+        lock.withLock {
+            _ = activeClientFDs.remove(fd)
+        }
     }
 
     private static func serveClient(fd: Int32, caller: AgentCallerInfo, coordinator: SSHAgentCoordinator) {
@@ -498,7 +614,11 @@ public final class SSHAgentServer: @unchecked Sendable {
 
             case msgExtension:
                 var r = SSHWireReader(payload)
-                if (try? r.readString()) == SessionBinding.extensionName,
+                // OpenSSH PROTOCOL.agent: once a connection has been bound with isForwarding == false
+                // (an authentication session), no further session-bind messages are permitted on it.
+                let alreadyBoundNonForwarding = bindings.contains(where: { !$0.isForwarding })
+                if !alreadyBoundNonForwarding,
+                   (try? r.readString()) == SessionBinding.extensionName,
                    bindings.count < SessionBinding.maxBindingsPerConnection,
                    let binding = SessionBinding.parseAndVerify(&r) {
                     bindings.append(binding)

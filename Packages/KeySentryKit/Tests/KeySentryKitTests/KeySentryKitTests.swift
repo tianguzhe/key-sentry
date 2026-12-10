@@ -1106,6 +1106,7 @@ final class KeySentryKitTests: XCTestCase {
         sign.writeUInt32(0)
         let signRequest = sign.data
 
+        let finalBinds = binds
         // Blocking socket I/O runs on a GCD thread, not the cooperative pool.
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global().async {
@@ -1114,7 +1115,7 @@ final class KeySentryKitTests: XCTestCase {
                     defer { close(fd) }
                     var timeout = timeval(tv_sec: 10, tv_usec: 0)
                     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-                    for bind in binds {
+                    for bind in finalBinds {
                         let reply = try Self.agentRoundTrip(fd, bind)
                         if reply != 6 { return cont.resume(returning: reply) }
                     }
@@ -1174,5 +1175,299 @@ final class KeySentryKitTests: XCTestCase {
             throw POSIXError(.ECONNREFUSED)
         }
         return fd
+    }
+
+    // MARK: - 8. Deep Audit Security & Correctness Regressions
+
+    /// Updating a vault unlocked with older KDF parameters must keep writing the active key's KDF parameters,
+    /// not the store's newer default parameters (otherwise the vault becomes permanently un-unlockable).
+    func testVaultPreservesActiveKDFParametersAcrossUpdates() async throws {
+        let dir = try makeTempDir("kdf-drift")
+        let vaultURL = dir.appendingPathComponent("vault.ks")
+        let oldParams = Argon2Parameters(memoryKiB: 8_192, iterations: 2, parallelism: 1)
+        let newParams = Argon2Parameters(memoryKiB: 16_384, iterations: 3, parallelism: 1)
+
+        let creator = VaultStore(vaultURL: vaultURL, kdfParameters: oldParams)
+        _ = try await creator.createNew(masterPassword: "Master#Password2026")
+        await creator.lock()
+
+        let upgraded = VaultStore(vaultURL: vaultURL, kdfParameters: newParams)
+        _ = try await upgraded.unlock(masterPassword: "Master#Password2026")
+        _ = try await upgraded.update { $0.hosts.append(ManagedHost(alias: "srv", hostName: "10.0.0.1")) }
+        await upgraded.lock()
+
+        let reopened = try await upgraded.unlock(masterPassword: "Master#Password2026")
+        XCTAssertEqual(reopened.hosts.map(\.alias), ["srv"])
+    }
+
+    /// Crafted vault/bundle envelopes with abusive Argon2 parameters must be rejected before allocation.
+    func testVaultRejectsOutOfBoundsArgon2Parameters() throws {
+        let bad = Argon2Parameters(memoryKiB: 4_000_000, iterations: 100, parallelism: 1)
+        XCTAssertThrowsError(try VaultCrypto.deriveKey(password: "pw", salt: Data(repeating: 1, count: 16), params: bad)) { err in
+            guard case VaultError.invalidEnvelope? = err as? VaultError else {
+                return XCTFail("expected invalidEnvelope, got \(err)")
+            }
+        }
+        let shortSalt = Argon2Parameters.fastForTests
+        XCTAssertThrowsError(try VaultCrypto.deriveKey(password: "pw", salt: Data([1, 2, 3]), params: shortSalt))
+    }
+
+    /// Exporting a `.keysentry` bundle must never chmod the user's chosen destination directory (e.g. ~/Desktop).
+    func testExportBundleDoesNotModifyDestinationDirectoryPermissions() async throws {
+        let dir = try makeTempDir("export-dir-perms")
+        let vaultDir = dir.appendingPathComponent("vault", isDirectory: true)
+        let exportDir = dir.appendingPathComponent("desktop", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exportDir.path)
+
+        let store = VaultStore(vaultURL: vaultDir.appendingPathComponent("vault.ks"), kdfParameters: .fastForTests)
+        _ = try await store.createNew(masterPassword: "Master#Password2026")
+        let bundleURL = exportDir.appendingPathComponent("backup.keysentry")
+        try await store.exportEncryptedBundle(to: bundleURL, exportPassword: "Export#StrongPass99")
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: exportDir.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms, 0o755, "export must not overwrite user export directory permissions")
+    }
+
+    /// Untrusted `.keysentry` bundles must not inject forged fingerprints, mismatched keys, or multi-line publicKeyLine.
+    func testImportedBundleSanitizesAndVerifiesKeys() async throws {
+        let dir = try makeTempDir("bundle-keys")
+        let src = VaultStore(vaultURL: dir.appendingPathComponent("src.ks"), kdfParameters: .fastForTests)
+        _ = try await src.createNew(masterPassword: "Master#Password2026")
+
+        let realEd = try OpenSSHKeyCodec.generateEd25519(comment: "ok")
+        let forgedKey = ManagedSSHKey(
+            name: "Forged",
+            comment: "evil\nssh-ed25519 AAAA attacker",
+            algorithm: .ed25519,
+            fingerprintSHA256: "SHA256:FAKEFINGERPRINT",
+            publicKeyLine: "ssh-ed25519 AAAA\ncommand=\"id\" ssh-ed25519 AAAA",
+            publicKeyBlob: Data([1, 2, 3]),
+            privateKeyOpenSSH: realEd.normalizedOpenSSHPEM
+        )
+        let brokenKey = ManagedSSHKey(
+            name: "Broken",
+            algorithm: .ed25519,
+            fingerprintSHA256: "SHA256:BROKEN",
+            publicKeyLine: "ssh-ed25519 AAAA",
+            publicKeyBlob: Data([4, 5, 6]),
+            privateKeyOpenSSH: Data("not a valid key".utf8)
+        )
+        _ = try await src.update { p in
+            p.keys = [forgedKey, brokenKey]
+        }
+        let bundleURL = dir.appendingPathComponent("b.keysentry")
+        try await src.exportEncryptedBundle(to: bundleURL, exportPassword: "Export#StrongPass99")
+
+        let dst = VaultStore(vaultURL: dir.appendingPathComponent("dst.ks"), kdfParameters: .fastForTests)
+        _ = try await dst.createNew(masterPassword: "Master#Password2026")
+        let res = try await dst.importEncryptedBundle(from: bundleURL, exportPassword: "Export#StrongPass99")
+        XCTAssertEqual(res.addedKeys, 1, "broken key must be dropped, real key sanitized")
+        let currentPayload = try await dst.currentPayload()
+        let importedKey = try XCTUnwrap(currentPayload.keys.first)
+        XCTAssertEqual(importedKey.fingerprintSHA256, realEd.fingerprintSHA256)
+        XCTAssertEqual(importedKey.publicKeyBlob, realEd.publicKeyBlob)
+        XCTAssertFalse(importedKey.publicKeyLine.contains("\n"))
+        XCTAssertFalse(importedKey.comment.contains("\n"))
+    }
+
+    /// `secureDeleteFile` must never follow symlinks and overwrite the symlink target.
+    func testSecureDeleteDoesNotFollowSymlink() throws {
+        let dir = try makeTempDir("symlink-shred")
+        let precious = dir.appendingPathComponent("precious.dat")
+        let originalContent = Data("DO-NOT-CORRUPT-ME".utf8)
+        try originalContent.write(to: precious)
+
+        let link = dir.appendingPathComponent("id_fake_link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: precious)
+
+        try OpenSSHKeyCodec.secureDeleteFile(at: link)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: link.path))
+        XCTAssertEqual(try Data(contentsOf: precious), originalContent, "symlink target must remain intact")
+    }
+
+    /// Malformed PKCS#8 EncryptedPrivateKeyInfo with a short IV must throw corruptedKey, never over-read memory.
+    func testPKCS8RejectsShortIV() throws {
+        // Minimal valid DER for EncryptedPrivateKeyInfo with PBES2 + PBKDF2 + AES-128-CBC and a 2-byte IV.
+        func tlv(_ tag: UInt8, _ body: [UInt8]) -> [UInt8] { [tag, UInt8(body.count)] + body }
+        let pbes2OID: [UInt8] = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D]
+        let pbkdf2OID: [UInt8] = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0C]
+        let aes128OID: [UInt8] = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02]
+        let kdfParams = tlv(0x30, tlv(0x04, [1, 2, 3, 4, 5, 6, 7, 8]) + tlv(0x02, [0x01]))
+        let kdfAlg = tlv(0x30, pbkdf2OID + kdfParams)
+        let encAlg = tlv(0x30, aes128OID + tlv(0x04, [0xAA, 0xBB])) // 2-byte IV instead of 16
+        let pbes2Params = tlv(0x30, kdfAlg + encAlg)
+        let algId = tlv(0x30, pbes2OID + pbes2Params)
+        let outer = tlv(0x30, algId + tlv(0x04, [UInt8](repeating: 0x11, count: 16)))
+        let pem = "-----BEGIN ENCRYPTED PRIVATE KEY-----\n\(Data(outer).base64EncodedString())\n-----END ENCRYPTED PRIVATE KEY-----\n"
+
+        XCTAssertThrowsError(try OpenSSHKeyCodec.importPrivateKey(Data(pem.utf8), passphrase: "pw")) { err in
+            guard case SSHKeyCodecError.corruptedKey(let msg)? = err as? SSHKeyCodecError else {
+                return XCTFail("expected corruptedKey, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("IV"), msg)
+        }
+    }
+
+    /// Shell snippet must remain safely quoted even when a key comment contains single quotes and shell metacharacters,
+    /// and sshd hardening must group the reload alternatives under `sshd -t && (...)`.
+    func testDeploySnippetShellQuotingAndHardeningPrecedence() throws {
+        let evilComment = "'; touch /tmp/should-not-run; echo '"
+        let pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest \(evilComment)"
+        let snippet = RemoteSSHTools.deployCommandSnippet(publicKeyLine: pub, user: "root", host: "10.0.0.1", port: 22)
+        XCTAssertTrue(snippet.contains("&& (grep -Fqx "), snippet)
+
+        // Parse the snippet with /bin/sh -n to confirm valid syntax, and execute with a stub `ssh` that only prints argv.
+        let dir = try makeTempDir("snippet-sh")
+        let marker = dir.appendingPathComponent("pwned")
+        let pubWithMarker = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest '; touch \(marker.path); #"
+        let testSnippet = RemoteSSHTools.deployCommandSnippet(publicKeyLine: pubWithMarker, user: "root", host: "10.0.0.1", port: 22)
+        let stubScript = """
+        ssh() { printf '%s\\n' "$@"; }
+        \(testSnippet)
+        """
+        let run = try ProcessRunner.run("/bin/sh", arguments: ["-c", stubScript], timeout: 10)
+        XCTAssertEqual(run.exitCode, 0, run.stderr)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "comment single-quote escaped local shell")
+        XCTAssertTrue(run.stdout.contains("root@10.0.0.1"), run.stdout)
+
+        let report = RemoteSSHTools.parseSSHDOutput(hostAlias: "vps", output: "passwordauthentication yes\n")
+        XCTAssertTrue(report.hardeningSnippet.contains("sudo sshd -t && (sudo systemctl reload ssh || sudo systemctl reload sshd)"))
+    }
+
+    /// Expanded host option deny-list blocks agent hijacking, tunneling, and host-key bypass while allowing `ForwardAgent no`.
+    func testExpandedHostValidationBlocksTunnelingAndAgentHijack() {
+        XCTAssertNoThrow(try ManagedHost(alias: "ok", hostName: "10.0.0.1", extraOptions: "ForwardAgent no\nStrictHostKeyChecking accept-new\nProxyJump bastion").validate())
+        let blockedOptions = [
+            "IdentityAgent /tmp/evil.sock",
+            "ForwardAgent yes",
+            "RemoteForward 8080 127.0.0.1:80",
+            "LocalForward 9000 127.0.0.1:9000",
+            "DynamicForward 1080",
+            "ControlPath /tmp/mux",
+            "StrictHostKeyChecking no",
+            "UserKnownHostsFile /dev/null",
+            "RemoteCommand id",
+        ]
+        for opt in blockedOptions {
+            XCTAssertThrowsError(try ManagedHost(alias: "h", hostName: "10.0.0.1", extraOptions: opt).validate(), "must block \(opt)")
+        }
+    }
+
+    /// Commented-out Include lines, stale detached certificates, Match blocks, and non-assignment shell lines must be handled accurately.
+    func testSSHConfigEdgeCasesAndRiskScannerAccuracy() throws {
+        let home = try makeTempDir("cfg-edge")
+        let sshDir = home.appendingPathComponent(".ssh", isDirectory: true)
+        let pubDir = home.appendingPathComponent("pub", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+
+        // 1. Commented-out Include must NOT count as takeover enabled.
+        let managedPath = sshDir.appendingPathComponent("config.d/keysentry.conf").path
+        try FileManager.default.createDirectory(at: sshDir.appendingPathComponent("config.d"), withIntermediateDirectories: true)
+        try Data("# managed\n".utf8).write(to: URL(fileURLWithPath: managedPath))
+        let configURL = sshDir.appendingPathComponent("config")
+        try Data("# Include \(managedPath)\n\nHost app\n    HostName 10.0.0.1\n    IdentityFile \"~/.ssh/id_app\"\nMatch host other\n    HostName 10.0.0.9\n    User matchuser\n# HostKeyAlgorithms +ssh-rsa\n".utf8).write(to: configURL)
+        XCTAssertFalse(SSHConfigManager.isTakeoverEnabled(sshDirectory: sshDir))
+
+        // 2. Match block must not bleed into previous Host, and quoted IdentityFile must be unquoted.
+        let parsed = SSHConfigManager.parseExistingHosts(from: configURL)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed[0].alias, "app")
+        XCTAssertEqual(parsed[0].hostName, "10.0.0.1")
+        XCTAssertEqual(parsed[0].user, NSUserName())
+        XCTAssertFalse(parsed[0].identityFile?.contains("\"") ?? true)
+
+        // 3. Stale -cert.pub must be deleted when a key no longer carries an active certificate.
+        let ed = try OpenSSHKeyCodec.generateEd25519(comment: "k")
+        let key = ManagedSSHKey(
+            name: "K",
+            algorithm: ed.algorithm,
+            fingerprintSHA256: ed.fingerprintSHA256,
+            publicKeyLine: ed.publicKeyLine,
+            publicKeyBlob: ed.publicKeyBlob,
+            privateKeyOpenSSH: ed.normalizedOpenSSHPEM
+        )
+        try FileManager.default.createDirectory(at: pubDir, withIntermediateDirectories: true)
+        let staleCert = pubDir.appendingPathComponent("\(key.id.uuidString)-cert.pub")
+        try Data("stale".utf8).write(to: staleCert)
+        try SSHConfigManager.syncManagedConfig(keys: [key], hosts: [], sshDirectory: sshDir, pubDirectory: pubDir, agentSocketURL: home.appendingPathComponent("a.sock"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleCert.path), "stale cert file must be removed")
+        XCTAssertTrue(SSHConfigManager.isTakeoverEnabled(sshDirectory: sshDir))
+
+        // 4. RiskScanner ignores commented-out weak algorithms and recursively scans subdirectories.
+        let subDir = sshDir.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let nestedKey = subDir.appendingPathComponent("id_nested")
+        try ed.normalizedOpenSSHPEM.write(to: nestedKey)
+        let scan = RiskScanner.scan(sshDirectory: sshDir, vaultPayload: nil)
+        XCTAssertFalse(scan.findings.contains { $0.category == .weakSSHConfig }, "commented +ssh-rsa must not trigger weakSSHConfig")
+        XCTAssertFalse(scan.isZeroPlaintextAchieved)
+        XCTAssertTrue(scan.localPrivateKeys.contains { $0.fileName == "work/id_nested" })
+
+        // 5. Conflict detection ignores `IdentityAgent none` and read-only `$SSH_AUTH_SOCK` checks in shell rc.
+        try Data("Host isolated\n    IdentityAgent none\n".utf8).write(to: sshDir.appendingPathComponent("config"))
+        try Data("if [ -n \"$SSH_AUTH_SOCK\" ]; then echo ok; fi\n".utf8).write(to: home.appendingPathComponent(".zshrc"))
+        let conflicts = SSHConfigManager.detectAgentConflicts(homeDirectory: home, sshDirectory: sshDir, agentSocketURL: home.appendingPathComponent("a.sock"))
+        XCTAssertTrue(conflicts.isEmpty, "unexpected conflicts: \(conflicts)")
+    }
+
+    /// Coordinator must reject signing with expired certificates, never cache unknown destinations,
+    /// and ProcessInspector must handle glued short flags without misreading `-oSendEnv=TERM` as `-T`.
+    func testExpiredCertRejectedAndProcessInspectorGluedFlags() async throws {
+        let ed = try OpenSSHKeyCodec.generateEd25519(comment: "cert-test")
+        let expiredCert = CertificateInfo(
+            certType: "ssh-ed25519-cert-v01@openssh.com",
+            serial: 1,
+            keyID: "expired",
+            validPrincipals: ["root"],
+            validAfter: Date(timeIntervalSinceNow: -7200),
+            validBefore: Date(timeIntervalSinceNow: -3600),
+            extensions: [],
+            caFingerprintSHA256: "SHA256:ca",
+            rawCertLine: "ssh-ed25519-cert-v01@openssh.com AAAA",
+            rawCertBlob: Data("expired-cert-blob".utf8)
+        )
+        let key = ManagedSSHKey(
+            name: "CertKey",
+            algorithm: ed.algorithm,
+            fingerprintSHA256: ed.fingerprintSHA256,
+            publicKeyLine: ed.publicKeyLine,
+            publicKeyBlob: ed.publicKeyBlob,
+            privateKeyOpenSSH: ed.normalizedOpenSSHPEM,
+            certificate: expiredCert,
+            approvalPolicy: .approveForMinutes(5)
+        )
+        let coord = SSHAgentCoordinator()
+        let prompts = ApprovalRecorder()
+        await coord.setHandlers(approval: { req in
+            prompts.record(req)
+            return .approveForMinutes(5)
+        }, audit: { _ in })
+        await coord.updateKeys([key], unlocked: true)
+
+        // Direct sign request for expired cert blob must be rejected without prompting.
+        let sig = await coord.handleSignRequest(
+            keyBlob: expiredCert.rawCertBlob,
+            dataToSign: Data("payload".utf8),
+            flags: 0,
+            caller: AgentCallerInfo(pid: 100, processName: "ssh", executablePath: "/usr/bin/ssh", parentChain: ["ssh"])
+        )
+        XCTAssertNil(sig)
+        XCTAssertEqual(prompts.count, 0)
+
+        // Unknown destination (empty targetHost and no session-bind) must not be cached across calls.
+        let emptyCaller = AgentCallerInfo(pid: 101, processName: "custom", executablePath: "/tmp/custom", parentChain: ["custom"])
+        _ = await coord.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: Data("a".utf8), flags: 0, caller: emptyCaller)
+        _ = await coord.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: Data("b".utf8), flags: 0, caller: emptyCaller)
+        XCTAssertEqual(prompts.count, 2, "empty destination must not share approval cache")
+
+        // ProcessInspector glued options: `-4lroot -p2222 -oSendEnv=TERM`
+        let glued = ProcessInspector.parseSSHIntent(
+            argv: ["ssh", "-4lroot", "-p2222", "-oSendEnv=TERM", "10.0.0.5"],
+            parentChain: ["ssh", "zsh"]
+        )
+        XCTAssertEqual(glued.targetHost, "root@10.0.0.5:2222")
+        XCTAssertTrue(glued.intentSummary.contains("连接服务器"))
     }
 }
