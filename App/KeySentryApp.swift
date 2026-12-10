@@ -1,5 +1,6 @@
 import AppKit
 import KeySentryAgent
+import KeySentryAudit
 import KeySentryCore
 import SwiftUI
 
@@ -20,7 +21,7 @@ struct KeySentryApp: App {
     init() {
         let state = AppState()
         state.onPendingApprovalChanged = { req in
-            SigningApprovalPanelController.shared.sync(request: req) { outcome, id in
+            SigningApprovalPanelController.shared.sync(request: req, configuredHost: req.flatMap { state.configuredHost(for: $0) }) { outcome, id in
                 state.resolvePendingApproval(outcome, requestID: id)
             }
         }
@@ -28,7 +29,7 @@ struct KeySentryApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("KeySentry · SSH 密钥安全托管", id: "main") {
+        WindowGroup("KeySentry", id: "main") {
             RootContainerView(appState: appState)
                 .frame(minWidth: 980, minHeight: 640)
                 .onAppear {
@@ -37,7 +38,8 @@ struct KeySentryApp: App {
                     }
                 }
         }
-        .defaultSize(width: 1100, height: 720)
+        .defaultSize(width: 1200, height: 760)
+        .windowResizability(.contentMinSize)
 
         MenuBarExtra {
             MenuBarContentView(appState: appState)
@@ -60,7 +62,7 @@ struct KeySentryApp: App {
             return "lock.shield"
         }
         if appState.scanReport.criticalCount > 0 {
-            return "shield.lefthalf.filled.trianglebadge.exclamationmark"
+            return "exclamationmark.shield"
         }
         return "checkmark.shield.fill"
     }
@@ -74,28 +76,36 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
     private var currentRequestID: UUID?
     private var onCloseDeny: (() -> Void)?
 
-    func sync(request: SigningApprovalRequest?, resolve: @escaping @MainActor (SigningApprovalOutcome, UUID) -> Void) {
+    func sync(
+        request: SigningApprovalRequest?,
+        configuredHost: ParsedSSHHostEntry? = nil,
+        resolve: @escaping @MainActor (SigningApprovalOutcome, UUID) -> Void
+    ) {
         guard let request else {
             dismiss()
             return
         }
         if currentRequestID == request.id, let panel {
-            panel.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            panel.orderFrontRegardless()
             return
         }
         dismiss()
 
         let hosting = NSHostingController(
-            rootView: SigningApprovalModal(request: request) { outcome in
+            rootView: SigningApprovalModal(request: request, configuredHost: configuredHost) { outcome in
                 resolve(outcome, request.id)
             }
         )
         // Size the panel from the SwiftUI content: the forwarded-agent warning and host-key rows make its height vary.
         hosting.sizingOptions = [.preferredContentSize]
-        let newPanel = NSPanel(contentViewController: hosting)
-        newPanel.title = "KeySentry · SSH 签名授权"
-        newPanel.styleMask = [.titled, .closable, .utilityWindow]
+        let newPanel = NSPanel(
+            contentRect: .zero,
+            styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        newPanel.contentViewController = hosting
+        newPanel.title = "KeySentry · SSH 授权"
         newPanel.isFloatingPanel = true
         newPanel.level = .floating
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -108,8 +118,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         self.currentRequestID = request.id
         self.onCloseDeny = { resolve(.deny, request.id) }
 
-        NSApp.activate(ignoringOtherApps: true)
-        newPanel.makeKeyAndOrderFront(nil)
+        newPanel.orderFrontRegardless()
     }
 
     func dismiss() {
@@ -143,6 +152,7 @@ struct RootContainerView: View {
                 VaultGateView(appState: appState)
             }
         }
+        .font(.ksBody)
     }
 }
 
@@ -150,121 +160,114 @@ struct MenuBarContentView: View {
     @Bindable var appState: AppState
     @Environment(\.openWindow) private var openWindow
 
+    @State private var copiedKeyID: UUID?
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Image(systemName: appState.isUnlocked ? "checkmark.shield.fill" : "lock.shield")
-                    .foregroundStyle(appState.isUnlocked ? Color.ksAccent : .secondary)
-                    .font(.title3)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("KeySentry")
-                        .font(.headline)
-                    Text(appState.isUnlocked ? "已解锁 · 托管 \(appState.payload.keys.count) 把密钥" : "保险库已锁定（已从内存释放私钥）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 15) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: appState.isUnlocked ? "lock.open" : "lock")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Color.ksAccent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(appState.isUnlocked ? "保险库已解锁" : "保险库已锁定")
+                        .font(.ksSectionTitle)
+                        .foregroundStyle(Color.ksInk)
+                    Label(appState.isAgentRunning ? "Agent 运行中" : "Agent 未启动",
+                          systemImage: appState.isAgentRunning ? "checkmark.circle" : "exclamationmark.circle")
+                        .font(.ksDetail)
+                        .foregroundStyle(appState.isAgentRunning ? Color.ksSuccess : Color.ksDanger)
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
 
-            Divider()
-
-            HStack {
-                Label(appState.isAgentRunning ? "SSH Agent 运行中" : "SSH Agent 未启动",
-                      systemImage: appState.isAgentRunning ? "circle.fill" : "circle")
-                    .font(.caption)
-                    .foregroundStyle(appState.isAgentRunning ? Color.ksAccent : .red)
-                Spacer()
-                Text(appState.scanReport.isZeroPlaintextAchieved ? "磁盘 0 明文" : "残余 \(appState.scanReport.localPrivateKeys.count) 明文")
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(appState.scanReport.isZeroPlaintextAchieved ? Color.ksAccent.opacity(0.15) : Color.red.opacity(0.15))
-                    .foregroundStyle(appState.scanReport.isZeroPlaintextAchieved ? Color.ksAccent : .red)
-                    .clipShape(Capsule())
-            }
-
-            if let req = appState.pendingApproval {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(appState.queuedApprovalCount > 1 ? "⚠️ 待审批签名请求（共 \(appState.queuedApprovalCount) 个）" : "⚠️ 待审批签名请求")
-                        .font(.caption.bold())
-                        .foregroundStyle(.orange)
-                    Text("\(req.caller.chainDescription) → \(req.keyName)")
-                        .font(.caption2)
+            if let request = appState.pendingApproval {
+                Divider()
+                VStack(alignment: .leading, spacing: 9) {
+                    Label("待处理的请求（\(appState.queuedApprovalCount)）", systemImage: "hourglass")
+                        .font(.ksLabel)
+                        .foregroundStyle(Color.ksWarning)
+                    Text(verbatim: request.keyName)
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksInk)
                         .lineLimit(2)
-                    HStack {
-                        Button("批准一次") { appState.resolvePendingApproval(.approveOnce, requestID: req.id) }
-                            .buttonStyle(.borderedProminent)
-                            .tint(Color.ksAccent)
-                        Button("拒绝", role: .destructive) { appState.resolvePendingApproval(.deny, requestID: req.id) }
-                            .buttonStyle(.bordered)
+                    HStack(spacing: 8) {
+                        Button("查看请求") {
+                            SigningApprovalPanelController.shared.sync(request: request, configuredHost: appState.configuredHost(for: request)) { outcome, id in
+                                appState.resolvePendingApproval(outcome, requestID: id)
+                            }
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                        Button("拒绝", role: .destructive) {
+                            appState.resolvePendingApproval(.deny, requestID: request.id)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
                     }
-                    .controlSize(.small)
                 }
-                .padding(8)
-                .background(Color.orange.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             if appState.isUnlocked && !appState.payload.keys.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("快速复制公钥")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                Divider()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("复制公钥")
+                        .font(.ksLabel)
+                        .foregroundStyle(Color.ksMuted)
+                        .padding(.bottom, 3)
                     ForEach(appState.payload.keys.prefix(4)) { key in
                         Button {
                             NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(key.publicKeyLine, forType: .string)
-                        } label: {
-                            HStack {
-                                Image(systemName: "key.fill")
-                                    .font(.caption2)
-                                Text(key.name)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(key.algorithm.displayName)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                            if NSPasteboard.general.setString(key.publicKeyLine, forType: .string) {
+                                copiedKeyID = key.id
                             }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(verbatim: key.name)
+                                    .font(.ksDetail)
+                                    .lineLimit(1)
+                                    .foregroundStyle(Color.ksInk)
+                                Spacer(minLength: 0)
+                                Image(systemName: copiedKeyID == key.id ? "checkmark" : "document.on.document")
+                                    .foregroundStyle(copiedKeyID == key.id ? Color.ksSuccess : Color.ksAccent)
+                            }
+                            .padding(.horizontal, 7)
+                            .frame(height: 33)
                         }
-                        .buttonStyle(.plain)
-                        .padding(.vertical, 3)
+                        .buttonStyle(WorkspaceSelectionStyle(selected: false))
+                        .accessibilityLabel(copiedKeyID == key.id ? "已复制 \(key.name) 的公钥" : "复制 \(key.name) 的公钥")
                     }
                 }
             }
 
-            Divider()
+            WorkspaceSheetFooter {
+                Menu("更多", systemImage: "ellipsis.circle") {
+                    Button("退出 KeySentry") {
+                        appState.shutdown()
+                        NSApp.terminate(nil)
+                    }
+                }
+                .labelStyle(.iconOnly)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("更多操作")
+                Spacer(minLength: 0)
 
-            HStack {
-                Button("打开主窗口") {
+                if appState.isUnlocked {
+                    Button("锁定", systemImage: "lock") {
+                        Task { await appState.lockVault(reason: "已手动锁定保险库") }
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                }
+
+                Button("打开 KeySentry") {
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color.ksAccent)
-
-                Spacer()
-
-                if appState.isUnlocked {
-                    Button("立即锁定") {
-                        Task { await appState.lockVault(reason: "已手动锁定") }
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                Button("退出") {
-                    appState.shutdown()
-                    NSApp.terminate(nil)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .font(.caption)
+                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
             }
         }
-        .padding(14)
-        .frame(width: 300)
+        .padding(18)
+        .frame(width: 332)
+        .background(Color.ksSurface)
+        .onAppear { copiedKeyID = nil }
     }
-}
-
-extension Color {
-    static let ksAccent = Color(red: 0.09, green: 0.48, blue: 0.36)
 }

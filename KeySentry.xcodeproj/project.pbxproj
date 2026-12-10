@@ -16,12 +16,14 @@
 		8B64F82A940E7A53D785FE3F /* KeySentryAudit in Frameworks */ = {isa = PBXBuildFile; productRef = 475A5630FE4E6541F9952832 /* KeySentryAudit */; };
 		97D1F6169D269559EDE596B7 /* KeySentryAgent in Frameworks */ = {isa = PBXBuildFile; productRef = 13233C9C9AF669E6A2BC7BCD /* KeySentryAgent */; };
 		CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BA5514AD759D267933C8FC7 /* VaultGateView.swift */; };
+		D4E55B41731000B06DE59075 /* WorkspaceDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = 600B049C314D7AF526948A4E /* WorkspaceDesign.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		28D0287FC0E0FC9C2ADF1057 /* KeySentryKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = KeySentryKit; path = Packages/KeySentryKit; sourceTree = SOURCE_ROOT; };
 		39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWorkspaceView.swift; sourceTree = "<group>"; };
 		5BA5514AD759D267933C8FC7 /* VaultGateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultGateView.swift; sourceTree = "<group>"; };
+		600B049C314D7AF526948A4E /* WorkspaceDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceDesign.swift; sourceTree = "<group>"; };
 		67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeysAndHostsViews.swift; sourceTree = "<group>"; };
 		AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MigrationAndAuditViews.swift; sourceTree = "<group>"; };
 		B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeySentryApp.swift; sourceTree = "<group>"; };
@@ -69,6 +71,7 @@
 				39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */,
 				AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */,
 				5BA5514AD759D267933C8FC7 /* VaultGateView.swift */,
+				600B049C314D7AF526948A4E /* WorkspaceDesign.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -152,6 +155,7 @@
 				4A816F0F5023ABD5F6CA2916 /* MainWorkspaceView.swift in Sources */,
 				3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */,
 				CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */,
+				D4E55B41731000B06DE59075 /* WorkspaceDesign.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

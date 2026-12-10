@@ -34,74 +34,21 @@ public struct RemoteSSHAuditReport: Sendable, Equatable {
 
 public enum RemoteSSHError: Error, LocalizedError, Sendable {
     case commandFailed(String)
+    case knownHostsChanged
+    case unreadableKnownHosts
 
     public var errorDescription: String? {
         switch self {
         case .commandFailed(let msg): return "远端 SSH 执行失败：\(msg)"
-        }
-    }
-}
-
-public enum GitHostPreset: String, CaseIterable, Identifiable, Sendable {
-    case github
-    case github443
-    case gitlab
-    case gitee
-    case bitbucket
-    case codeberg
-    case custom
-
-    public var id: String { rawValue }
-
-    public var label: String {
-        switch self {
-        case .github: return "GitHub (22)"
-        case .github443: return "GitHub (443 备用)"
-        case .gitlab: return "GitLab"
-        case .gitee: return "Gitee"
-        case .bitbucket: return "Bitbucket"
-        case .codeberg: return "Codeberg"
-        case .custom: return "自定义 SSH 目标"
-        }
-    }
-
-    public var defaultUser: String {
-        switch self {
-        case .custom: return "root"
-        default: return "git"
-        }
-    }
-
-    public var defaultHost: String {
-        switch self {
-        case .github: return "github.com"
-        case .github443: return "ssh.github.com"
-        case .gitlab: return "gitlab.com"
-        case .gitee: return "gitee.com"
-        case .bitbucket: return "bitbucket.org"
-        case .codeberg: return "codeberg.org"
-        case .custom: return ""
-        }
-    }
-
-    public var defaultPort: Int {
-        self == .github443 ? 443 : 22
-    }
-
-    public var defaultAlias: String {
-        switch self {
-        case .github, .github443: return "github.com"
-        case .gitlab: return "gitlab.com"
-        case .gitee: return "gitee.com"
-        case .bitbucket: return "bitbucket.org"
-        case .codeberg: return "codeberg.org"
-        case .custom: return ""
+        case .knownHostsChanged: return "known_hosts 已发生变化，请刷新后重试。"
+        case .unreadableKnownHosts: return "无法读取 known_hosts 的文本内容。"
         }
     }
 }
 
 public struct KnownHostTarget: Sendable, Equatable, Identifiable {
     public var id: String { "\(user)@\(host):\(port)" }
+    public var address: String { port == 22 ? host : "[\(host)]:\(port)" }
     public var host: String
     public var port: Int
     public var user: String
@@ -144,7 +91,10 @@ public struct SSHConnectivityResult: Sendable, Equatable {
 
 public enum RemoteSSHTools {
     /// Parses unhashed hosts from `~/.ssh/known_hosts` and merges user/port hints from `~/.ssh/config`.
-    public static func discoverKnownHostTargets(sshDirectory: URL = KeySentryPaths.sshDirectory) -> [KnownHostTarget] {
+    public static func discoverKnownHostTargets(
+        sshDirectory: URL = KeySentryPaths.sshDirectory,
+        includeConfigOnlyTargets: Bool = true
+    ) -> [KnownHostTarget] {
         let configHosts = SSHConfigManager.parseExistingHosts(from: sshDirectory.appendingPathComponent("config"))
         var userHintByHost: [String: String] = [:]
         for h in configHosts {
@@ -158,7 +108,8 @@ public enum RemoteSSHTools {
         func addTarget(host: String, port: Int, source: String) {
             let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanHost.isEmpty,
-                  !cleanHost.hasPrefix("|"), // skip hashed known_hosts
+                  !cleanHost.hasPrefix("|"),
+                  !cleanHost.hasPrefix("!"),
                   !cleanHost.contains("*"),
                   !cleanHost.contains("?") else { return }
             let lower = cleanHost.lowercased()
@@ -190,28 +141,19 @@ public enum RemoteSSHTools {
         let knownURL = sshDirectory.appendingPathComponent("known_hosts")
         if let text = try? String(contentsOf: knownURL, encoding: .utf8) {
             for rawLine in text.components(separatedBy: .newlines) {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
-                if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("@") { continue }
-                guard let firstField = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace }).first else { continue }
-                let hostField = String(firstField)
-                if hostField.hasPrefix("|") { continue }
-                for token in hostField.split(separator: ",") {
-                    let s = String(token)
-                    if s.hasPrefix("["), let closeIdx = s.firstIndex(of: "]") {
-                        let h = String(s[s.index(after: s.startIndex)..<closeIdx])
-                        let rest = s[s.index(after: closeIdx)...]
-                        let port = rest.hasPrefix(":") ? (Int(rest.dropFirst()) ?? 22) : 22
-                        addTarget(host: h, port: port, source: "known_hosts")
-                    } else {
-                        addTarget(host: s, port: 22, source: "known_hosts")
+                guard let hostField = knownHostField(in: rawLine) else { continue }
+                for token in rawLine[hostField].split(separator: ",") {
+                    if let entry = parseKnownHost(token) {
+                        addTarget(host: entry.host, port: entry.port, source: "known_hosts")
                     }
                 }
             }
         }
 
-        // Also include config entries not yet in known_hosts
-        for h in configHosts {
-            addTarget(host: h.hostName, port: h.port, source: "config")
+        if includeConfigOnlyTargets {
+            for h in configHosts {
+                addTarget(host: h.hostName, port: h.port, source: "config")
+            }
         }
 
         // Put Git hosting targets first, then hosts sorted alphabetically
@@ -219,6 +161,62 @@ public enum RemoteSSHTools {
             if a.isGitService != b.isGitService { return a.isGitService }
             return a.host < b.host
         }
+    }
+
+    /// Removes only exact, unhashed host-key entries for the selected address and port.
+    @discardableResult
+    public static func removeKnownHost(
+        _ target: KnownHostTarget,
+        sshDirectory: URL = KeySentryPaths.sshDirectory
+    ) throws -> Bool {
+        let url = sshDirectory.appendingPathComponent("known_hosts").resolvingSymlinksInPath()
+        let original: Data
+        do {
+            original = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return false
+        }
+        guard let text = String(data: original, encoding: .utf8) else {
+            throw RemoteSSHError.unreadableKnownHosts
+        }
+        var changed = false
+        let updated = text.utf8.split(separator: 0x0A, omittingEmptySubsequences: false).compactMap { bytes -> String? in
+            var line = String(decoding: bytes, as: UTF8.self)
+            guard let field = knownHostField(in: line) else { return line }
+            let entries = line[field].split(separator: ",", omittingEmptySubsequences: false)
+            let remaining = entries.filter { token in
+                guard let entry = parseKnownHost(token) else { return true }
+                return !(entry.port == target.port && entry.host.lowercased() == target.host.lowercased())
+            }
+            guard remaining.count != entries.count else { return line }
+            changed = true
+            guard !remaining.isEmpty else { return nil }
+            line.replaceSubrange(field, with: remaining.joined(separator: ","))
+            return line
+        }
+        guard changed else { return false }
+        guard try Data(contentsOf: url) == original else { throw RemoteSSHError.knownHostsChanged }
+        try Data(updated.joined(separator: "\n").utf8).write(to: url, options: .atomic)
+        return true
+    }
+
+    private static func knownHostField(in line: String) -> Range<String.Index>? {
+        guard let start = line.firstIndex(where: { !$0.isWhitespace }),
+              !["#", "@", "|"].contains(line[start]),
+              let end = line[start...].firstIndex(where: \.isWhitespace),
+              !line[end...].allSatisfy(\.isWhitespace) else { return nil }
+        return start..<end
+    }
+
+    private static func parseKnownHost(_ token: Substring) -> (host: String, port: Int)? {
+        guard !token.isEmpty else { return nil }
+        guard token.hasPrefix("[") else { return (String(token), 22) }
+        guard let closing = token.firstIndex(of: "]") else { return nil }
+        let host = token[token.index(after: token.startIndex)..<closing]
+        let suffix = token[token.index(after: closing)...]
+        guard !host.isEmpty, suffix.hasPrefix(":"), let port = Int(suffix.dropFirst()),
+              (1...65_535).contains(port) else { return nil }
+        return (String(host), port)
     }
 
     /// Automatically probes vault keys in small batches (<= 4 per SSH connection) using KeySentry Agent

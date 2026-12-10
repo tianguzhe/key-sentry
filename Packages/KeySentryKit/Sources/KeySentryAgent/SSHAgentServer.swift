@@ -165,6 +165,7 @@ public actor SSHAgentCoordinator {
         var enrichedCaller = caller
         if let authUser = ProcessInspector.extractSSHAuthUsername(from: dataToSign),
            !authUser.isEmpty {
+            enrichedCaller.signingUser = authUser
             if enrichedCaller.targetHost.isEmpty {
                 enrichedCaller.targetHost = "\(authUser)@<目标主机>"
             } else if !enrichedCaller.targetHost.contains("@") {

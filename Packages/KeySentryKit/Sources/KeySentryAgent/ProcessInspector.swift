@@ -2,6 +2,10 @@ import Darwin
 import Foundation
 import KeySentryCore
 
+public enum SSHRequestKind: Sendable {
+    case gitPush, gitFetch, gitTest, git, login, remoteCommand, transfer, unknown
+}
+
 public struct AgentCallerInfo: Sendable, Equatable {
     public var pid: Int32
     public var processName: String
@@ -11,6 +15,10 @@ public struct AgentCallerInfo: Sendable, Equatable {
     public var intentSummary: String
     public var targetHost: String
     public var targetDetail: String
+    public var requestKind: SSHRequestKind = .unknown
+    public var originalHost = ""
+    public var requestedPort: Int?
+    public var signingUser: String?
     /// SHA-256 fingerprint of the destination host key proven via session-bind; empty if the client did not bind.
     /// Unlike `targetHost` (parsed from spoofable argv) this is cryptographically verified.
     public var boundHostKeyFingerprint: String = ""
@@ -78,8 +86,8 @@ public enum ProcessInspector {
             hops += 1
         }
 
-        let parsed = parseSSHIntent(argv: argv, parentChain: chain)
-        return AgentCallerInfo(
+        let parsed = parseRequest(argv: argv, parentChain: chain)
+        var caller = AgentCallerInfo(
             pid: pid,
             processName: name.isEmpty ? "PID \(pid)" : name,
             executablePath: path,
@@ -89,6 +97,10 @@ public enum ProcessInspector {
             targetHost: parsed.targetHost,
             targetDetail: parsed.targetDetail
         )
+        caller.requestKind = parsed.kind
+        caller.originalHost = parsed.originalHost
+        caller.requestedPort = parsed.port
+        return caller
     }
 
     /// Parses ssh argv & parent chain into human-readable intent (git push / git pull / VPS login / SCP / test).
@@ -96,8 +108,15 @@ public enum ProcessInspector {
         argv: [String],
         parentChain: [String]
     ) -> (intentSummary: String, targetHost: String, targetDetail: String) {
+        let result = parseRequest(argv: argv, parentChain: parentChain)
+        return (result.intentSummary, result.targetHost, result.targetDetail)
+    }
+
+    private static func parseRequest(
+        argv: [String], parentChain: [String]
+    ) -> (kind: SSHRequestKind, intentSummary: String, targetHost: String, targetDetail: String, originalHost: String, port: Int?) {
         guard !argv.isEmpty else {
-            return ("SSH 签名请求", "", "")
+            return (.unknown, "SSH 签名请求", "", "", "", nil)
         }
 
         // Single-letter OpenSSH options that take an argument (either separate or glued, e.g. -lroot / -p2222 / -4l root).
@@ -157,6 +176,14 @@ public enum ProcessInspector {
             targetHost += ":\(p)"
         }
 
+        let originalHost = positional.first?.split(separator: "@", maxSplits: 1).last.map(String.init) ?? ""
+        let port = portFromFlag.flatMap(Int.init)
+
+        func request(_ kind: SSHRequestKind, _ summary: String, _ detail: String = "")
+            -> (SSHRequestKind, String, String, String, String, Int?) {
+            (kind, summary, targetHost, detail, originalHost, port)
+        }
+
         let remoteCmd = positional.count > 1 ? positional.dropFirst().joined(separator: " ") : ""
         let lowerCmd = remoteCmd.lowercased()
         let lowerChain = parentChain.map { $0.lowercased() }
@@ -164,13 +191,13 @@ public enum ProcessInspector {
         // 1. Git Push (git-receive-pack)
         if lowerCmd.contains("git-receive-pack") {
             let repo = extractGitRepo(from: remoteCmd, command: "git-receive-pack")
-            return ("⬆️ 推送代码 (git push)", targetHost, repo.isEmpty ? remoteCmd : "仓库：\(repo)")
+            return request(.gitPush, "推送代码（git push）", repo.isEmpty ? remoteCmd : "仓库：\(repo)")
         }
 
         // 2. Git Pull / Fetch / Clone (git-upload-pack)
         if lowerCmd.contains("git-upload-pack") {
             let repo = extractGitRepo(from: remoteCmd, command: "git-upload-pack")
-            return ("⬇️ 拉取代码 (git pull / fetch)", targetHost, repo.isEmpty ? remoteCmd : "仓库：\(repo)")
+            return request(.gitFetch, "拉取代码（git pull / fetch）", repo.isEmpty ? remoteCmd : "仓库：\(repo)")
         }
 
         // 3. File Transfer (scp / sftp / rsync)
@@ -178,24 +205,24 @@ public enum ProcessInspector {
             || lowerCmd.contains("sftp")
             || lowerCmd.contains("scp ")
             || lowerCmd.contains("rsync ") {
-            return ("📁 文件传输 (SCP / SFTP / rsync)", targetHost, remoteCmd)
+            return request(.transfer, "文件传输（SCP / SFTP / rsync）", remoteCmd)
         }
 
         // 4. Git connectivity test (ssh -T git@...)
         if hasNoTTYFlag && remoteCmd.isEmpty && (targetHost.lowercased().hasPrefix("git@") || lowerChain.contains("git")) {
-            return ("🔍 Git SSH 连通测试", targetHost, "")
+            return request(.gitTest, "Git SSH 连通测试")
         }
 
         // 5. Generic git parent without explicit pack command
         if lowerChain.contains("git") {
-            return ("🌿 Git SSH 操作", targetHost, remoteCmd)
+            return request(.git, "Git SSH 操作", remoteCmd)
         }
 
         // 6. VPS / Server SSH login or remote command
         if !remoteCmd.isEmpty {
-            return ("🖥️ 连接服务器并执行命令 (SSH)", targetHost, remoteCmd)
+            return request(.remoteCommand, "连接服务器并执行命令", remoteCmd)
         }
-        return ("🖥️ 连接服务器 (SSH 登录)", targetHost, "")
+        return targetHost.isEmpty ? request(.unknown, "SSH 签名请求") : request(.login, "连接服务器（SSH 登录）")
     }
 
     /// Parses the login username embedded inside RFC 4252 userauth publickey `dataToSign` blob.

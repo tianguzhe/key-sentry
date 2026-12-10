@@ -52,7 +52,7 @@ public enum SSHConfigManager {
         var entries: [ParsedSSHHostEntry] = []
         // ssh's default login user is the local account name, not root.
         let defaultUser = NSUserName()
-        var currentAlias: String?
+        var currentAliases: [String] = []
         var hostName = ""
         var user = defaultUser
         var port = 22
@@ -61,17 +61,17 @@ public enum SSHConfigManager {
         var aliveCountMax = 6
 
         func flush() {
-            guard let alias = currentAlias, !alias.isEmpty, alias != "*", !alias.contains("*") else { return }
-            let resolvedHost = hostName.isEmpty ? alias : hostName
-            entries.append(ParsedSSHHostEntry(
-                alias: alias,
-                hostName: resolvedHost,
-                user: user,
-                port: port,
-                identityFile: identityFile,
-                serverAliveInterval: aliveInterval,
-                serverAliveCountMax: aliveCountMax
-            ))
+            for alias in currentAliases {
+                entries.append(ParsedSSHHostEntry(
+                    alias: alias,
+                    hostName: hostName.isEmpty ? alias : hostName,
+                    user: user,
+                    port: port,
+                    identityFile: identityFile,
+                    serverAliveInterval: aliveInterval,
+                    serverAliveCountMax: aliveCountMax
+                ))
+            }
         }
 
         for rawLine in text.components(separatedBy: .newlines) {
@@ -84,7 +84,10 @@ public enum SSHConfigManager {
             switch key {
             case "host":
                 flush()
-                currentAlias = val.split(separator: " ").first.map(String.init)
+                let patterns = val.split(whereSeparator: \.isWhitespace).prefix { !$0.hasPrefix("#") }
+                currentAliases = patterns
+                    .filter { !$0.hasPrefix("!") && !$0.contains("*") && !$0.contains("?") }
+                    .map(String.init)
                 hostName = ""
                 user = defaultUser
                 port = 22
@@ -94,7 +97,7 @@ public enum SSHConfigManager {
             case "match":
                 // A Match block starts a new conditional section; do not bleed its options into the previous Host.
                 flush()
-                currentAlias = nil
+                currentAliases = []
             case "hostname":
                 hostName = val
             case "user":
@@ -186,13 +189,7 @@ public enum SSHConfigManager {
 
         let socketPath = quoteIfNeeded(agentSocketURL.path)
 
-        for host in hosts {
-            lines.append("Host \(host.alias)")
-            lines.append("    HostName \(host.hostName)")
-            lines.append("    User \(host.user)")
-            if host.port != 22 {
-                lines.append("    Port \(host.port)")
-            }
+        func appendIdentity(for host: ManagedHost) {
             lines.append("    IdentityAgent \(socketPath)")
             if let kid = host.keyID, let pubURL = pubPathByKeyID[kid] {
                 lines.append("    IdentityFile \(quoteIfNeeded(pubURL.path))")
@@ -201,6 +198,16 @@ public enum SSHConfigManager {
                 }
                 lines.append("    IdentitiesOnly yes")
             }
+        }
+
+        for host in hosts {
+            lines.append("Host \(host.alias)")
+            lines.append("    HostName \(host.hostName)")
+            lines.append("    User \(host.user)")
+            if host.port != 22 {
+                lines.append("    Port \(host.port)")
+            }
+            appendIdentity(for: host)
             if host.serverAliveInterval > 0 {
                 lines.append("    ServerAliveInterval \(host.serverAliveInterval)")
                 lines.append("    ServerAliveCountMax \(max(1, host.serverAliveCountMax))")
@@ -212,6 +219,18 @@ public enum SSHConfigManager {
                     if !t.isEmpty { lines.append("    \(t)") }
                 }
             }
+            lines.append("")
+        }
+
+        // Git remotes often use the server address directly. Keep address-only blocks limited to
+        // identity routing, and let aliases distinguish multiple accounts or ports on one address.
+        let aliases = Set(hosts.map { $0.alias.lowercased() })
+        let hostsByAddress = Dictionary(grouping: hosts) { $0.hostName.lowercased() }
+        for host in hosts {
+            let address = host.hostName.lowercased()
+            guard !aliases.contains(address), hostsByAddress[address]?.count == 1 else { continue }
+            lines.append("Host \(host.hostName)")
+            appendIdentity(for: host)
             lines.append("")
         }
 

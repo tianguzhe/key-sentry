@@ -830,6 +830,72 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertFalse(try sync(false).contains("Host *"))
     }
 
+    func testScopedTakeoverMatchesAliasAndAddressInOpenSSH() throws {
+        let dir = try makeTempDir("scoped-agent")
+        let sshDir = dir.appendingPathComponent(".ssh")
+        let main = sshDir.appendingPathComponent("config")
+        let socket = dir.appendingPathComponent("a.sock")
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        try Data("Host repo.example\n    Port 443\n    User git\n".utf8).write(to: main)
+        let material = try OpenSSHKeyCodec.generateEd25519(comment: "scoped")
+        let key = ManagedSSHKey(name: "Scoped", algorithm: material.algorithm,
+                                fingerprintSHA256: material.fingerprintSHA256, publicKeyLine: material.publicKeyLine,
+                                publicKeyBlob: material.publicKeyBlob, privateKeyOpenSSH: material.normalizedOpenSSHPEM)
+        let managed = ManagedHost(alias: "work", hostName: "repo.example", user: "deploy", port: 2222, keyID: key.id)
+        let shared = [
+            ManagedHost(alias: "one", hostName: "shared.example", user: "one"),
+            ManagedHost(alias: "two", hostName: "shared.example", user: "two"),
+        ]
+        try SSHConfigManager.syncManagedConfig(keys: [key], hosts: [managed] + shared, sshDirectory: sshDir,
+                                              pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: socket)
+        func effectiveOptions(for host: String) throws -> String {
+            let result = try ProcessRunner.run("/usr/bin/ssh", arguments: ["-G", "-F", main.path, "--", host], timeout: 5)
+            XCTAssertEqual(result.exitCode, 0, result.stderr)
+            return result.stdout
+        }
+
+        let alias = try effectiveOptions(for: "work")
+        XCTAssertTrue(alias.contains("hostname repo.example"))
+        XCTAssertTrue(alias.contains("user deploy"))
+        XCTAssertTrue(alias.contains("port 2222"))
+        let address = try effectiveOptions(for: "repo.example")
+        XCTAssertTrue(address.contains("user git"))
+        XCTAssertTrue(address.contains("port 443"))
+        for effective in [alias, address] {
+            XCTAssertTrue(effective.contains("identityagent \(socket.path)"))
+            XCTAssertTrue(effective.contains("identityfile \(dir.path)/pub/\(key.id.uuidString).pub"))
+        }
+        for host in ["other.example", "shared.example"] {
+            XCTAssertFalse(try effectiveOptions(for: host).contains("identityagent \(socket.path)"))
+        }
+    }
+
+    func testRemoveKnownHostPreservesOtherAliasesPortsAndTrustRecords() throws {
+        let dir = try makeTempDir("known-removal")
+        let realFile = dir.appendingPathComponent("trust.txt")
+        let knownHosts = dir.appendingPathComponent("known_hosts")
+        let untouched = """
+        [repo.example]:443 ssh-ed25519 fixture-alt-port
+        @cert-authority repo.example ssh-ed25519 fixture-ca
+        @revoked repo.example ssh-ed25519 fixture-revoked
+        |1|hash|hash ssh-ed25519 fixture-hashed
+        """
+        let original = "# comment\r\nREPO.EXAMPLE,keep.example ssh-ed25519 fixture-shared\r\nrepo.example ssh-rsa fixture-second\r\n" + untouched
+        try Data(original.utf8).write(to: realFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: realFile.path)
+        try FileManager.default.createSymbolicLink(at: knownHosts, withDestinationURL: realFile)
+        let target = KnownHostTarget(host: "repo.example")
+        XCTAssertTrue(try RemoteSSHTools.removeKnownHost(target, sshDirectory: dir))
+        XCTAssertFalse(try RemoteSSHTools.removeKnownHost(target, sshDirectory: dir))
+        XCTAssertEqual(try String(contentsOf: realFile, encoding: .utf8),
+                       "# comment\r\nkeep.example ssh-ed25519 fixture-shared\r\n" + untouched)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: knownHosts.path), realFile.path)
+        let attributes = try FileManager.default.attributesOfItem(atPath: realFile.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        let remaining = RemoteSSHTools.discoverKnownHostTargets(sshDirectory: dir, includeConfigOnlyTargets: false)
+        XCTAssertEqual(Set(remaining.map(\.address)), ["keep.example", "[repo.example]:443"])
+    }
+
     func testDetectsConflictingAgentConfiguration() throws {
         let home = try makeTempDir("conflicts")
         let sshDir = home.appendingPathComponent(".ssh", isDirectory: true)

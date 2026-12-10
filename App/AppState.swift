@@ -20,22 +20,22 @@ public enum SidebarSection: String, CaseIterable, Identifiable {
     public var title: String {
         switch self {
         case .keys: return "密钥与证书"
-        case .hosts: return "主机托管"
+        case .hosts: return "SSH 主机"
         case .migration: return "零明文迁移"
-        case .audit: return "安全风险体检"
-        case .logs: return "签名审计日志"
-        case .backup: return "高强度导出与迁移"
+        case .audit: return "风险扫描"
+        case .logs: return "签名记录"
+        case .backup: return "备份与导出"
         }
     }
 
     public var icon: String {
         switch self {
-        case .keys: return "key.fill"
+        case .keys: return "key"
         case .hosts: return "server.rack"
         case .migration: return "arrow.right.doc.on.clipboard"
-        case .audit: return "shield.lefthalf.filled.badge.checkmark"
-        case .logs: return "list.bullet.rectangle.portrait"
-        case .backup: return "lock.doc.fill"
+        case .audit: return "shield.lefthalf.filled"
+        case .logs: return "list.bullet.rectangle"
+        case .backup: return "lock.doc"
         }
     }
 }
@@ -307,9 +307,15 @@ public final class AppState {
         let next = approvalQueue.first?.request
         pendingApproval = next
         onPendingApprovalChanged?(next)
-        if next != nil {
-            NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func configuredHost(for request: SigningApprovalRequest) -> ParsedSSHHostEntry? {
+        let alias = request.caller.originalHost
+        guard !request.caller.isForwarded, !alias.isEmpty else { return nil }
+        if isTakeoverEnabled, let host = payload.hosts.first(where: { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }) {
+            return ParsedSSHHostEntry(alias: host.alias, hostName: host.hostName, user: host.user, port: host.port)
         }
+        return SSHConfigManager.parseExistingHosts().first { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }
     }
 
     private func recordAudit(_ entry: SigningAuditEntry) async {
@@ -553,7 +559,8 @@ public final class AppState {
 
     // MARK: - Host & SSH Config Takeover
 
-    public func upsertHost(_ host: ManagedHost) async {
+    @discardableResult
+    public func upsertHost(_ host: ManagedHost, enableTakeover: Bool = false) async -> Bool {
         clearBanners()
         do {
             try host.validate()
@@ -566,9 +573,17 @@ public final class AppState {
             }
             selectedHostID = host.id
             await syncAgentState()
-            statusBanner = "已保存主机「\(host.alias)」配置"
+            if enableTakeover && !isTakeoverEnabled {
+                toggleTakeover(true)
+            }
+            guard errorBanner == nil else { return false }
+            statusBanner = enableTakeover
+                ? "已启用「\(host.alias)」的 SSH 接管"
+                : "已保存主机「\(host.alias)」配置"
+            return true
         } catch {
             errorBanner = error.localizedDescription
+            return false
         }
     }
 

@@ -1,164 +1,162 @@
+import AppKit
 import KeySentryCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct VaultGateView: View {
     @Bindable var appState: AppState
-
-    @State private var password: String = ""
-    @State private var confirmPassword: String = ""
-    @State private var showRestoreSheet: Bool = false
+    @State private var password = ""
+    @State private var confirmPassword = ""
+    @State private var showRestoreSheet = false
     @State private var restoreBundleURL: URL?
-    @State private var restoreExportPassword: String = ""
-    @State private var restoreNewMasterPassword: String = ""
+    @State private var restoreExportPassword = ""
+    @State private var restoreNewMasterPassword = ""
+    @FocusState private var passwordFocused: Bool
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer()
-
-            VStack(spacing: 12) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 56))
-                    .foregroundStyle(Color.ksAccent)
-
-                Text("KeySentry")
-                    .font(.largeTitle.bold())
-
-                Text("零明文 SSH 密钥安全托管 · 本地 Agent 进程审批 · 风险扫描")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
-            VStack(spacing: 14) {
-                if appState.isInitialized {
-                    SecureField("输入保险库主密码解锁", text: $password)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            Task { await appState.unlockVault(masterPassword: password); password = "" }
-                        }
-
-                    Button {
-                        Task { await appState.unlockVault(masterPassword: password); password = "" }
-                    } label: {
-                        Text(appState.isBusy ? "正在派生密钥并解锁..." : "解锁保险库")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color.ksAccent)
-                    .controlSize(.large)
-                    .disabled(password.isEmpty || appState.isBusy)
-                } else {
-                    Text("首次使用：创建本机 Argon2id + AES-256-GCM 加密保险库")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-
-                    SecureField("设置主密码（至少 8 位）", text: $password)
-                        .textFieldStyle(.roundedBorder)
-                    SecureField("再次确认主密码", text: $confirmPassword)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { submitCreate() }
-
-                    Button {
-                        submitCreate()
-                    } label: {
-                        Text(appState.isBusy ? "正在创建加密保险库..." : "创建保险库并开始迁移")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color.ksAccent)
-                    .controlSize(.large)
-                    .disabled(password.count < 8 || password != confirmPassword || appState.isBusy)
-
-                    Button("从 .keysentry 加密迁移包恢复...") {
-                        pickRestoreFile()
-                    }
-                    .buttonStyle(.link)
-                }
-
-                if let err = appState.errorBanner {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
-                }
-                if let msg = appState.statusBanner {
-                    Text(msg)
-                        .font(.caption)
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing: 24) {
+                    Label("KeySentry", systemImage: "lock.shield.fill")
+                        .font(.ksHeading)
                         .foregroundStyle(Color.ksAccent)
-                        .multilineTextAlignment(.center)
-                }
-            }
-            .padding(24)
-            .frame(width: 380)
-            .background(.background)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+                        .accessibilityAddTraits(.isHeader)
 
-            if !appState.scanReport.localPrivateKeys.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text("当前 ~/.ssh/ 检测到 \(appState.scanReport.localPrivateKeys.count) 个磁盘明文私钥，解锁后可一键安全迁移并销毁。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Spacer()
-        }
-        .padding()
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .sheet(isPresented: $showRestoreSheet) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("从加密迁移包恢复保险库")
-                    .font(.headline)
-                if let url = restoreBundleURL {
-                    Text("文件：\(url.lastPathComponent)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                SecureField("迁移包解密密码", text: $restoreExportPassword)
-                    .textFieldStyle(.roundedBorder)
-                SecureField("为本机设置新主密码（至少 8 位）", text: $restoreNewMasterPassword)
-                    .textFieldStyle(.roundedBorder)
-                HStack {
-                    Spacer()
-                    Button("取消") { showRestoreSheet = false }
-                    Button("恢复并解锁") {
-                        guard let url = restoreBundleURL else { return }
-                        let expPass = restoreExportPassword
-                        let newMaster = restoreNewMasterPassword
-                        restoreExportPassword = ""
-                        restoreNewMasterPassword = ""
-                        showRestoreSheet = false
-                        Task {
-                            await appState.restoreVault(
-                                from: url,
-                                exportPassword: expPass,
-                                newMasterPassword: newMaster
-                            )
+                    VStack(alignment: .leading, spacing: 15) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(appState.isInitialized ? "解锁保险库" : "创建保险库")
+                                .font(.ksTitle)
+                                .foregroundStyle(Color.ksInk)
+                                .accessibilityAddTraits(.isHeader)
+                            Text(appState.isInitialized ? "输入主密码，访问此 Mac 上的 SSH 密钥。" : "设置主密码，加密保存此 Mac 上的 SSH 密钥。")
+                                .font(.ksBody)
+                                .foregroundStyle(Color.ksMuted)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
+
+                        WorkspaceFieldGroup(title: "主密码") {
+                            SecureField(appState.isInitialized ? "输入主密码" : "至少 8 位", text: $password)
+                                .workspaceTextInput()
+                                .focused($passwordFocused)
+                                .accessibilityLabel("主密码")
+                        }
+
+                        if !appState.isInitialized {
+                            WorkspaceFieldGroup(title: "确认主密码") {
+                                SecureField("再次输入主密码", text: $confirmPassword)
+                                    .workspaceTextInput()
+                                    .accessibilityLabel("确认主密码")
+                            }
+
+                            if !confirmPassword.isEmpty && password != confirmPassword {
+                                Label("两次输入的密码不一致", systemImage: "exclamationmark.circle")
+                                    .font(.ksDetail)
+                                    .foregroundStyle(Color.ksDanger)
+                            }
+                        }
+
+                        if let error = appState.errorBanner {
+                            BannerBar(text: error, isError: true) { appState.errorBanner = nil }
+                        } else if let status = appState.statusBanner {
+                            BannerBar(text: status, isError: false) { appState.statusBanner = nil }
+                        }
+
+                        Button(action: submit) {
+                            HStack(spacing: 8) {
+                                if appState.isBusy {
+                                    ProgressView().controlSize(.small)
+                                }
+                                Text(appState.isBusy ? "正在处理…" : (appState.isInitialized ? "解锁" : "创建保险库"))
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                        .disabled(!canSubmit)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color.ksAccent)
-                    .disabled(restoreExportPassword.isEmpty || restoreNewMasterPassword.count < 8)
+                    .padding(24)
+                    .frame(width: 406)
+                    .workspaceSurface(cornerRadius: 12)
+                    .onSubmit(submit)
+
+                    if !appState.isInitialized {
+                        Button("从加密备份恢复…", action: pickRestoreFile)
+                            .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                            .disabled(appState.isBusy)
+                    }
+
+                    if !appState.scanReport.localPrivateKeys.isEmpty {
+                        Label("发现 \(appState.scanReport.localPrivateKeys.count) 个本地私钥文件，可在解锁后迁移。", systemImage: "exclamationmark.circle")
+                            .font(.ksDetail)
+                            .foregroundStyle(Color.ksWarning)
+                            .frame(maxWidth: 440)
+                            .multilineTextAlignment(.center)
+                    }
                 }
+                .padding(28)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
-            .padding(20)
-            .frame(width: 380)
+        }
+        .background(Color.ksCanvas)
+        .onAppear { passwordFocused = true }
+        .sheet(isPresented: $showRestoreSheet, onDismiss: {
+            restoreExportPassword = ""
+            restoreNewMasterPassword = ""
+        }) {
+            restoreSheet
         }
     }
 
-    private func submitCreate() {
-        guard password.count >= 8, password == confirmPassword else {
-            appState.errorBanner = "两次输入的主密码不一致或少于 8 位"
-            return
+    private var restoreSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            WorkspaceSheetHeader(title: "恢复保险库", icon: "arrow.clockwise", detail: restoreBundleURL?.lastPathComponent)
+            WorkspaceFieldGroup(title: "备份解密密码") {
+                SecureField("输入导出备份时设置的密码", text: $restoreExportPassword)
+                    .workspaceTextInput()
+            }
+            WorkspaceFieldGroup(title: "本机新主密码") {
+                SecureField("至少 8 位", text: $restoreNewMasterPassword)
+                    .workspaceTextInput()
+            }
+            WorkspaceSheetFooter {
+                Spacer()
+                Button("取消") { showRestoreSheet = false }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                Button("恢复并解锁") {
+                    guard let url = restoreBundleURL else { return }
+                    let exportPassword = restoreExportPassword
+                    let newMaster = restoreNewMasterPassword
+                    showRestoreSheet = false
+                    Task {
+                        await appState.restoreVault(from: url, exportPassword: exportPassword, newMasterPassword: newMaster)
+                    }
+                }
+                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .disabled(restoreExportPassword.isEmpty || restoreNewMasterPassword.count < 8)
+            }
         }
-        let pwd = password
+        .padding(24)
+        .frame(width: 425)
+        .background(Color.ksSurface)
+    }
+
+    private var canSubmit: Bool {
+        guard !appState.isBusy else { return false }
+        return appState.isInitialized ? !password.isEmpty : password.count >= 8 && password == confirmPassword
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        let input = password
         password = ""
         confirmPassword = ""
-        Task { await appState.createVault(masterPassword: pwd) }
+        Task {
+            if appState.isInitialized {
+                await appState.unlockVault(masterPassword: input)
+                if !appState.isUnlocked { passwordFocused = true }
+            } else {
+                await appState.createVault(masterPassword: input)
+            }
+        }
     }
 
     private func pickRestoreFile() {
@@ -166,7 +164,7 @@ struct VaultGateView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.title = "选择 .keysentry 加密迁移包"
+        panel.title = "选择 .keysentry 加密备份"
         if panel.runModal() == .OK, let url = panel.url {
             restoreBundleURL = url
             showRestoreSheet = true
