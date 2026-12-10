@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MainWorkspaceView: View {
     @Bindable var appState: AppState
+    @State private var confirmGlobalAgent = false
 
     var body: some View {
         NavigationSplitView {
@@ -44,6 +45,35 @@ struct MainWorkspaceView: View {
                     }
                     .toggleStyle(.switch)
                     .controlSize(.small)
+
+                    Toggle(isOn: Binding(
+                        get: { appState.isGlobalAgentEnabled },
+                        set: { enable in
+                            if enable {
+                                appState.refreshAgentConflicts()
+                                confirmGlobalAgent = true
+                            } else {
+                                appState.setGlobalAgent(false)
+                            }
+                        }
+                    )) {
+                        Text("全局接管所有 ssh（Host *）")
+                            .font(.caption)
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(!appState.isTakeoverEnabled)
+                    .help("开启后，未在 KeySentry 登记的主机也只向 KeySentry 获取密钥")
+
+                    Toggle(isOn: Binding(
+                        get: { appState.launchAtLoginStatus == .enabled || appState.launchAtLoginStatus == .requiresApproval },
+                        set: { appState.setLaunchAtLogin($0) }
+                    )) {
+                        Text(appState.launchAtLoginStatus == .requiresApproval ? "登录时启动（待系统批准）" : "登录时启动")
+                            .font(.caption)
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
@@ -75,6 +105,12 @@ struct MainWorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .alert("启用全局接管？", isPresented: $confirmGlobalAgent) {
+            Button("启用", role: .destructive) { appState.setGlobalAgent(true) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(globalAgentWarning)
+        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
@@ -91,6 +127,24 @@ struct MainWorkspaceView: View {
                 }
             }
         }
+    }
+
+    private var globalAgentWarning: String {
+        var text = """
+        启用后，本机所有 ssh 连接（git、VS Code Remote、scp、rsync 等）都只向 KeySentry 获取密钥：
+        • KeySentry 未运行或保险库已锁定时，依赖密钥的 ssh 登录会失败
+        • 会覆盖其他 SSH Agent 与 SSH_AUTH_SOCK 环境变量
+        """
+        if appState.agentConflicts.isEmpty {
+            text += "\n\n未检测到会被覆盖的其他 Agent 配置。"
+        } else {
+            text += "\n\n检测到以下配置将被覆盖：\n"
+            text += appState.agentConflicts.map { "• \($0.location)：\($0.detail)" }.joined(separator: "\n")
+        }
+        if appState.launchAtLoginStatus != .enabled {
+            text += "\n\n建议同时开启「登录时启动」，避免 KeySentry 未运行时 ssh 失效。"
+        }
+        return text
     }
 
     @ViewBuilder

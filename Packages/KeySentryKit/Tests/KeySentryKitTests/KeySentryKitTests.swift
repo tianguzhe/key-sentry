@@ -807,6 +807,65 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertFalse(rsaFound.alreadyInVault)
     }
 
+    func testGlobalIdentityAgentIsOptIn() throws {
+        let dir = try makeTempDir("global-agent")
+        let sshDir = dir.appendingPathComponent(".ssh", isDirectory: true)
+        let host = ManagedHost(alias: "rn", hostName: "10.0.0.1")
+        let confURL = sshDir.appendingPathComponent("config.d/keysentry.conf")
+        func sync(_ global: Bool?) throws -> String {
+            if let global {
+                try SSHConfigManager.syncManagedConfig(keys: [], hosts: [host], sshDirectory: sshDir, pubDirectory: dir.appendingPathComponent("pub"),
+                                                       agentSocketURL: dir.appendingPathComponent("a.sock"), enableGlobalIdentityAgent: global)
+            } else {
+                try SSHConfigManager.syncManagedConfig(keys: [], hosts: [host], sshDirectory: sshDir, pubDirectory: dir.appendingPathComponent("pub"),
+                                                       agentSocketURL: dir.appendingPathComponent("a.sock"))
+            }
+            return try String(contentsOf: confURL, encoding: .utf8)
+        }
+        let byDefault = try sync(nil)
+        XCTAssertFalse(byDefault.contains("Host *"), "global takeover must be opt-in")
+        XCTAssertTrue(byDefault.contains("Host rn"))
+        XCTAssertTrue(byDefault.contains("IdentityAgent "), "managed hosts still use the KeySentry agent")
+        XCTAssertTrue(try sync(true).contains("Host *"))
+        XCTAssertFalse(try sync(false).contains("Host *"))
+    }
+
+    func testDetectsConflictingAgentConfiguration() throws {
+        let home = try makeTempDir("conflicts")
+        let sshDir = home.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir.appendingPathComponent("config.d"), withIntermediateDirectories: true)
+        let ourSocket = home.appendingPathComponent(".keysentry/agent.sock")
+        let opSocket = home.appendingPathComponent("Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock")
+        try FileManager.default.createDirectory(at: opSocket.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: opSocket.path, contents: Data())
+
+        try Data("""
+        Include \(sshDir.path)/config.d/keysentry.conf
+        Include extra.conf
+
+        Host work-*
+            HostName 10.0.0.1
+            IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+
+        Host *
+          # IdentityAgent commented-out lines are ignored
+          ServerAliveInterval 30
+        """.utf8).write(to: sshDir.appendingPathComponent("config"))
+        try Data("Host *\n    IdentityAgent \(ourSocket.path)\n".utf8).write(to: sshDir.appendingPathComponent("config.d/keysentry.conf"))
+        try Data("Match host gpg-*\n    IdentityAgent=~/.gnupg/S.gpg-agent.ssh\n".utf8).write(to: sshDir.appendingPathComponent("extra.conf"))
+        try Data("export PATH=/bin\nexport SSH_AUTH_SOCK=~/Library/Group\\ Containers/x/agent.sock\n".utf8).write(to: home.appendingPathComponent(".zshrc"))
+
+        let conflicts = SSHConfigManager.detectAgentConflicts(homeDirectory: home, sshDirectory: sshDir, agentSocketURL: ourSocket)
+        let rendered = conflicts.map { "\($0.location) | \($0.detail)" }.joined(separator: "\n")
+
+        XCTAssertTrue(conflicts.contains { $0.location.hasSuffix("config:6") && $0.detail.contains("Host work-*") && $0.detail.contains("1password") }, rendered)
+        XCTAssertTrue(conflicts.contains { $0.location.hasSuffix("extra.conf:2") && $0.detail.contains("Match host gpg-*") }, rendered)
+        XCTAssertTrue(conflicts.contains { $0.location.hasSuffix(".zshrc:2") && $0.detail.contains("SSH_AUTH_SOCK") }, rendered)
+        XCTAssertTrue(conflicts.contains { $0.detail.contains("1Password") && $0.location.contains("agent.sock") }, rendered)
+        XCTAssertFalse(conflicts.contains { $0.location.contains("keysentry.conf") }, "our own managed file is not a conflict:\n\(rendered)")
+        XCTAssertFalse(rendered.contains("commented-out"))
+    }
+
     private func assertImportFails(_ data: Data, passphrase: String?, expecting expected: SSHKeyCodecError, _ label: String, line: UInt = #line) {
         do {
             _ = try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase)

@@ -4,6 +4,7 @@ import KeySentryAgent
 import KeySentryAudit
 import KeySentryCore
 import Observation
+import ServiceManagement
 import SwiftUI
 
 public enum SidebarSection: String, CaseIterable, Identifiable {
@@ -49,6 +50,11 @@ public final class AppState {
     public var isUnlocked: Bool = false
     public var isAgentRunning: Bool = false
     public var isTakeoverEnabled: Bool = false
+    /// Opt-in `Host * IdentityAgent` (see SSHConfigManager.syncManagedConfig). Persisted; off by default.
+    public var isGlobalAgentEnabled: Bool = UserDefaults.standard.bool(forKey: AppState.globalAgentDefaultsKey)
+    public var agentConflicts: [AgentConflict] = []
+    public var launchAtLoginStatus: SMAppService.Status = SMAppService.mainApp.status
+    private static let globalAgentDefaultsKey = "KeySentry.globalIdentityAgentEnabled"
 
     public var payload = VaultPayload()
     public var scanReport: SecurityScanReport = RiskScanner.scan()
@@ -198,7 +204,7 @@ public final class AppState {
         await agentServer.coordinator.updateKeys(payload.keys, unlocked: isUnlocked)
         if isUnlocked && isTakeoverEnabled {
             do {
-                try SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+                try writeManagedSSHConfig()
             } catch {
                 errorBanner = "同步 SSH 配置失败：\(error.localizedDescription)"
             }
@@ -487,7 +493,7 @@ public final class AppState {
         clearBanners()
         do {
             if enable {
-                try SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+                try writeManagedSSHConfig()
                 isTakeoverEnabled = true
                 statusBanner = "已启用无侵入 SSH 接管（~/.ssh/config.d/keysentry.conf），所有私钥仅存于保险库"
             } else {
@@ -497,6 +503,57 @@ public final class AppState {
             }
         } catch {
             errorBanner = error.localizedDescription
+        }
+    }
+
+    private func writeManagedSSHConfig() throws {
+        try SSHConfigManager.syncManagedConfig(
+            keys: payload.keys,
+            hosts: payload.hosts,
+            enableGlobalIdentityAgent: isGlobalAgentEnabled
+        )
+    }
+
+    /// Turns the `Host *` takeover on or off. While locked only the preference is saved: the payload is empty
+    /// then, and rewriting the managed config would drop every managed host. It is applied on the next unlock.
+    public func setGlobalAgent(_ enabled: Bool) {
+        clearBanners()
+        let previous = isGlobalAgentEnabled
+        isGlobalAgentEnabled = enabled
+        do {
+            if isUnlocked && isTakeoverEnabled {
+                try writeManagedSSHConfig()
+            }
+            UserDefaults.standard.set(enabled, forKey: Self.globalAgentDefaultsKey)
+            statusBanner = enabled
+                ? "已启用全局接管：本机所有 ssh 连接都将通过 KeySentry 获取密钥"
+                : "已关闭全局接管：仅 KeySentry 登记的主机使用 KeySentry Agent"
+        } catch {
+            isGlobalAgentEnabled = previous
+            errorBanner = "切换全局接管失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func refreshAgentConflicts() {
+        agentConflicts = SSHConfigManager.detectAgentConflicts()
+    }
+
+    /// Registers/unregisters KeySentry as a login item. Only ever called from an explicit user toggle.
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        clearBanners()
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            errorBanner = "设置登录时启动失败：\(error.localizedDescription)"
+        }
+        launchAtLoginStatus = SMAppService.mainApp.status
+        if launchAtLoginStatus == .requiresApproval {
+            statusBanner = "请在「系统设置 › 通用 › 登录项」中允许 KeySentry"
+            SMAppService.openSystemSettingsLoginItems()
         }
     }
 
@@ -594,7 +651,7 @@ public final class AppState {
 
         // Automatically enable non-intrusive config.d takeover
         do {
-            try SSHConfigManager.syncManagedConfig(keys: payload.keys, hosts: payload.hosts)
+            try writeManagedSSHConfig()
         } catch {
             failures.append("SSH 配置接管：\(error.localizedDescription)")
         }

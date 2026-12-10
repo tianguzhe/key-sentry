@@ -30,6 +30,19 @@ public struct ParsedSSHHostEntry: Sendable, Equatable, Identifiable {
     }
 }
 
+/// Another SSH agent configuration that KeySentry's `IdentityAgent` would override.
+public struct AgentConflict: Sendable, Equatable, Identifiable {
+    public var id: String { location + detail }
+    /// Where it was found, e.g. "~/.ssh/config:12" or a socket path.
+    public var location: String
+    public var detail: String
+
+    public init(location: String, detail: String) {
+        self.location = location
+        self.detail = detail
+    }
+}
+
 /// Manages non-intrusive `~/.ssh/config.d/keysentry.conf` + single `Include` line + `.pub`-only exports.
 public enum SSHConfigManager {
     private static let managedHeader = "# Managed by KeySentry — 请勿手工修改本文件（卸载时直接删除即可）"
@@ -105,7 +118,9 @@ public enum SSHConfigManager {
         sshDirectory: URL = KeySentryPaths.sshDirectory,
         pubDirectory: URL = KeySentryPaths.publicKeysDirectory,
         agentSocketURL: URL = KeySentryPaths.agentSocketURL,
-        enableGlobalIdentityAgent: Bool = true
+        // Opt-in: `Host *` makes every ssh connection use KeySentry, silently overriding other agents
+        // (1Password, Secretive, gpg-agent, SSH_AUTH_SOCK) and breaking key auth whenever KeySentry isn't running.
+        enableGlobalIdentityAgent: Bool = false
     ) throws {
         // Defense in depth: hosts are rendered verbatim into ssh_config, so refuse to write anything
         // if any host could inject directives, even if an upstream entry point forgot to validate.
@@ -242,6 +257,109 @@ public enum SSHConfigManager {
             try Data(final.utf8).write(to: mainConfigURL, options: .atomic)
         }
         try? FileManager.default.removeItem(at: managedConfURL)
+    }
+
+    // MARK: - Conflict detection
+
+    private static let knownAgentSockets: [(name: String, relativePath: String)] = [
+        ("1Password", "Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"),
+        ("Secretive", "Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"),
+        ("gpg-agent", ".gnupg/S.gpg-agent.ssh"),
+    ]
+
+    private static let shellStartupFiles = [
+        ".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile", ".config/fish/config.fish",
+    ]
+
+    /// Finds agent configuration that KeySentry's `IdentityAgent` lines would silently override.
+    ///
+    /// OpenSSH uses the first value it reads, and KeySentry's `Include` is the first line of `~/.ssh/config`, so its
+    /// `IdentityAgent` wins over the user's own `IdentityAgent` directives and over `SSH_AUTH_SOCK`. Reported:
+    /// `IdentityAgent` in `~/.ssh/config` and the files it includes (except KeySentry's own), well-known agent
+    /// sockets present on disk, and `SSH_AUTH_SOCK` assignments in shell startup files. Read-only, best effort.
+    public static func detectAgentConflicts(
+        homeDirectory: URL = KeySentryPaths.homeDirectory,
+        sshDirectory: URL = KeySentryPaths.sshDirectory,
+        agentSocketURL: URL = KeySentryPaths.agentSocketURL
+    ) -> [AgentConflict] {
+        var conflicts: [AgentConflict] = []
+        let home = homeDirectory.path
+        func display(_ path: String) -> String {
+            path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+        }
+        func expand(_ path: String) -> String {
+            path.hasPrefix("~/") ? home + path.dropFirst(1) : path
+        }
+        let managedConf = sshDirectory.appendingPathComponent("config.d/keysentry.conf").resolvingSymlinksInPath().path
+        let ourSocket = agentSocketURL.standardizedFileURL.path
+        var visited = Set<String>()
+
+        func scanConfig(_ url: URL, depth: Int) {
+            let path = url.resolvingSymlinksInPath().path
+            guard depth <= 4, path != managedConf, visited.insert(path).inserted,
+                  let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+            var block: String?
+            for (index, rawLine) in text.components(separatedBy: .newlines).enumerated() {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.isEmpty || line.hasPrefix("#") { continue }
+                let keyword = String(line.prefix { !$0.isWhitespace && $0 != "=" }).lowercased()
+                let value = line.dropFirst(keyword.count)
+                    .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "=")))
+                switch keyword {
+                case "host", "match":
+                    block = line
+                case "include":
+                    for token in value.split(whereSeparator: \.isWhitespace) {
+                        let raw = expand(token.trimmingCharacters(in: CharacterSet(charactersIn: "\"")))
+                        let pattern = raw.hasPrefix("/") ? raw : sshDirectory.appendingPathComponent(raw).path
+                        for match in globPaths(pattern) {
+                            scanConfig(URL(fileURLWithPath: match), depth: depth + 1)
+                        }
+                    }
+                case "identityagent":
+                    let agent = expand(value.trimmingCharacters(in: CharacterSet(charactersIn: "\"")))
+                    if URL(fileURLWithPath: agent).standardizedFileURL.path == ourSocket { continue }
+                    conflicts.append(AgentConflict(
+                        location: "\(display(path)):\(index + 1)",
+                        detail: "\(block ?? "全局设置") 指定了 IdentityAgent \(value)"
+                    ))
+                default:
+                    break
+                }
+            }
+        }
+        scanConfig(sshDirectory.appendingPathComponent("config"), depth: 0)
+
+        for agent in knownAgentSockets {
+            let socket = homeDirectory.appendingPathComponent(agent.relativePath).path
+            if FileManager.default.fileExists(atPath: socket) {
+                conflicts.append(AgentConflict(location: display(socket), detail: "检测到 \(agent.name) SSH Agent，正在为部分连接提供密钥"))
+            }
+        }
+
+        for file in shellStartupFiles {
+            let url = homeDirectory.appendingPathComponent(file)
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            for (index, rawLine) in text.components(separatedBy: .newlines).enumerated() {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !line.hasPrefix("#"), line.contains("SSH_AUTH_SOCK"),
+                      line.contains("=") || line.hasPrefix("set ") else { continue }
+                conflicts.append(AgentConflict(
+                    location: "\(display(url.path)):\(index + 1)",
+                    detail: "Shell 启动文件设置了 SSH_AUTH_SOCK（\(line)）"
+                ))
+            }
+        }
+        return conflicts
+    }
+
+    private static func globPaths(_ pattern: String) -> [String] {
+        var result = glob_t()
+        defer { globfree(&result) }
+        guard glob(pattern, 0, nil, &result) == 0 else { return [] }
+        return (0..<Int(result.gl_pathc)).compactMap { i in
+            result.gl_pathv[i].flatMap { String(cString: $0) }
+        }
     }
 
     private static func quoteIfNeeded(_ path: String) -> String {
