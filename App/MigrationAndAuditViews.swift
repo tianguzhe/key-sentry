@@ -1183,7 +1183,21 @@ struct SigningApprovalModal: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            WorkspaceSheetHeader(title: heading.title, icon: heading.icon, detail: heading.detail)
+            HStack(alignment: .top, spacing: 8) {
+                WorkspaceSheetHeader(title: heading.title, icon: heading.icon, detail: heading.detail)
+                Spacer(minLength: 4)
+                Button {
+                    onResolve(.deny)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.ksMuted)
+                        .frame(width: 22, height: 22)
+                        .background(Color.ksInset.opacity(0.75), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("拒绝并关闭")
+            }
 
             if caller.isForwarded {
                 Label("只有在预期从远端服务器继续跳转时，才批准此请求。", systemImage: "exclamationmark.triangle.fill")
@@ -1200,7 +1214,7 @@ struct SigningApprovalModal: View {
                 ScrollView {
                     technicalDetails
                 }
-                .frame(height: 168)
+                .frame(height: 156)
             }
             .font(.ksDetail)
 
@@ -1209,7 +1223,7 @@ struct SigningApprovalModal: View {
                     .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
                     .keyboardShortcut(.cancelAction)
 
-                Spacer(minLength: 10)
+                Spacer(minLength: 8)
 
                 if case .approveForMinutes(let minutes) = request.policy {
                     Button("放行 \(minutes) 分钟") { onResolve(.approveForMinutes(minutes)) }
@@ -1221,9 +1235,14 @@ struct SigningApprovalModal: View {
                     .buttonStyle(WorkspaceButtonStyle(kind: .primary))
             }
         }
-        .padding(20)
-        .frame(width: 526)
+        .padding(18)
+        .frame(width: 430)
         .background(Color.ksSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.ksLine.opacity(0.9), lineWidth: 1)
+        )
     }
 
     private var requestSummary: some View {

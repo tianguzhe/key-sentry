@@ -2,6 +2,7 @@ import AppKit
 import KeySentryAgent
 import KeySentryAudit
 import KeySentryCore
+import QuartzCore
 import SwiftUI
 
 @MainActor
@@ -11,12 +12,10 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
     /// Only true when the user clicks "退出 KeySentry" in the Menu Bar (or macOS is shutting down/logging out).
     var allowExplicitQuit: Bool = false
     private var powerOffObserver: NSObjectProtocol?
+    private var windowCloseObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Explicitly apply the bundled BrandIcon so macOS Dock never shows a stale LaunchServices placeholder.
-        if let icon = NSImage(named: "BrandIcon") {
-            NSApp.applicationIconImage = icon
-        }
+        applyBrandIcon()
         powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification,
             object: nil,
@@ -24,6 +23,17 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.allowExplicitQuit = true
+            }
+        }
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                // Wait one tick so the closing window is no longer visible, then hide from Dock (Surge-style).
+                try? await Task.sleep(for: .milliseconds(50))
+                self?.syncDockVisibility()
             }
         }
     }
@@ -43,10 +53,7 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            onReopenMainWindow?()
-        }
-        NSApp.activate(ignoringOtherApps: true)
+        showInDockAndOpenMainWindow()
         return true
     }
 
@@ -54,11 +61,35 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
         onWillTerminate?()
     }
 
+    func showInDockAndOpenMainWindow() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+            applyBrandIcon()
+        }
+        onReopenMainWindow?()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func closeMainWindowsToBackground() {
-        for window in NSApp.windows where !(window is NSPanel) && window.styleMask.contains(.titled) {
+        for window in NSApp.windows where isMainWindow(window) {
             if window.isVisible {
                 window.close()
             }
+        }
+        if NSApp.activationPolicy() != .accessory {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    func syncDockVisibility() {
+        let hasVisibleMain = NSApp.windows.contains { isMainWindow($0) && $0.isVisible }
+        if hasVisibleMain {
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+                applyBrandIcon()
+            }
+        } else if NSApp.activationPolicy() != .accessory {
+            NSApp.setActivationPolicy(.accessory)
         }
     }
 
@@ -66,6 +97,16 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
         allowExplicitQuit = true
         onWillTerminate?()
         NSApp.terminate(nil)
+    }
+
+    private func isMainWindow(_ window: NSWindow) -> Bool {
+        !(window is NSPanel) && window.styleMask.contains(.titled)
+    }
+
+    private func applyBrandIcon() {
+        if let icon = NSImage(named: "BrandIcon") {
+            NSApp.applicationIconImage = icon
+        }
     }
 }
 
@@ -105,9 +146,11 @@ struct KeySentryApp: App {
         }
 
         MenuBarExtra {
-            MenuBarContentView(appState: appState, onExplicitQuit: {
-                appDelegate.quitFromMenuBar()
-            })
+            MenuBarContentView(
+                appState: appState,
+                onOpenMainWindow: { appDelegate.showInDockAndOpenMainWindow() },
+                onExplicitQuit: { appDelegate.quitFromMenuBar() }
+            )
             .onAppear {
                 wireAppDelegate()
             }
@@ -262,6 +305,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
     private var panel: NSPanel?
     private var currentRequestID: UUID?
     private var onCloseDeny: (() -> Void)?
+    private var pinnedTopY: CGFloat?
 
     func sync(
         request: SigningApprovalRequest?,
@@ -273,6 +317,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
             return
         }
         if currentRequestID == request.id, let panel {
+            positionUnderMenuBar(panel)
             panel.orderFrontRegardless()
             return
         }
@@ -285,32 +330,56 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         )
         // Size the panel from the SwiftUI content: the forwarded-agent warning and host-key rows make its height vary.
         hosting.sizingOptions = [.preferredContentSize]
-        let newPanel = NSPanel(
+        let newPanel = ApprovalPopoverPanel(
             contentRect: .zero,
-            styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         newPanel.contentViewController = hosting
-        newPanel.title = "KeySentry · SSH 授权"
+        newPanel.isOpaque = false
+        newPanel.backgroundColor = .clear
+        newPanel.hasShadow = true
         newPanel.isFloatingPanel = true
-        newPanel.level = .floating
-        newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        newPanel.level = .statusBar
+        newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         newPanel.hidesOnDeactivate = false
         newPanel.isReleasedWhenClosed = false
+        newPanel.isMovableByWindowBackground = true
         newPanel.delegate = self
-        newPanel.center()
+
+        // Force initial layout so fittingSize reflects SwiftUI preferred size before positioning.
+        newPanel.layoutIfNeeded()
+        let initialSize = hosting.view.fittingSize
+        if initialSize.width > 0 && initialSize.height > 0 {
+            newPanel.setContentSize(initialSize)
+        }
+        positionUnderMenuBar(newPanel)
 
         self.panel = newPanel
         self.currentRequestID = request.id
         self.onCloseDeny = { resolve(.deny, request.id) }
 
+        // Subtle QuietLock-style drop-in from just beneath the menu bar.
+        let targetFrame = newPanel.frame
+        var startFrame = targetFrame
+        startFrame.origin.y += 8
+        newPanel.setFrame(startFrame, display: false)
+        newPanel.alphaValue = 0
         newPanel.orderFrontRegardless()
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            newPanel.animator().alphaValue = 1
+            newPanel.animator().setFrame(targetFrame, display: true)
+        }
     }
 
     func dismiss() {
         onCloseDeny = nil
         currentRequestID = nil
+        pinnedTopY = nil
         if let panel {
             panel.delegate = nil
             panel.orderOut(nil)
@@ -319,13 +388,57 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         panel = nil
     }
 
+    func windowDidResize(_ notification: Notification) {
+        // Keep the top edge pinned below the menu bar when "请求详情" expands/collapses.
+        guard let panel, let topY = pinnedTopY else { return }
+        var frame = panel.frame
+        let desiredOriginY = topY - frame.height
+        if abs(frame.origin.y - desiredOriginY) > 0.5 {
+            frame.origin.y = desiredOriginY
+            panel.setFrame(frame, display: true)
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         let deny = onCloseDeny
         onCloseDeny = nil
         currentRequestID = nil
+        pinnedTopY = nil
         panel = nil
         deny?()
     }
+
+    private func positionUnderMenuBar(_ panel: NSPanel) {
+        let statusBarWindow = NSApp.windows.first { win in
+            let typeName = String(describing: type(of: win))
+            return typeName.contains("StatusBar") && win.isVisible && win.frame.width > 0
+        }
+        let screen = statusBarWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let visible = screen?.visibleFrame else { return }
+
+        let size = panel.frame.size
+        let margin: CGFloat = 12
+        let topGap: CGFloat = 8
+        let topY = visible.maxY - topGap
+
+        let idealX: CGFloat
+        if let statusFrame = statusBarWindow?.frame {
+            idealX = statusFrame.midX - size.width / 2
+        } else {
+            idealX = visible.maxX - size.width - margin
+        }
+        let clampedX = min(max(idealX, visible.minX + margin), visible.maxX - size.width - margin)
+        let originY = topY - size.height
+
+        pinnedTopY = topY
+        panel.setFrameOrigin(NSPoint(x: round(clampedX), y: round(originY)))
+    }
+}
+
+/// Borderless non-activating panel that still accepts button clicks and Escape-to-deny without stealing app focus.
+private final class ApprovalPopoverPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
 }
 
 struct RootContainerView: View {
@@ -345,8 +458,8 @@ struct RootContainerView: View {
 
 struct MenuBarContentView: View {
     @Bindable var appState: AppState
+    var onOpenMainWindow: () -> Void
     var onExplicitQuit: () -> Void
-    @Environment(\.openWindow) private var openWindow
 
     @State private var copiedKeyID: UUID?
 
@@ -446,8 +559,7 @@ struct MenuBarContentView: View {
                 }
 
                 Button("打开 KeySentry") {
-                    openWindow(id: "main")
-                    NSApp.activate(ignoringOtherApps: true)
+                    onOpenMainWindow()
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
             }
