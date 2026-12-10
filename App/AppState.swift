@@ -280,11 +280,12 @@ public final class AppState {
         isBusy = true
         defer { isBusy = false }
         do {
-            let material: ParsedPrivateKeyMaterial
-            switch kind {
-            case "ecdsa": material = try OpenSSHKeyCodec.generateECDSAP256(comment: comment)
-            case "rsa4096": material = try OpenSSHKeyCodec.generateRSA(bits: 4096, comment: comment)
-            default: material = try OpenSSHKeyCodec.generateEd25519(comment: comment)
+            let material = try await Self.offMainActor {
+                switch kind {
+                case "ecdsa": return try OpenSSHKeyCodec.generateECDSAP256(comment: comment)
+                case "rsa4096": return try OpenSSHKeyCodec.generateRSA(bits: 4096, comment: comment)
+                default: return try OpenSSHKeyCodec.generateEd25519(comment: comment)
+                }
             }
             let key = ManagedSSHKey(
                 name: name.isEmpty ? "新建 \(material.algorithm.displayName)" : name,
@@ -315,7 +316,7 @@ public final class AppState {
         policy: ApprovalPolicy
     ) async throws -> ManagedSSHKey {
         let data = try Data(contentsOf: url)
-        let material = try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase)
+        let material = try await Self.offMainActor { try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase) }
 
         var certInfo: CertificateInfo?
         let companionCert = URL(fileURLWithPath: url.path + "-cert.pub")
@@ -343,11 +344,23 @@ public final class AppState {
             approvalPolicy: policy,
             sourcePath: url.path
         )
-        payload = try await store.update { $0.keys.insert(key, at: 0) }
-        selectedKeyID = key.id
+        // Re-check inside the vault actor: another import of the same key may have completed while this one was
+        // decrypting off the main actor.
+        payload = try await store.update { p in
+            guard !p.keys.contains(where: { $0.fingerprintSHA256 == key.fingerprintSHA256 }) else { return }
+            p.keys.insert(key, at: 0)
+        }
+        let stored = payload.keys.first { $0.fingerprintSHA256 == key.fingerprintSHA256 } ?? key
+        selectedKeyID = stored.id
         await syncAgentState()
         refreshScan()
-        return key
+        return stored
+    }
+
+    /// Runs CPU-heavy key crypto (bcrypt_pbkdf with many rounds, PBKDF2, RSA-4096 generation) off the main actor so
+    /// the UI stays responsive. The work is pure computation on Sendable inputs and touches no app state.
+    nonisolated private static func offMainActor<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await Task.detached(priority: .userInitiated) { try work() }.value
     }
 
     public func attachCertificate(to keyID: UUID, certText: String) async {
@@ -757,11 +770,14 @@ public final class AppState {
         isBusy = true
         defer { isBusy = false }
         do {
-            let encrypted = try OpenSSHKeyCodec.exportHighStrengthOpenSSHPrivateKey(
-                unencryptedOpenSSHPEM: key.privateKeyOpenSSH,
-                passphrase: passphrase,
-                bcryptRounds: 100
-            )
+            let privateKey = key.privateKeyOpenSSH
+            let encrypted = try await Self.offMainActor {
+                try OpenSSHKeyCodec.exportHighStrengthOpenSSHPrivateKey(
+                    unencryptedOpenSSHPEM: privateKey,
+                    passphrase: passphrase,
+                    bcryptRounds: 100
+                )
+            }
             FileManager.default.createFile(atPath: url.path, contents: encrypted, attributes: [.posixPermissions: 0o600])
             statusBanner = "已导出高强度 OpenSSH 私钥（bcrypt 100 轮 + AES-256-GCM）：\(url.lastPathComponent)"
         } catch {

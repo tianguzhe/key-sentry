@@ -122,6 +122,21 @@ public enum OpenSSHKeyCodec {
 
         // Legacy PEM formats (PKCS#1 RSA, SEC1 EC, DSA, PKCS#8)
         let isEncrypted = text.contains("ENCRYPTED") || text.contains("Proc-Type: 4,ENCRYPTED")
+        // Unencrypted: parse for real, so the algorithm (incl. EC curve) and fingerprint are exact and the scanner
+        // can recognise keys already in the vault. The fingerprint must come from the private key itself, never
+        // from a neighbouring .pub file: "already in vault" unlocks the delete-original action.
+        if !isEncrypted, let material = try? parseLegacyPEM(text, passphrase: nil) {
+            let kind = text.contains("BEGIN RSA PRIVATE KEY") ? "PKCS#1"
+                : text.contains("BEGIN EC PRIVATE KEY") ? "SEC1" : "PKCS#8"
+            return InspectedPrivateKeyMetadata(
+                algorithm: material.algorithm,
+                isEncrypted: false,
+                comment: "",
+                publicKeyBlob: material.publicKeyBlob,
+                fingerprintSHA256: material.fingerprintSHA256,
+                formatDescription: "Legacy PEM \(kind) \(material.algorithm.displayName) (明文无口令)"
+            )
+        }
         if text.contains("BEGIN DSA PRIVATE KEY") {
             return InspectedPrivateKeyMetadata(
                 algorithm: .dsa(bits: 1024),

@@ -766,6 +766,47 @@ final class KeySentryKitTests: XCTestCase {
         }
     }
 
+    /// Unencrypted legacy PEM keys must be identified exactly (curve + fingerprint) so the scanner can tell they
+    /// are already in the vault; previously every "EC PRIVATE KEY" was reported as P-256 without a fingerprint.
+    func testRiskScannerIdentifiesLegacyPEMKeysPrecisely() throws {
+        let dir = try makeTempDir("scan-legacy")
+        let sshDir = dir.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let ecURL = sshDir.appendingPathComponent("id_ecdsa_legacy")
+        let rsaURL = sshDir.appendingPathComponent("id_rsa_legacy")
+        for (url, args) in [(ecURL, ["-t", "ecdsa", "-b", "384"]), (rsaURL, ["-t", "rsa", "-b", "3072"])] {
+            let gen = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-m", "PEM", "-N", ""] + args + ["-f", url.path], timeout: 60)
+            XCTAssertEqual(gen.exitCode, 0, gen.stderr)
+        }
+
+        let ec = try OpenSSHKeyCodec.importPrivateKey(Data(contentsOf: ecURL))
+        let vault = VaultPayload(keys: [ManagedSSHKey(
+            name: "legacy-ec",
+            algorithm: ec.algorithm,
+            fingerprintSHA256: ec.fingerprintSHA256,
+            publicKeyLine: ec.publicKeyLine,
+            publicKeyBlob: ec.publicKeyBlob,
+            privateKeyOpenSSH: ec.normalizedOpenSSHPEM
+        )])
+        let report = RiskScanner.scan(sshDirectory: sshDir, vaultPayload: vault)
+
+        let ecFound = try XCTUnwrap(report.localPrivateKeys.first { $0.fileName == "id_ecdsa_legacy" })
+        XCTAssertEqual(ecFound.metadata.algorithm, .ecdsaP384)
+        XCTAssertEqual(ecFound.metadata.fingerprintSHA256, ec.fingerprintSHA256)
+        XCTAssertTrue(ecFound.alreadyInVault)
+        // /var is a symlink to /private/var; the directory listing returns the resolved form.
+        let resolvedECPath = ecURL.resolvingSymlinksInPath().path
+        XCTAssertTrue(report.findings.contains {
+            if case .shredPlaintextFile(let path) = $0.action { return URL(fileURLWithPath: path).resolvingSymlinksInPath().path == resolvedECPath }
+            return false
+        })
+
+        let rsaFound = try XCTUnwrap(report.localPrivateKeys.first { $0.fileName == "id_rsa_legacy" })
+        XCTAssertEqual(rsaFound.metadata.algorithm, .rsa(bits: 3072))
+        XCTAssertNotNil(rsaFound.metadata.fingerprintSHA256)
+        XCTAssertFalse(rsaFound.alreadyInVault)
+    }
+
     private func assertImportFails(_ data: Data, passphrase: String?, expecting expected: SSHKeyCodecError, _ label: String, line: UInt = #line) {
         do {
             _ = try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase)
