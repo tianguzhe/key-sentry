@@ -323,8 +323,14 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         }
         dismiss()
 
+        let placement = computePlacement(panelWidth: 430)
+
         let hosting = NSHostingController(
-            rootView: SigningApprovalModal(request: request, configuredHost: configuredHost) { outcome in
+            rootView: SigningApprovalModal(
+                request: request,
+                configuredHost: configuredHost,
+                arrowCenterX: placement.arrowCenterX
+            ) { outcome in
                 resolve(outcome, request.id)
             }
         )
@@ -408,30 +414,42 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         deny?()
     }
 
-    private func positionUnderMenuBar(_ panel: NSPanel) {
+    private func computePlacement(panelWidth: CGFloat) -> (originX: CGFloat, topY: CGFloat, arrowCenterX: CGFloat) {
         let statusBarWindow = NSApp.windows.first { win in
             let typeName = String(describing: type(of: win))
             return typeName.contains("StatusBar") && win.isVisible && win.frame.width > 0
         }
         let screen = statusBarWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        guard let visible = screen?.visibleFrame else { return }
+        guard let visible = screen?.visibleFrame else {
+            return (0, 0, panelWidth / 2)
+        }
 
-        let size = panel.frame.size
         let margin: CGFloat = 12
-        let topGap: CGFloat = 8
+        let topGap: CGFloat = 2
         let topY = visible.maxY - topGap
 
         let idealX: CGFloat
         if let statusFrame = statusBarWindow?.frame {
-            idealX = statusFrame.midX - size.width / 2
+            idealX = statusFrame.midX - panelWidth / 2
         } else {
-            idealX = visible.maxX - size.width - margin
+            idealX = visible.maxX - panelWidth - margin
         }
-        let clampedX = min(max(idealX, visible.minX + margin), visible.maxX - size.width - margin)
-        let originY = topY - size.height
+        let clampedX = min(max(idealX, visible.minX + margin), visible.maxX - panelWidth - margin)
+        let arrowX: CGFloat
+        if let statusFrame = statusBarWindow?.frame {
+            arrowX = statusFrame.midX - clampedX
+        } else {
+            arrowX = panelWidth - 40
+        }
+        return (round(clampedX), round(topY), arrowX)
+    }
 
-        pinnedTopY = topY
-        panel.setFrameOrigin(NSPoint(x: round(clampedX), y: round(originY)))
+    private func positionUnderMenuBar(_ panel: NSPanel) {
+        let size = panel.frame.size
+        let placement = computePlacement(panelWidth: size.width > 0 ? size.width : 430)
+        guard placement.topY > 0 else { return }
+        pinnedTopY = placement.topY
+        panel.setFrameOrigin(NSPoint(x: placement.originX, y: round(placement.topY - size.height)))
     }
 }
 

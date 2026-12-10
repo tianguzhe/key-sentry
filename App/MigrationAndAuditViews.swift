@@ -1163,6 +1163,7 @@ struct KnownHostPicker: View {
 struct SigningApprovalModal: View {
     let request: SigningApprovalRequest
     var configuredHost: ParsedSSHHostEntry? = nil
+    var arrowCenterX: CGFloat = 215
     let onResolve: (SigningApprovalOutcome) -> Void
 
     private var caller: AgentCallerInfo { request.caller }
@@ -1236,13 +1237,17 @@ struct SigningApprovalModal: View {
             }
         }
         .padding(18)
+        .padding(.top, 9)
         .frame(width: 430)
-        .background(Color.ksSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.ksLine.opacity(0.9), lineWidth: 1)
+        .background(
+            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
+                .fill(Color.ksSurface)
         )
+        .overlay(
+            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
+                .stroke(Color.ksLine.opacity(0.95), lineWidth: 1)
+        )
+        .clipShape(PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX))
     }
 
     private var requestSummary: some View {
@@ -1349,5 +1354,54 @@ private struct ApprovalValue<Value: View>: View {
                 .fixedSize(horizontal: false, vertical: true)
             value.frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+/// Seamless macOS menu-bar popover bubble with an integrated top caret pointing at the status bar icon.
+struct PopoverBubbleShape: Shape {
+    var cornerRadius: CGFloat = 14
+    var arrowWidth: CGFloat = 22
+    var arrowHeight: CGFloat = 9
+    var arrowCenterX: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let r = min(cornerRadius, min(w, h - arrowHeight) / 2)
+        let top = arrowHeight
+        let hw = arrowWidth / 2
+        let minArrowX = r + hw + 6
+        let maxArrowX = max(minArrowX, w - r - hw - 6)
+        let ax = min(max(arrowCenterX, minArrowX), maxArrowX)
+
+        var p = Path()
+        p.move(to: CGPoint(x: r, y: top))
+
+        // Lead-in to top caret with smooth base fillets and slightly softened apex
+        p.addLine(to: CGPoint(x: ax - hw - 3, y: top))
+        p.addQuadCurve(to: CGPoint(x: ax - hw + 2, y: top - 2.4), control: CGPoint(x: ax - hw, y: top))
+        p.addLine(to: CGPoint(x: ax - 1.5, y: 1.4))
+        p.addQuadCurve(to: CGPoint(x: ax + 1.5, y: 1.4), control: CGPoint(x: ax, y: 0))
+        p.addLine(to: CGPoint(x: ax + hw - 2, y: top - 2.4))
+        p.addQuadCurve(to: CGPoint(x: ax + hw + 3, y: top), control: CGPoint(x: ax + hw, y: top))
+
+        // Top-right corner
+        p.addLine(to: CGPoint(x: w - r, y: top))
+        p.addArc(center: CGPoint(x: w - r, y: top + r), radius: r, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+
+        // Bottom-right corner
+        p.addLine(to: CGPoint(x: w, y: h - r))
+        p.addArc(center: CGPoint(x: w - r, y: h - r), radius: r, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+
+        // Bottom-left corner
+        p.addLine(to: CGPoint(x: r, y: h))
+        p.addArc(center: CGPoint(x: r, y: h - r), radius: r, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+
+        // Top-left corner
+        p.addLine(to: CGPoint(x: 0, y: top + r))
+        p.addArc(center: CGPoint(x: r, y: top + r), radius: r, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+
+        p.closeSubpath()
+        return p
     }
 }
