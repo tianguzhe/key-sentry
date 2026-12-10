@@ -65,92 +65,20 @@ public enum OpenSSHKeyCodec {
     // MARK: - Key Generation (In-Memory)
 
     public static func generateEd25519(comment: String = "") throws -> ParsedPrivateKeyMaterial {
-        let privateKey = Curve25519.Signing.PrivateKey()
-        let seed = privateKey.rawRepresentation // 32 bytes
-        let pubBytes = privateKey.publicKey.rawRepresentation // 32 bytes
-
-        var pubWriter = SSHWireWriter()
-        pubWriter.writeString("ssh-ed25519")
-        pubWriter.writeData(pubBytes)
-        let pubBlob = pubWriter.data
-
-        let checkInt = UInt32.random(in: 1...UInt32.max)
-        var privSection = SSHWireWriter()
-        privSection.writeUInt32(checkInt)
-        privSection.writeUInt32(checkInt)
-        privSection.writeString("ssh-ed25519")
-        privSection.writeData(pubBytes)
-        var combined64 = Data()
-        combined64.append(seed)
-        combined64.append(pubBytes)
-        privSection.writeData(combined64)
-        privSection.writeString(comment)
-        padPrivateSection(&privSection, blockSize: 8)
-
-        let pemData = encodeOpenSSHPrivateKeyPEM(publicKeyBlob: pubBlob, privateSection: privSection.data)
-        let pubLine = formatPublicKeyLine(keyType: "ssh-ed25519", blob: pubBlob, comment: comment)
-        return ParsedPrivateKeyMaterial(
-            algorithm: .ed25519,
-            comment: comment,
-            publicKeyBlob: pubBlob,
-            publicKeyLine: pubLine,
-            fingerprintSHA256: SSHFingerprint.sha256(of: pubBlob),
-            normalizedOpenSSHPEM: pemData
-        )
+        try ed25519Material(seed: Curve25519.Signing.PrivateKey().rawRepresentation, comment: comment)
     }
 
     public static func generateECDSAP256(comment: String = "") throws -> ParsedPrivateKeyMaterial {
-        let privateKey = P256.Signing.PrivateKey()
-        let pubX963 = privateKey.publicKey.x963Representation // 65 bytes (0x04 || X || Y)
-        let dScalar = privateKey.rawRepresentation // 32 bytes
-
-        var pubWriter = SSHWireWriter()
-        pubWriter.writeString("ecdsa-sha2-nistp256")
-        pubWriter.writeString("nistp256")
-        pubWriter.writeData(pubX963)
-        let pubBlob = pubWriter.data
-
-        let checkInt = UInt32.random(in: 1...UInt32.max)
-        var privSection = SSHWireWriter()
-        privSection.writeUInt32(checkInt)
-        privSection.writeUInt32(checkInt)
-        privSection.writeString("ecdsa-sha2-nistp256")
-        privSection.writeString("nistp256")
-        privSection.writeData(pubX963)
-        privSection.writeMPInt(dScalar)
-        privSection.writeString(comment)
-        padPrivateSection(&privSection, blockSize: 8)
-
-        let pemData = encodeOpenSSHPrivateKeyPEM(publicKeyBlob: pubBlob, privateSection: privSection.data)
-        let pubLine = formatPublicKeyLine(keyType: "ecdsa-sha2-nistp256", blob: pubBlob, comment: comment)
-        return ParsedPrivateKeyMaterial(
-            algorithm: .ecdsaP256,
-            comment: comment,
-            publicKeyBlob: pubBlob,
-            publicKeyLine: pubLine,
-            fingerprintSHA256: SSHFingerprint.sha256(of: pubBlob),
-            normalizedOpenSSHPEM: pemData
-        )
+        try ecdsaMaterial(curve: .p256, scalar: P256.Signing.PrivateKey().rawRepresentation, comment: comment)
     }
 
     public static func generateRSA(bits: Int = 4096, comment: String = "") throws -> ParsedPrivateKeyMaterial {
         guard bits >= 2048 else {
             throw SSHKeyCodecError.unsupportedKeyType("拒绝生成弱 RSA-\(bits) 密钥，最低要求 2048 位（推荐 4096 位或 Ed25519）")
         }
-        // Generate via ssh-keygen in an ephemeral 0700 temp dir (canonical OpenSSH format). The unencrypted key touches
-        // disk briefly and is deleted right after; see secureDeleteFile for why that is not a guaranteed erase.
-        return try withEphemeralSecureDirectory { dir in
-            let keyFile = dir.appendingPathComponent("id_rsa")
-            let res = try runProcess(
-                "/usr/bin/ssh-keygen",
-                arguments: ["-t", "rsa", "-b", "\(bits)", "-N", "", "-C", comment, "-f", keyFile.path, "-q"]
-            )
-            guard res.exitCode == 0 else {
-                throw SSHKeyCodecError.corruptedKey("RSA 密钥生成失败：\(res.stderr)")
-            }
-            let pem = try Data(contentsOf: keyFile)
-            return try parseUnencryptedOpenSSHPrivateKey(pem)
-        }
+        let material = try generateRSAInMemory(bits: bits, comment: comment)
+        try selfTest(material)
+        return material
     }
 
     // MARK: - Inspection (Safe Read-Only, Works Even for Encrypted or Legacy Weak Keys)
@@ -244,47 +172,34 @@ public enum OpenSSHKeyCodec {
         throw SSHKeyCodecError.invalidPEM
     }
 
-    /// Imports an OpenSSH or Legacy PEM private key (encrypted or unencrypted) into normalized unencrypted OpenSSH PEM for vault storage.
+    /// Imports an OpenSSH, legacy PEM (PKCS#1 / SEC1) or PKCS#8 private key, encrypted or not, and returns it as
+    /// normalized unencrypted OpenSSH material for vault storage.
+    ///
+    /// Everything happens in memory (no temp files, no ssh-keygen), and every imported key must pass a
+    /// sign/verify self-test before it is returned.
+    /// - Throws: `passphraseRequired`, `wrongPassphrase`, `unsupportedKeyType`, `corruptedKey`, `invalidPEM`.
     public static func importPrivateKey(_ data: Data, passphrase: String? = nil) throws -> ParsedPrivateKeyMaterial {
-        let meta = try inspectPrivateKeyData(data)
-        if !meta.isEncrypted,
-           let text = String(data: data, encoding: .utf8),
-           text.contains("-----BEGIN OPENSSH PRIVATE KEY-----") {
-            return try parseUnencryptedOpenSSHPrivateKey(data)
-        }
-        if meta.isEncrypted && passphrase == nil {
-            throw SSHKeyCodecError.passphraseRequired
-        }
-        // Use system ssh-keygen in an ephemeral 0700 directory to decrypt / normalize into OpenSSH format, then delete.
-        // The decrypted key touches disk briefly (see secureDeleteFile).
-        return try withEphemeralSecureDirectory { dir in
-            let tempKey = dir.appendingPathComponent("import_key")
-            FileManager.default.createFile(atPath: tempKey.path, contents: data, attributes: [.posixPermissions: 0o600])
-            // Old passphrase comes from askpass (never argv); an unencrypted legacy PEM uses an explicit empty one.
-            let res: (exitCode: Int32, stdout: String, stderr: String)
-            if let passphrase {
-                res = try runKeygenWithSecret(
-                    passphrase,
-                    arguments: ["-p", "-N", "", "-o", "-f", tempKey.path, "-q"],
-                    in: dir
-                )
+        guard let text = String(data: data, encoding: .utf8) else { throw SSHKeyCodecError.invalidPEM }
+        let material: ParsedPrivateKeyMaterial
+        if text.contains("-----BEGIN OPENSSH PRIVATE KEY-----") {
+            let meta = try inspectPrivateKeyData(data)
+            if !meta.isEncrypted {
+                material = try parseUnencryptedOpenSSHPrivateKey(data)
             } else {
-                res = try runProcess("/usr/bin/ssh-keygen", arguments: ["-p", "-P", "", "-N", "", "-o", "-f", tempKey.path, "-q"])
+                guard let passphrase else { throw SSHKeyCodecError.passphraseRequired }
+                let raw = try extractPEMBody(text, beginMarker: "-----BEGIN OPENSSH PRIVATE KEY-----", endMarker: "-----END OPENSSH PRIVATE KEY-----")
+                material = try decryptOpenSSHPrivateKey(raw: raw, passphrase: passphrase)
             }
-            guard res.exitCode == 0 else {
-                if res.stderr.localizedCaseInsensitiveContains("incorrect passphrase") ||
-                    res.stderr.localizedCaseInsensitiveContains("bad passphrase") {
-                    throw SSHKeyCodecError.wrongPassphrase
-                }
-                throw SSHKeyCodecError.corruptedKey(res.stderr.isEmpty ? "无法转换私钥格式" : res.stderr)
-            }
-            let normalized = try Data(contentsOf: tempKey)
-            return try parseUnencryptedOpenSSHPrivateKey(normalized)
+        } else {
+            material = try parseLegacyPEM(text, passphrase: passphrase)
         }
+        try selfTest(material)
+        return material
     }
 
     // MARK: - High-Strength OpenSSH Export (bcrypt 100 rounds + aes256-gcm@openssh.com)
 
+    /// Encrypts a vault key as a standard OpenSSH private key (bcrypt KDF + aes256-gcm@openssh.com), in memory.
     public static func exportHighStrengthOpenSSHPrivateKey(
         unencryptedOpenSSHPEM: Data,
         passphrase: String,
@@ -293,28 +208,11 @@ public enum OpenSSHKeyCodec {
         guard passphrase.count >= 8 else {
             throw SSHKeyCodecError.exportFailed("高强度导出必须设置至少 8 位强口令")
         }
-        return try withEphemeralSecureDirectory { dir in
-            let tempKey = dir.appendingPathComponent("export_key")
-            FileManager.default.createFile(atPath: tempKey.path, contents: unencryptedOpenSSHPEM, attributes: [.posixPermissions: 0o600])
-            // New passphrase (asked twice by ssh-keygen) comes from askpass, never argv.
-            let res = try runKeygenWithSecret(
-                passphrase,
-                arguments: [
-                    "-p",
-                    "-P", "",
-                    "-a", "\(max(bcryptRounds, 64))",
-                    "-Z", "aes256-gcm@openssh.com",
-                    "-o",
-                    "-f", tempKey.path,
-                    "-q",
-                ],
-                in: dir
-            )
-            guard res.exitCode == 0 else {
-                throw SSHKeyCodecError.exportFailed(res.stderr.isEmpty ? "ssh-keygen 加密失败" : res.stderr)
-            }
-            return try Data(contentsOf: tempKey)
-        }
+        return try encryptOpenSSHPrivateKey(
+            unencryptedOpenSSHPEM: unencryptedOpenSSHPEM,
+            passphrase: passphrase,
+            rounds: UInt32(min(max(bcryptRounds, 64), Int(OpenSSHCipher.maxImportRounds)))
+        )
     }
 
     // MARK: - Public Key & OpenSSH CA Certificate Parsing
@@ -580,7 +478,9 @@ public enum OpenSSHKeyCodec {
         }
     }
 
-    private static func parseOpenSSHPrivateSection(_ data: Data) throws -> (keyType: String, comment: String) {
+    /// Walks a decrypted private section. `contentLength` is the byte length up to and including the comment
+    /// (i.e. without padding). Throws for key types KeySentry cannot sign with.
+    static func parseOpenSSHPrivateSection(_ data: Data) throws -> (keyType: String, comment: String, contentLength: Int) {
         var r = SSHWireReader(data)
         let c1 = try r.readUInt32()
         let c2 = try r.readUInt32()
@@ -599,13 +499,13 @@ public enum OpenSSHKeyCodec {
         case "ssh-dss":
             for _ in 0..<5 { _ = try r.readData() }
         default:
-            return (keyType, "")
+            throw SSHKeyCodecError.unsupportedKeyType(keyType)
         }
         let comment = try r.readString()
-        return (keyType, comment)
+        return (keyType, comment, r.offset)
     }
 
-    private static func encodeOpenSSHPrivateKeyPEM(publicKeyBlob: Data, privateSection: Data) -> Data {
+    static func encodeOpenSSHPrivateKeyPEM(publicKeyBlob: Data, privateSection: Data) -> Data {
         var w = SSHWireWriter()
         w.writeRaw(Data("openssh-key-v1\0".utf8))
         w.writeString("none")
@@ -614,8 +514,12 @@ public enum OpenSSHKeyCodec {
         w.writeUInt32(1)
         w.writeData(publicKeyBlob)
         w.writeData(privateSection)
+        return armorOpenSSHPrivateKey(w.data)
+    }
 
-        let b64 = w.data.base64EncodedString()
+    /// Base64-armors a binary "openssh-key-v1" blob with 70-column lines, like ssh-keygen.
+    static func armorOpenSSHPrivateKey(_ binary: Data) -> Data {
+        let b64 = binary.base64EncodedString()
         var lines: [String] = ["-----BEGIN OPENSSH PRIVATE KEY-----"]
         var idx = b64.startIndex
         while idx < b64.endIndex {
@@ -627,7 +531,7 @@ public enum OpenSSHKeyCodec {
         return Data((lines.joined(separator: "\n") + "\n").utf8)
     }
 
-    private static func padPrivateSection(_ writer: inout SSHWireWriter, blockSize: Int) {
+    static func padPrivateSection(_ writer: inout SSHWireWriter, blockSize: Int) {
         let remainder = writer.data.count % blockSize
         if remainder != 0 {
             let needed = blockSize - remainder
@@ -642,7 +546,7 @@ public enum OpenSSHKeyCodec {
         return comment.isEmpty ? "\(keyType) \(b64)" : "\(keyType) \(b64) \(comment)"
     }
 
-    private static func extractPEMBody(_ text: String, beginMarker: String, endMarker: String) throws -> Data {
+    static func extractPEMBody(_ text: String, beginMarker: String, endMarker: String) throws -> Data {
         guard let startRange = text.range(of: beginMarker),
               let endRange = text.range(of: endMarker, range: startRange.upperBound..<text.endIndex) else {
             throw SSHKeyCodecError.invalidPEM
@@ -797,64 +701,6 @@ public enum OpenSSHKeyCodec {
             }
         }
         try fm.removeItem(at: url)
-    }
-
-    private static func withEphemeralSecureDirectory<T>(_ body: (URL) throws -> T) throws -> T {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("keysentry-ephemeral-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer {
-            if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                for item in items {
-                    try? secureDeleteFile(at: item)
-                }
-            }
-            try? FileManager.default.removeItem(at: dir)
-        }
-        return try body(dir)
-    }
-
-    /// Runs `ssh-keygen` answering every passphrase prompt with `secret`.
-    ///
-    /// argv and the environment of any process are readable by every same-user process on macOS
-    /// (`ps -wwE`, `KERN_PROCARGS2`), so the secret is never passed there. Instead it is written to a 0600 file
-    /// inside the caller's 0700 ephemeral directory (which `withEphemeralSecureDirectory` wipes) and handed over
-    /// through an askpass helper with `SSH_ASKPASS_REQUIRE=force`. ssh-keygen strips the trailing newline itself;
-    /// passphrases cannot contain newlines with this mechanism (nor via an interactive prompt).
-    private static func runKeygenWithSecret(
-        _ secret: String,
-        arguments: [String],
-        in dir: URL
-    ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
-        let fm = FileManager.default
-        let secretURL = dir.appendingPathComponent("askpass-secret")
-        let helperURL = dir.appendingPathComponent("askpass.sh")
-        guard fm.createFile(atPath: secretURL.path, contents: Data(secret.utf8), attributes: [.posixPermissions: 0o600]) else {
-            throw SSHKeyCodecError.corruptedKey("无法创建临时口令文件")
-        }
-        // The ephemeral dir name is a UUID, so the path needs no shell quoting beyond the single quotes.
-        let script = "#!/bin/sh\nexec /bin/cat '\(secretURL.path)'\n"
-        guard fm.createFile(atPath: helperURL.path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o700]) else {
-            throw SSHKeyCodecError.corruptedKey("无法创建 askpass 辅助脚本")
-        }
-        var env = ProcessInfo.processInfo.environment
-        env["SSH_ASKPASS"] = helperURL.path
-        env["SSH_ASKPASS_REQUIRE"] = "force"
-        return try runProcess("/usr/bin/ssh-keygen", arguments: arguments, environment: env)
-    }
-
-    private static func runProcess(
-        _ executable: String,
-        arguments: [String],
-        environment: [String: String]? = nil
-    ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
-        // RSA-4096 generation can take several seconds; the deadline only guards against a wedged ssh-keygen.
-        let out = try ProcessRunner.run(executable, arguments: arguments, environment: environment, timeout: 120)
-        return (
-            out.exitCode,
-            out.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
-            out.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
     }
 }
 

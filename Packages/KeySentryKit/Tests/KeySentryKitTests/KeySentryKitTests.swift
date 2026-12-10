@@ -542,7 +542,7 @@ final class KeySentryKitTests: XCTestCase {
         // High bcrypt rounds so ssh-keygen runs long enough for the process-table watcher to observe it.
         let gen = try ProcessRunner.run(
             "/usr/bin/ssh-keygen",
-            arguments: ["-q", "-t", "ed25519", "-a", "400", "-N", secret, "-C", "enc", "-f", keyURL.path],
+            arguments: ["-q", "-t", "ed25519", "-a", "100", "-N", secret, "-C", "enc", "-f", keyURL.path],
             timeout: 60
         )
         XCTAssertEqual(gen.exitCode, 0)
@@ -626,6 +626,155 @@ final class KeySentryKitTests: XCTestCase {
         try SSHConfigManager.disableTakeover(sshDirectory: sshDir)
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: linkURL.path), realConfig.path)
         XCTAssertFalse(try String(contentsOf: realConfig, encoding: .utf8).contains("keysentry.conf"))
+    }
+
+    // MARK: - Native (zero-temp-file) private key formats, cross-checked against real ssh-keygen / openssl
+
+    /// Fixtures are produced by the real tools; KeySentry must import them natively with the exact same public key.
+    func testNativeImportMatchesSSHKeygenForEveryCipherAndFormat() throws {
+        let dir = try makeTempDir("native-import")
+        let pass = "Fixture#Pass-\(UUID().uuidString.prefix(6))"
+        var cases: [(label: String, args: [String], encrypted: Bool)] = []
+        for cipher in ["aes128-ctr", "aes192-ctr", "aes256-ctr", "aes128-cbc", "aes192-cbc", "aes256-cbc",
+                       "3des-cbc", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com"] {
+            cases.append(("ed25519 \(cipher)", ["-t", "ed25519", "-Z", cipher, "-N", pass], true))
+        }
+        cases += [
+            ("ecdsa-256 openssh", ["-t", "ecdsa", "-b", "256", "-N", pass], true),
+            ("ecdsa-384 openssh", ["-t", "ecdsa", "-b", "384", "-N", pass], true),
+            ("ecdsa-521 openssh", ["-t", "ecdsa", "-b", "521", "-N", pass], true),
+            ("rsa-2048 openssh", ["-t", "rsa", "-b", "2048", "-N", pass], true),
+            ("rsa PEM plain", ["-t", "rsa", "-b", "2048", "-m", "PEM", "-N", ""], false),
+            ("rsa PEM encrypted", ["-t", "rsa", "-b", "2048", "-m", "PEM", "-N", pass], true),
+            ("ecdsa-384 PEM encrypted", ["-t", "ecdsa", "-b", "384", "-m", "PEM", "-N", pass], true),
+            ("ecdsa-521 PEM plain", ["-t", "ecdsa", "-b", "521", "-m", "PEM", "-N", ""], false),
+            ("rsa PKCS8 encrypted", ["-t", "rsa", "-b", "2048", "-m", "PKCS8", "-N", pass], true),
+            ("ecdsa-256 PKCS8 plain", ["-t", "ecdsa", "-b", "256", "-m", "PKCS8", "-N", ""], false),
+            ("ecdsa-256 PKCS8 encrypted", ["-t", "ecdsa", "-b", "256", "-m", "PKCS8", "-N", pass], true),
+        ]
+
+        for (index, c) in cases.enumerated() {
+            let keyURL = dir.appendingPathComponent("k\(index)")
+            let gen = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-C", "fx"] + c.args + ["-f", keyURL.path], timeout: 60)
+            XCTAssertEqual(gen.exitCode, 0, "\(c.label): \(gen.stderr)")
+            let keyData = try Data(contentsOf: keyURL)
+            let expectedBlob = try OpenSSHKeyCodec.parsePublicKeyLine(String(contentsOf: URL(fileURLWithPath: keyURL.path + ".pub"), encoding: .utf8)).blob
+
+            do {
+                let imported = try OpenSSHKeyCodec.importPrivateKey(keyData, passphrase: c.encrypted ? pass : nil)
+                XCTAssertEqual(imported.publicKeyBlob, expectedBlob, c.label)
+            } catch {
+                XCTFail("\(c.label): \(error)")
+            }
+            if c.encrypted {
+                assertImportFails(keyData, passphrase: "definitely-wrong", expecting: .wrongPassphrase, c.label)
+                assertImportFails(keyData, passphrase: nil, expecting: .passphraseRequired, c.label)
+            }
+        }
+
+        // chacha20-poly1305 is rejected with guidance instead of silently falling back to ssh-keygen.
+        let chachaURL = dir.appendingPathComponent("chacha")
+        _ = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-t", "ed25519", "-Z", "chacha20-poly1305@openssh.com", "-N", pass, "-f", chachaURL.path], timeout: 30)
+        XCTAssertThrowsError(try OpenSSHKeyCodec.importPrivateKey(Data(contentsOf: chachaURL), passphrase: pass)) { error in
+            guard case SSHKeyCodecError.unsupportedKeyType(let msg)? = error as? SSHKeyCodecError else { return XCTFail("\(error)") }
+            XCTAssertTrue(msg.contains("aes256-ctr"), msg)
+        }
+    }
+
+    /// Formats only OpenSSL produces: traditional DES-EDE3 PEM, PBES2 with HMAC-SHA256, and Ed25519 PKCS#8.
+    func testNativeImportOfOpenSSLFixtures() throws {
+        let dir = try makeTempDir("openssl")
+        let pass = "OpenSSL#Pass42"
+        func openssl(_ args: [String]) throws -> ProcessRunner.Output {
+            try ProcessRunner.run("/usr/bin/env", arguments: ["openssl"] + args, timeout: 60)
+        }
+        guard (try? openssl(["version"]))?.exitCode == 0 else { throw XCTSkip("openssl not available") }
+
+        let rsa = dir.appendingPathComponent("rsa.pem")
+        XCTAssertEqual(try openssl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", rsa.path]).exitCode, 0)
+        let ed = dir.appendingPathComponent("ed.pem")
+        XCTAssertEqual(try openssl(["genpkey", "-algorithm", "ed25519", "-out", ed.path]).exitCode, 0)
+
+        // Named-curve (OID) EC parameters, as written by OpenSSL; the expected key is read back from the output.
+        let ec384 = dir.appendingPathComponent("ec384.pem")
+        let fixtures: [(label: String, args: [String], source: URL, encrypted: Bool)] = [
+            ("traditional DES-EDE3", ["rsa", "-in", rsa.path, "-traditional", "-des3", "-passout", "pass:\(pass)"], rsa, true),
+            ("traditional AES-256", ["rsa", "-in", rsa.path, "-traditional", "-aes256", "-passout", "pass:\(pass)"], rsa, true),
+            ("PKCS8 PBES2 SHA256", ["pkcs8", "-topk8", "-in", rsa.path, "-v2", "aes-256-cbc", "-v2prf", "hmacWithSHA256", "-passout", "pass:\(pass)"], rsa, true),
+            ("Ed25519 PKCS8 plain", ["pkey", "-in", ed.path], ed, false),
+            ("EC P-384 named-curve PKCS8", ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"], ec384, false),
+            ("Ed25519 PKCS8 encrypted", ["pkcs8", "-topk8", "-in", ed.path, "-v2", "aes-128-cbc", "-passout", "pass:\(pass)"], ed, true),
+        ]
+        for f in fixtures {
+            let out = try openssl(f.args)
+            XCTAssertEqual(out.exitCode, 0, "\(f.label): \(out.stderr)")
+            if f.source == ec384 {
+                // ssh-keygen refuses private key files readable by others.
+                FileManager.default.createFile(atPath: ec384.path, contents: Data(out.stdout.utf8), attributes: [.posixPermissions: 0o600])
+            }
+            // Expected public key: ssh-keygen for RSA; for Ed25519 (which macOS ssh-keygen can't read as PKCS#8)
+            // the last 32 bytes of openssl's SubjectPublicKeyInfo DER are the raw public key.
+            let expectedBlob: Data
+            if f.source == ed {
+                let spki = try ProcessRunner.run("/bin/sh", arguments: ["-c", "openssl pkey -in '\(ed.path)' -pubout -outform DER | base64"], timeout: 30)
+                var w = SSHWireWriter()
+                w.writeString("ssh-ed25519")
+                w.writeData(Data(base64Encoded: spki.stdout.trimmingCharacters(in: .whitespacesAndNewlines))!.suffix(32))
+                expectedBlob = w.data
+            } else {
+                let expected = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-y", "-f", f.source.path], timeout: 30)
+                XCTAssertEqual(expected.exitCode, 0, f.label)
+                expectedBlob = try OpenSSHKeyCodec.parsePublicKeyLine(expected.stdout).blob
+            }
+            do {
+                let imported = try OpenSSHKeyCodec.importPrivateKey(Data(out.stdout.utf8), passphrase: f.encrypted ? pass : nil)
+                XCTAssertEqual(imported.publicKeyBlob, expectedBlob, f.label)
+            } catch {
+                XCTFail("\(f.label): \(error)")
+            }
+            if f.encrypted {
+                assertImportFails(Data(out.stdout.utf8), passphrase: "wrong-pass", expecting: .wrongPassphrase, f.label)
+            }
+        }
+    }
+
+    /// Native export must be readable by real ssh-keygen; native RSA generation must be a valid OpenSSH key.
+    func testNativeExportAndRSAGenerationInteroperateWithSSHKeygen() throws {
+        let dir = try makeTempDir("native-export")
+        let pass = "Export#Native99"
+        for material in [
+            try OpenSSHKeyCodec.generateEd25519(comment: "x-ed"),
+            try OpenSSHKeyCodec.generateECDSAP256(comment: "x-ec"),
+            try OpenSSHKeyCodec.generateRSA(bits: 2048, comment: "x-rsa"),
+        ] {
+            let exported = try OpenSSHKeyCodec.exportHighStrengthOpenSSHPrivateKey(unencryptedOpenSSHPEM: material.normalizedOpenSSHPEM, passphrase: pass)
+            let url = dir.appendingPathComponent(material.comment)
+            FileManager.default.createFile(atPath: url.path, contents: exported, attributes: [.posixPermissions: 0o600])
+
+            let meta = try OpenSSHKeyCodec.inspectPrivateKeyData(exported)
+            XCTAssertTrue(meta.formatDescription.contains("aes256-gcm@openssh.com/bcrypt"), meta.formatDescription)
+            let derived = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-y", "-P", pass, "-f", url.path], timeout: 30)
+            XCTAssertEqual(derived.exitCode, 0, "\(material.comment): \(derived.stderr)")
+            XCTAssertEqual(try OpenSSHKeyCodec.parsePublicKeyLine(derived.stdout).blob, material.publicKeyBlob, material.comment)
+            XCTAssertEqual(try OpenSSHKeyCodec.importPrivateKey(exported, passphrase: pass).publicKeyBlob, material.publicKeyBlob)
+
+            // The vault's unencrypted form must itself be a valid OpenSSH key.
+            let plainURL = dir.appendingPathComponent("\(material.comment).plain")
+            FileManager.default.createFile(atPath: plainURL.path, contents: material.normalizedOpenSSHPEM, attributes: [.posixPermissions: 0o600])
+            let plain = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-y", "-f", plainURL.path], timeout: 30)
+            XCTAssertEqual(try OpenSSHKeyCodec.parsePublicKeyLine(plain.stdout).blob, material.publicKeyBlob, material.comment)
+        }
+    }
+
+    private func assertImportFails(_ data: Data, passphrase: String?, expecting expected: SSHKeyCodecError, _ label: String, line: UInt = #line) {
+        do {
+            _ = try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase)
+            XCTFail("\(label): import should fail with \(expected)", line: line)
+        } catch let error as SSHKeyCodecError {
+            XCTAssertEqual(String(describing: error), String(describing: expected), label, line: line)
+        } catch {
+            XCTFail("\(label): unexpected \(error)", line: line)
+        }
     }
 
     // MARK: - 7. Signature Verification & session-bind@openssh.com

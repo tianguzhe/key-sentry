@@ -21,8 +21,13 @@ let package = Package(
             ]
         ),
         .target(
+            name: "CBcryptPBKDF",
+            exclude: ["LICENSE"],
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "KeySentryCore",
-            dependencies: ["CArgon2"]
+            dependencies: ["CArgon2", "CBcryptPBKDF"]
         ),
         .target(
             name: "KeySentryAgent",

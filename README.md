@@ -10,7 +10,7 @@
 - **双模式高强度导出**：① 全库加密迁移包 `.keysentry`（Argon2id + AES-256-GCM）；② 单密钥标准 OpenSSH 加密导出（`bcrypt 100 轮 + aes256-gcm@openssh.com`）。
 
 ## 已知限制
-- 导入带口令私钥 / Legacy PEM、生成 RSA、单密钥加密导出需调用系统 `ssh-keygen`，期间明文私钥会在 `$TMPDIR` 下 0700 临时目录中短暂存在，结束后立即删除；口令经 `SSH_ASKPASS` 文件传递，不出现在进程参数或环境变量中。
+- 私钥的生成、导入（OpenSSH / PKCS#1 / SEC1 / PKCS#8，含加密格式）与加密导出全部在进程内存中完成（内置 OpenBSD `bcrypt_pbkdf`），不调用 `ssh-keygen`、不写任何明文临时文件。唯一不支持的是 `chacha20-poly1305@openssh.com` 加密的私钥：导入时会提示先用 `ssh-keygen -p -Z aes256-ctr` 转换。
 - 解锁期间，解密后的私钥驻留在 KeySentry 进程内存中（已启用 Hardened Runtime 以阻止注入）。
 
 ## 构建与运行
