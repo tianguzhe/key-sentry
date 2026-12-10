@@ -17,6 +17,13 @@ public struct AgentCallerInfo: Sendable, Equatable {
     public var targetDetail: String
     public var requestKind: SSHRequestKind = .unknown
     public var originalHost = ""
+    /// Normalized Git repository path extracted from `ssh` argv (e.g. "acme/app"), empty if not a Git repo command.
+    public var gitRepoPath = ""
+    /// True when the caller explicitly passed `-i <file>` or `-o IdentityFile=<file>` (not `none`), so dynamic
+    /// Git routing should defer to the caller's explicit key selection (e.g. KeySentry's own connectivity tests).
+    public var hasExplicitIdentityFlag = false
+    /// Human-readable matched Git route pattern (e.g. "github.com/acme"), populated by the agent coordinator.
+    public var matchedGitRoute: String?
     public var requestedPort: Int?
     public var signingUser: String?
     /// SHA-256 fingerprint of the destination host key proven via session-bind; empty if the client did not bind.
@@ -99,6 +106,8 @@ public enum ProcessInspector {
         )
         caller.requestKind = parsed.kind
         caller.originalHost = parsed.originalHost
+        caller.gitRepoPath = parsed.gitRepoPath
+        caller.hasExplicitIdentityFlag = parsed.hasExplicitIdentityFlag
         caller.requestedPort = parsed.port
         return caller
     }
@@ -112,11 +121,53 @@ public enum ProcessInspector {
         return (result.intentSummary, result.targetHost, result.targetDetail)
     }
 
+    /// Parses ssh argv & parent chain into structured caller details (unit-testable without inspecting a live PID).
+    public static func inspect(argv: [String], parentChain: [String]) -> AgentCallerInfo {
+        let parsed = parseRequest(argv: argv, parentChain: parentChain)
+        let name = argv.first.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+        var caller = AgentCallerInfo(
+            pid: 0,
+            processName: name.isEmpty ? "ssh" : name,
+            executablePath: argv.first ?? "",
+            parentChain: parentChain,
+            commandLine: argv.joined(separator: " "),
+            intentSummary: parsed.intentSummary,
+            targetHost: parsed.targetHost,
+            targetDetail: parsed.targetDetail
+        )
+        caller.requestKind = parsed.kind
+        caller.originalHost = parsed.originalHost
+        caller.gitRepoPath = parsed.gitRepoPath
+        caller.hasExplicitIdentityFlag = parsed.hasExplicitIdentityFlag
+        caller.requestedPort = parsed.port
+        return caller
+    }
+
+    private struct ParsedRequest {
+        var kind: SSHRequestKind
+        var intentSummary: String
+        var targetHost: String
+        var targetDetail: String
+        var originalHost: String
+        var gitRepoPath: String
+        var hasExplicitIdentityFlag: Bool
+        var port: Int?
+    }
+
     private static func parseRequest(
         argv: [String], parentChain: [String]
-    ) -> (kind: SSHRequestKind, intentSummary: String, targetHost: String, targetDetail: String, originalHost: String, port: Int?) {
+    ) -> ParsedRequest {
         guard !argv.isEmpty else {
-            return (.unknown, "SSH 签名请求", "", "", "", nil)
+            return ParsedRequest(
+                kind: .unknown,
+                intentSummary: "SSH 签名请求",
+                targetHost: "",
+                targetDetail: "",
+                originalHost: "",
+                gitRepoPath: "",
+                hasExplicitIdentityFlag: false,
+                port: nil
+            )
         }
 
         // Single-letter OpenSSH options that take an argument (either separate or glued, e.g. -lroot / -p2222 / -4l root).
@@ -128,11 +179,18 @@ public enum ProcessInspector {
         var loginUserFromFlag: String?
         var portFromFlag: String?
         var hasNoTTYFlag = false
+        var hasExplicitIdentityFlag = false
         var positional: [String] = []
 
         var i = 1
         while i < argv.count {
             let arg = argv[i]
+            // Once destination (first positional arg) is seen, OpenSSH treats all remaining argv elements
+            // strictly as the remote command — never as local ssh options (prevents remote `-i` / `-p` spoofing).
+            if !positional.isEmpty {
+                positional.append(contentsOf: argv[i...])
+                break
+            }
             if arg == "--" {
                 positional.append(contentsOf: argv[(i + 1)...])
                 break
@@ -155,6 +213,19 @@ public enum ProcessInspector {
                         }
                         if ch == "l", let optVal { loginUserFromFlag = optVal }
                         if ch == "p", let optVal { portFromFlag = optVal }
+                        if ch == "i", let optVal, optVal.lowercased() != "none" {
+                            hasExplicitIdentityFlag = true
+                        }
+                        if ch == "o", let optVal {
+                            let lowerOpt = optVal.trimmingCharacters(in: .whitespaces).lowercased()
+                            if lowerOpt.hasPrefix("identityfile=") || lowerOpt.hasPrefix("identityfile ") {
+                                let val = lowerOpt.dropFirst("identityfile".count)
+                                    .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "=\"'")))
+                                if !val.isEmpty && val != "none" {
+                                    hasExplicitIdentityFlag = true
+                                }
+                            }
+                        }
                         // Everything after an option-with-arg belongs to its argument, not further flags.
                         break
                     } else if ch == "T" {
@@ -168,7 +239,8 @@ public enum ProcessInspector {
             }
         }
 
-        var targetHost = positional.first ?? ""
+        let rawDest = positional.first ?? ""
+        var targetHost = rawDest
         if let u = loginUserFromFlag, !targetHost.isEmpty, !targetHost.contains("@") {
             targetHost = "\(u)@\(targetHost)"
         }
@@ -176,28 +248,40 @@ public enum ProcessInspector {
             targetHost += ":\(p)"
         }
 
-        let originalHost = positional.first?.split(separator: "@", maxSplits: 1).last.map(String.init) ?? ""
-        let port = portFromFlag.flatMap(Int.init)
+        let (originalHost, portFromDest) = extractHostAndPort(fromDestination: rawDest)
+        let port = portFromFlag.flatMap(Int.init) ?? portFromDest
 
-        func request(_ kind: SSHRequestKind, _ summary: String, _ detail: String = "")
-            -> (SSHRequestKind, String, String, String, String, Int?) {
-            (kind, summary, targetHost, detail, originalHost, port)
+        func request(_ kind: SSHRequestKind, _ summary: String, _ detail: String = "", gitRepoPath: String = "") -> ParsedRequest {
+            ParsedRequest(
+                kind: kind,
+                intentSummary: summary,
+                targetHost: targetHost,
+                targetDetail: detail,
+                originalHost: originalHost,
+                gitRepoPath: GitIdentityRoute.normalizeRepoPath(gitRepoPath),
+                hasExplicitIdentityFlag: hasExplicitIdentityFlag,
+                port: port
+            )
         }
 
         let remoteCmd = positional.count > 1 ? positional.dropFirst().joined(separator: " ") : ""
         let lowerCmd = remoteCmd.lowercased()
         let lowerChain = parentChain.map { $0.lowercased() }
 
-        // 1. Git Push (git-receive-pack)
-        if lowerCmd.contains("git-receive-pack") {
-            let repo = extractGitRepo(from: remoteCmd, command: "git-receive-pack")
-            return request(.gitPush, "推送代码（git push）", repo.isEmpty ? remoteCmd : "仓库：\(repo)")
+        // 1. Git Push (git-receive-pack / git receive-pack)
+        if let repo = extractGitRepo(from: remoteCmd, commands: ["git-receive-pack", "git receive-pack"]) {
+            return request(.gitPush, "推送代码（git push）", repo.isEmpty ? remoteCmd : "仓库：\(repo)", gitRepoPath: repo)
         }
 
-        // 2. Git Pull / Fetch / Clone (git-upload-pack)
-        if lowerCmd.contains("git-upload-pack") {
-            let repo = extractGitRepo(from: remoteCmd, command: "git-upload-pack")
-            return request(.gitFetch, "拉取代码（git pull / fetch）", repo.isEmpty ? remoteCmd : "仓库：\(repo)")
+        // 2. Git Pull / Fetch / Clone / Archive (git-upload-pack / git-upload-archive)
+        if let repo = extractGitRepo(from: remoteCmd, commands: ["git-upload-pack", "git upload-pack", "git-upload-archive", "git upload-archive"]) {
+            return request(.gitFetch, "拉取代码（git pull / fetch）", repo.isEmpty ? remoteCmd : "仓库：\(repo)", gitRepoPath: repo)
+        }
+
+        // 2.5 Git LFS (git-lfs-authenticate <repo> download|upload)
+        if lowerCmd.contains("git-lfs-authenticate") {
+            let repo = extractGitLFSRepo(from: remoteCmd)
+            return request(.git, "Git LFS 传输", repo.isEmpty ? remoteCmd : "仓库：\(repo)", gitRepoPath: repo)
         }
 
         // 3. File Transfer (scp / sftp / rsync)
@@ -239,10 +323,67 @@ public enum ProcessInspector {
         return username
     }
 
-    private static func extractGitRepo(from remoteCmd: String, command: String) -> String {
-        guard let range = remoteCmd.range(of: command, options: .caseInsensitive) else { return "" }
-        return remoteCmd[range.upperBound...]
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"")))
+    private static func extractHostAndPort(fromDestination rawDest: String) -> (host: String, port: Int?) {
+        guard !rawDest.isEmpty else { return ("", nil) }
+        var rest = rawDest
+        if rest.lowercased().hasPrefix("ssh://") {
+            rest = String(rest.dropFirst("ssh://".count))
+            if let slashIdx = rest.firstIndex(of: "/") {
+                rest = String(rest[..<slashIdx])
+            }
+        }
+        if let atIdx = rest.firstIndex(of: "@") {
+            rest = String(rest[rest.index(after: atIdx)...])
+        }
+        if rest.hasPrefix("["), let close = rest.firstIndex(of: "]") {
+            let host = String(rest[rest.index(after: rest.startIndex)..<close])
+            let after = rest[rest.index(after: close)...]
+            if after.hasPrefix(":"), let p = Int(after.dropFirst()) {
+                return (host, p)
+            }
+            return (host, nil)
+        }
+        let parts = rest.split(separator: ":", maxSplits: 1)
+        if parts.count == 2, let p = Int(parts[1]) {
+            return (String(parts[0]), p)
+        }
+        return (rest, nil)
+    }
+
+    private static func extractGitRepo(from remoteCmd: String, commands: [String]) -> String? {
+        for command in commands {
+            guard let range = remoteCmd.range(of: command, options: .caseInsensitive) else { continue }
+            var remainder = remoteCmd[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            // Skip any leading options passed to git-upload-pack / git-receive-pack (e.g. `--stateless-rpc`).
+            while remainder.hasPrefix("-") {
+                guard let spaceIdx = remainder.firstIndex(where: \.isWhitespace) else {
+                    remainder = ""
+                    break
+                }
+                remainder = remainder[spaceIdx...].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return remainder.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"")))
+        }
+        return nil
+    }
+
+    private static func extractGitLFSRepo(from remoteCmd: String) -> String {
+        guard let range = remoteCmd.range(of: "git-lfs-authenticate", options: .caseInsensitive) else { return "" }
+        let remainder = remoteCmd[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainder.isEmpty else { return "" }
+        // `git-lfs-authenticate <repo> <download|upload> [...]`: extract the first shell-quoted or whitespace-delimited token.
+        let firstChar = remainder.first
+        if firstChar == "'" || firstChar == "\"" {
+            let inner = remainder.dropFirst()
+            if let endQuote = inner.firstIndex(of: firstChar!) {
+                return String(inner[..<endQuote])
+            }
+            return String(inner)
+        }
+        if let spaceIdx = remainder.firstIndex(where: \.isWhitespace) {
+            return String(remainder[..<spaceIdx])
+        }
+        return remainder
     }
 
     /// Reads full argv array of a local process via Darwin `KERN_PROCARGS2` sysctl.

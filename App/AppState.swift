@@ -56,6 +56,20 @@ public struct KeyObservedService: Identifiable, Equatable, Sendable {
     }
 }
 
+public enum HostsSubTab: String, CaseIterable, Identifiable {
+    case hosts
+    case gitRoutes
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .hosts: return "受管主机"
+        case .gitRoutes: return "Git 路径路由"
+        }
+    }
+}
+
 @MainActor
 @Observable
 public final class AppState {
@@ -79,6 +93,7 @@ public final class AppState {
     public var selectedSection: SidebarSection = .keys
     public var selectedKeyID: UUID?
     public var selectedHostID: UUID?
+    public var selectedHostsTab: HostsSubTab = .hosts
 
     /// The request currently shown to the user (head of `approvalQueue`).
     public var pendingApproval: SigningApprovalRequest?
@@ -275,7 +290,11 @@ public final class AppState {
     }
 
     private func syncAgentState() async {
-        await agentServer.coordinator.updateKeys(payload.keys, unlocked: isUnlocked)
+        await agentServer.coordinator.updateKeys(
+            payload.keys,
+            unlocked: isUnlocked,
+            gitRoutes: payload.gitRoutes
+        )
         if isUnlocked && isTakeoverEnabled {
             do {
                 try writeManagedSSHConfig()
@@ -529,6 +548,7 @@ public final class AppState {
                 for i in p.hosts.indices where p.hosts[i].keyID == keyID {
                     p.hosts[i].keyID = nil
                 }
+                p.gitRoutes.removeAll { $0.keyID == keyID }
                 p.rotationPlans.removeAll { $0.oldKeyID == keyID || $0.newKeyID == keyID }
             }
             if selectedKeyID == keyID { selectedKeyID = payload.keys.first?.id }
@@ -838,11 +858,88 @@ public final class AppState {
             .sorted { $0.alias.localizedCaseInsensitiveCompare($1.alias) == .orderedAscending }
     }
 
+    public func gitRoutes(for keyID: UUID) -> [GitIdentityRoute] {
+        payload.gitRoutes
+            .filter { $0.keyID == keyID }
+            .sorted(by: Self.gitRouteSortOrder)
+    }
+
+    public var sortedGitRoutes: [GitIdentityRoute] {
+        payload.gitRoutes.sorted(by: Self.gitRouteSortOrder)
+    }
+
+    private static func gitRouteSortOrder(_ lhs: GitIdentityRoute, _ rhs: GitIdentityRoute) -> Bool {
+        if lhs.normalizedHost != rhs.normalizedHost {
+            return lhs.normalizedHost < rhs.normalizedHost
+        }
+        if lhs.isHostDefault != rhs.isHostDefault {
+            return !lhs.isHostDefault
+        }
+        return lhs.normalizedPathPrefix < rhs.normalizedPathPrefix
+    }
+
+    @discardableResult
+    public func upsertGitRoute(_ rawRoute: GitIdentityRoute) async -> Bool {
+        clearBanners()
+        do {
+            var route = rawRoute
+            route.host = GitIdentityRoute.normalizeHost(route.host)
+            route.pathPrefix = GitIdentityRoute.normalizePathPrefix(route.pathPrefix)
+            try route.validate()
+            guard payload.keys.contains(where: { $0.id == route.keyID }) else {
+                errorBanner = "所选密钥不存在，请重新选择"
+                return false
+            }
+            let normalizedRoute = route
+            let targetRouteKey = normalizedRoute.routeKey
+            try await updateVault { p in
+                if p.gitRoutes.contains(where: { $0.id == normalizedRoute.id }) {
+                    // Remove any other duplicate rule with the same (host, pathPrefix).
+                    p.gitRoutes.removeAll { $0.id != normalizedRoute.id && $0.routeKey == targetRouteKey }
+                    if let currentIdx = p.gitRoutes.firstIndex(where: { $0.id == normalizedRoute.id }) {
+                        p.gitRoutes[currentIdx] = normalizedRoute
+                    } else {
+                        p.gitRoutes.append(normalizedRoute)
+                    }
+                } else if let dupIdx = p.gitRoutes.firstIndex(where: { $0.routeKey == targetRouteKey }) {
+                    var updated = normalizedRoute
+                    updated.id = p.gitRoutes[dupIdx].id
+                    p.gitRoutes[dupIdx] = updated
+                } else {
+                    p.gitRoutes.append(normalizedRoute)
+                }
+            }
+            await syncAgentState()
+            guard errorBanner == nil else { return false }
+            statusBanner = isTakeoverEnabled
+                ? "已保存 Git 路由「\(route.displayPattern)」并同步至 SSH 配置"
+                : "已保存 Git 路由「\(route.displayPattern)」（开启 SSH 接管后立即对本机 git 生效）"
+            return true
+        } catch {
+            errorBanner = error.localizedDescription
+            return false
+        }
+    }
+
+    public func deleteGitRoute(_ routeID: UUID) async {
+        clearBanners()
+        do {
+            try await updateVault { p in
+                p.gitRoutes.removeAll { $0.id == routeID }
+            }
+            await syncAgentState()
+            statusBanner = "已删除 Git 路径路由规则"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
     /// Aggregates remote SSH / Git targets actually signed with `keyID` from the audit log, excluding hosts
     /// already explicitly bound to this key (or dismissed by the user) and deduplicating host aliases against IPs.
     public func recentExternalServices(for keyID: UUID) -> [KeyObservedService] {
         let bound = boundHosts(for: keyID)
-        let boundTokens = Set(bound.flatMap { [$0.alias.lowercased(), $0.hostName.lowercased()] })
+        let routedHosts = gitRoutes(for: keyID).map(\.normalizedHost)
+        let boundTokens = Set(bound.flatMap { [$0.alias.lowercased(), $0.hostName.lowercased()] } + routedHosts)
         let dismissed = Set(payload.keys.first(where: { $0.id == keyID })?.dismissedObservedServices ?? [])
         let hostByAlias = Dictionary(
             payload.hosts.map { ($0.alias.lowercased(), $0) },
@@ -1074,6 +1171,7 @@ public final class AppState {
         try SSHConfigManager.syncManagedConfig(
             keys: payload.keys,
             hosts: payload.hosts,
+            gitRoutes: payload.gitRoutes,
             enableGlobalIdentityAgent: isGlobalAgentEnabled
         )
     }

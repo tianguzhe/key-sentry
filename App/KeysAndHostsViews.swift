@@ -1018,6 +1018,9 @@ private enum HostKind {
 struct HostsWorkspaceView: View {
     @Bindable var appState: AppState
     @State private var showAddHost = false
+    @State private var editingRoute: GitIdentityRoute?
+    @State private var showAddRoute = false
+    @State private var addRoutePrefillHost = "github.com"
     @State private var searchText = ""
 
     private var filteredHosts: [ManagedHost] {
@@ -1032,19 +1035,56 @@ struct HostsWorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             WorkspacePageHeader(title: "SSH 主机", subtitle: hostsSubtitle) {
-                Button { showAddHost = true } label: {
-                    Label("添加主机", systemImage: "plus")
+                HStack(spacing: 10) {
+                    Picker("视图", selection: $appState.selectedHostsTab) {
+                        ForEach(HostsSubTab.allCases) { tab in
+                            Text(tab.title).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 210)
+
+                    if appState.selectedHostsTab == .hosts {
+                        Button { showAddHost = true } label: {
+                            Label("添加主机", systemImage: "plus")
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    } else {
+                        Button {
+                            addRoutePrefillHost = "github.com"
+                            showAddRoute = true
+                        } label: {
+                            Label("添加路径路由", systemImage: "plus")
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                        .disabled(appState.payload.keys.isEmpty)
+                    }
                 }
-                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
             }
 
             Group {
-                if appState.payload.hosts.isEmpty {
+                if appState.selectedHostsTab == .gitRoutes {
+                    GitRoutesWorkspacePane(
+                        appState: appState,
+                        onAddRoute: { host in
+                            addRoutePrefillHost = host
+                            showAddRoute = true
+                        },
+                        onEditRoute: { route in
+                            editingRoute = route
+                        }
+                    )
+                } else if appState.payload.hosts.isEmpty {
                     WorkspaceEmptyState(title: "还没有受管主机",
-                                        detail: "添加常用服务器，或从本机 SSH 配置迁入已有主机。",
+                                        detail: "添加常用服务器，或从本机 SSH 配置迁入已有主机；多账号 Git 仓库可直接切到「Git 路径路由」免别名自动选键。",
                                         icon: "server.rack") {
-                        Button("查看迁移向导") { appState.selectedSection = .migration }
-                            .buttonStyle(WorkspaceButtonStyle())
+                        HStack(spacing: 8) {
+                            Button("配置 Git 路径路由") { appState.selectedHostsTab = .gitRoutes }
+                                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                            Button("查看迁移向导") { appState.selectedSection = .migration }
+                                .buttonStyle(WorkspaceButtonStyle())
+                        }
                     }
                 } else {
                     HSplitView {
@@ -1077,11 +1117,18 @@ struct HostsWorkspaceView: View {
         .sheet(isPresented: $showAddHost) {
             EditHostSheet(appState: appState, existing: nil)
         }
+        .sheet(isPresented: $showAddRoute) {
+            EditGitRouteSheet(appState: appState, existing: nil, defaultHost: addRoutePrefillHost)
+        }
+        .sheet(item: $editingRoute) { route in
+            EditGitRouteSheet(appState: appState, existing: route)
+        }
     }
 
     private var hostsSubtitle: String {
         let gitCount = appState.payload.hosts.count { AppState.isGitServiceHost($0.hostName, user: $0.user) }
-        return "\(appState.payload.hosts.count - gitCount) 台 VPS · \(gitCount) 个 Git 服务"
+        let routeCount = appState.payload.gitRoutes.count
+        return "\(appState.payload.hosts.count - gitCount) 台 VPS · \(gitCount) 个 Git 主机 · \(routeCount) 条 Git 路径路由"
     }
 
     private var hostList: some View {
@@ -1361,6 +1408,424 @@ struct EditHostSheet: View {
     }
 }
 
+// MARK: - Git Path Routing Workspace (Alias-Free Multi-Account SSH)
+
+struct GitRoutesWorkspacePane: View {
+    @Bindable var appState: AppState
+    var onAddRoute: (String) -> Void
+    var onEditRoute: (GitIdentityRoute) -> Void
+
+    @State private var probeInput = ""
+    @State private var deletingRoute: GitIdentityRoute?
+
+    private var groupedHosts: [(host: String, routes: [GitIdentityRoute])] {
+        let grouped = Dictionary(grouping: appState.sortedGitRoutes, by: \.normalizedHost)
+        return grouped.keys.sorted().map { host in
+            (host: host, routes: grouped[host] ?? [])
+        }
+    }
+
+    private var probeResult: (host: String, repoPath: String, route: GitIdentityRoute?, key: ManagedSSHKey?)? {
+        let trimmed = probeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parsed = GitIdentityRoute.parseRuleInput(trimmed, fallbackHost: groupedHosts.first?.host ?? "github.com")
+        let validKeyIDs = Set(appState.payload.keys.map(\.id))
+        let activeRoutes = appState.payload.gitRoutes.filter { validKeyIDs.contains($0.keyID) }
+        let matched = GitIdentityRoute.match(host: parsed.host, repoPath: parsed.pathPrefix, in: activeRoutes)
+        let key = matched.flatMap { r in appState.payload.keys.first(where: { $0.id == r.keyID }) }
+        return (parsed.host, parsed.pathPrefix, matched, key)
+    }
+
+    var body: some View {
+        if appState.payload.gitRoutes.isEmpty {
+            WorkspaceEmptyState(
+                title: "还没有 Git 路径路由",
+                detail: "按仓库路径（例如 github.com/company → 公司密钥、github.com/personal → 个人密钥）自动选键，直接使用原始 git@github.com:org/repo.git，无需再配主机别名。",
+                icon: "point.3.connected.trianglepath.dotted"
+            ) {
+                Button {
+                    onAddRoute("github.com")
+                } label: {
+                    Label("添加第一条 Git 路由", systemImage: "plus")
+                }
+                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .disabled(appState.payload.keys.isEmpty)
+            }
+            .background(Color.ksSurface)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    introBanner
+
+                    if !appState.isTakeoverEnabled {
+                        takeoverNoticeBanner
+                    }
+
+                    routeSimulatorCard
+
+                    ForEach(groupedHosts, id: \.host) { group in
+                        hostRouteCard(host: group.host, routes: group.routes)
+                    }
+                }
+                .padding(22)
+                .frame(maxWidth: 860, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+            .background(Color.ksSurface)
+            .confirmationDialog(
+                "确认删除路由「\(deletingRoute?.displayPattern ?? "")」？",
+                isPresented: Binding(
+                    get: { deletingRoute != nil },
+                    set: { if !$0 { deletingRoute = nil } }
+                )
+            ) {
+                Button("确认删除", role: .destructive) {
+                    if let target = deletingRoute {
+                        deletingRoute = nil
+                        Task { await appState.deleteGitRoute(target.id) }
+                    }
+                }
+            } message: {
+                Text("删除后将重新同步 ~/.ssh/config.d/keysentry.conf，不会删除任何密钥。")
+            }
+        }
+    }
+
+    private var introBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "point.3.connected.trianglepath.dotted")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.ksAccent)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("按仓库路径自动选键（免 SSH 主机别名）")
+                    .font(.ksLabel)
+                    .foregroundStyle(Color.ksInk)
+                Text("KeySentry Agent 在收到 git clone / fetch / push / lfs 的 SSH 认证请求时，自动识别命令行中的目标主机与仓库路径（优先精确仓库 > 组织前缀 > 主机默认），只暴露命中的那一把密钥/证书。")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.ksInset.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var takeoverNoticeBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Color.ksWarning)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("尚未开启无侵入 SSH 接管")
+                    .font(.ksLabel)
+                    .foregroundStyle(Color.ksInk)
+                Text("开启后会自动向 ~/.ssh/config.d/keysentry.conf 写入动态路由主机段，本机 git 即可直接生效。")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+            }
+            Spacer()
+            Button("立即开启接管") {
+                appState.toggleTakeover(true)
+            }
+            .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(Color.ksWarning.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.ksWarning.opacity(0.35)).allowsHitTesting(false) }
+    }
+
+    private var routeSimulatorCard: some View {
+        WorkspaceCard(title: "路由匹配测试", icon: "magnifyingglass") {
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("粘贴任意地址测试，如 git@github.com:org/repo.git 或 github.com/org/repo", text: $probeInput)
+                    .workspaceTextInput()
+
+                if let res = probeResult {
+                    HStack(spacing: 8) {
+                        if let route = res.route, let key = res.key {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(Color.ksSuccess)
+                            Text("命中规则")
+                                .font(.ksDetail)
+                                .foregroundStyle(Color.ksMuted)
+                            Text(route.displayPattern)
+                                .font(.ksMono)
+                                .foregroundStyle(Color.ksInk)
+                            Image(systemName: "arrow.right")
+                                .font(.caption)
+                                .foregroundStyle(Color.ksMuted)
+                            Text("\(key.name)（\(key.algorithm.displayName)）")
+                                .font(.ksLabel)
+                                .foregroundStyle(Color.ksAccent)
+                            if let cert = key.certificate, !cert.isExpired(), !cert.isNotYetValid() {
+                                WorkspacePill(title: "含证书", color: .ksSuccess)
+                            }
+                        } else {
+                            let hostKeyNames = appState.payload.keys.filter { key in
+                                appState.payload.gitRoutes.contains { $0.normalizedHost == res.host && $0.keyID == key.id }
+                            }.map(\.name)
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(Color.ksMuted)
+                            if hostKeyNames.isEmpty {
+                                Text("解析为 \(res.host)\(res.repoPath.isEmpty ? "" : "/\(res.repoPath)")：该主机未配置路由规则，将回退至 Agent 密钥列表。")
+                                    .font(.ksDetail)
+                                    .foregroundStyle(Color.ksMuted)
+                            } else {
+                                Text("解析为 \(res.host)\(res.repoPath.isEmpty ? "" : "/\(res.repoPath)")：未命中具体路径且未设默认键，将仅在该主机关联密钥（\(hostKeyNames.joined(separator: " / "))）中尝试。")
+                                    .font(.ksDetail)
+                                    .foregroundStyle(Color.ksMuted)
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+    }
+
+    private func hostRouteCard(host: String, routes: [GitIdentityRoute]) -> some View {
+        WorkspaceCard(title: host, icon: "chevron.left.forwardslash.chevron.right") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    WorkspacePill(
+                        title: appState.isTakeoverEnabled ? "已接管 Host \(host)" : "待开启接管",
+                        icon: appState.isTakeoverEnabled ? "checkmark.shield" : "pause.circle",
+                        color: appState.isTakeoverEnabled ? .ksSuccess : .ksWarning
+                    )
+                    Text("直接使用 git@\(host):组织/仓库.git")
+                        .font(.ksMono)
+                        .foregroundStyle(Color.ksMuted)
+                    Spacer()
+                    Button {
+                        onAddRoute(host)
+                    } label: {
+                        Label("添加规则", systemImage: "plus")
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .controlSize(.small)
+                }
+
+                VStack(spacing: 6) {
+                    ForEach(routes) { route in
+                        routeRow(route)
+                    }
+                }
+            }
+        }
+    }
+
+    private func routeRow(_ route: GitIdentityRoute) -> some View {
+        let key = appState.payload.keys.first { $0.id == route.keyID }
+        let hasValidCert = key?.certificate.map { !$0.isExpired() && !$0.isNotYetValid() } ?? false
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(route.isHostDefault ? "\(route.normalizedHost)（默认兜底）" : "\(route.normalizedHost)/\(route.normalizedPathPrefix)")
+                        .font(.ksMono.weight(.semibold))
+                        .foregroundStyle(Color.ksInk)
+                    if route.isHostDefault {
+                        WorkspacePill(title: "默认", color: .ksInfo)
+                    } else if route.normalizedPathPrefix.contains("/") {
+                        WorkspacePill(title: "精确路径", color: .ksAccent)
+                    } else {
+                        WorkspacePill(title: "组织/账号", color: .ksAccent)
+                    }
+                }
+                if !route.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(route.notes)
+                        .font(.caption)
+                        .foregroundStyle(Color.ksMuted)
+                }
+            }
+
+            Image(systemName: "arrow.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.ksMuted)
+
+            if let key {
+                Button {
+                    appState.selectedKeyID = key.id
+                    appState.selectedSection = .keys
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color.ksAccent)
+                        Text(key.name)
+                            .font(.ksBody.weight(.medium))
+                            .foregroundStyle(Color.ksInk)
+                        Text(key.algorithm.displayName)
+                            .font(.caption)
+                            .foregroundStyle(Color.ksMuted)
+                        if hasValidCert {
+                            WorkspacePill(title: "证书", color: .ksSuccess)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text("密钥已删除")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksDanger)
+            }
+
+            Spacer(minLength: 6)
+
+            Button("编辑") {
+                onEditRoute(route)
+            }
+            .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+            .controlSize(.small)
+
+            Button {
+                deletingRoute = route
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.ksMuted)
+            }
+            .buttonStyle(.plain)
+            .help("删除路由「\(route.displayPattern)」")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.ksInset.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+struct EditGitRouteSheet: View {
+    @Bindable var appState: AppState
+    let existing: GitIdentityRoute?
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var host: String
+    @State private var pathPrefix: String
+    @State private var selectedKeyID: UUID?
+    @State private var notes: String
+    @State private var localError: String?
+
+    init(
+        appState: AppState,
+        existing: GitIdentityRoute?,
+        defaultHost: String = "github.com",
+        defaultKeyID: UUID? = nil
+    ) {
+        self.appState = appState
+        self.existing = existing
+        if let existing {
+            _host = State(initialValue: existing.host)
+            _pathPrefix = State(initialValue: existing.pathPrefix)
+            _selectedKeyID = State(initialValue: existing.keyID)
+            _notes = State(initialValue: existing.notes)
+        } else {
+            _host = State(initialValue: defaultHost)
+            _pathPrefix = State(initialValue: "")
+            _selectedKeyID = State(initialValue: defaultKeyID ?? appState.payload.keys.first?.id)
+            _notes = State(initialValue: "")
+        }
+    }
+
+    private var previewParsed: (host: String, pathPrefix: String) {
+        let fallback = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return GitIdentityRoute.parseRuleInput(pathPrefix, fallbackHost: fallback)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            WorkspaceSheetHeader(
+                title: existing == nil ? "添加 Git 路径路由" : "编辑 Git 路径路由",
+                icon: "point.3.connected.trianglepath.dotted",
+                detail: "按仓库路径自动切换密钥/证书，免配置 SSH 主机别名"
+            )
+
+            WorkspaceFieldGroup(title: "Git 主机域名") {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("例如 github.com", text: $host)
+                        .workspaceTextInput()
+                    HStack(spacing: 6) {
+                        ForEach(GitHostCatalog.presets.prefix(4)) { preset in
+                            Button(preset.host) {
+                                host = preset.host
+                            }
+                            .buttonStyle(WorkspaceButtonStyle(kind: host.lowercased() == preset.host ? .primary : .quiet))
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+            }
+
+            WorkspaceFieldGroup(title: "组织 / 仓库路径（留空 = 该主机默认密钥）") {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("例如 my-org、my-org/repo，或直接粘贴 git@github.com:org/repo.git", text: $pathPrefix)
+                        .workspaceTextInput()
+                    let p = previewParsed
+                    if !p.host.isEmpty {
+                        Text(p.pathPrefix.isEmpty
+                             ? "将作为 \(p.host) 的默认兜底密钥（未命中其他规则的仓库及 ssh -T）"
+                             : "将匹配：git@\(p.host):\(p.pathPrefix) 及其下所有仓库")
+                            .font(.caption)
+                            .foregroundStyle(Color.ksMuted)
+                    }
+                }
+            }
+
+            WorkspaceFieldGroup(title: "使用的密钥 / 证书") {
+                Picker("密钥", selection: $selectedKeyID) {
+                    ForEach(appState.payload.keys) { key in
+                        let hasCert = key.certificate.map { !$0.isExpired() && !$0.isNotYetValid() } ?? false
+                        Text("\(key.name)（\(key.algorithm.displayName)\(hasCert ? " · 含证书" : "")）")
+                            .tag(UUID?.some(key.id))
+                    }
+                }
+                .labelsHidden()
+            }
+
+            WorkspaceFieldGroup(title: "备注（可选）") {
+                TextField("例如 公司组织、开源个人号", text: $notes)
+                    .workspaceTextInput()
+            }
+
+            if let localError {
+                Text(localError).font(.ksDetail).foregroundStyle(Color.ksDanger)
+            }
+
+            WorkspaceSheetFooter {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                Button("保存") {
+                    guard let keyID = selectedKeyID else {
+                        localError = "请先选择一把密钥"
+                        return
+                    }
+                    let parsed = previewParsed
+                    var route = existing ?? GitIdentityRoute(host: parsed.host, pathPrefix: parsed.pathPrefix, keyID: keyID)
+                    route.host = parsed.host
+                    route.pathPrefix = parsed.pathPrefix
+                    route.keyID = keyID
+                    route.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                    do {
+                        try route.validate()
+                    } catch {
+                        localError = error.localizedDescription
+                        return
+                    }
+                    dismiss()
+                    Task { await appState.upsertGitRoute(route) }
+                }
+                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .disabled(selectedKeyID == nil || previewParsed.host.isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 490)
+        .background(Color.ksSurface)
+    }
+}
+
 // MARK: - Reverse Key -> Bound Hosts & Services Section
 
 struct KeyBoundServicesSection: View {
@@ -1373,9 +1838,15 @@ struct KeyBoundServicesSection: View {
     }
 
     @State private var hostSheetRequest: HostSheetRequest?
+    @State private var showAddGitRoute = false
+    @State private var editingGitRoute: GitIdentityRoute?
 
     private var boundHosts: [ManagedHost] {
         appState.boundHosts(for: key.id)
+    }
+
+    private var boundGitRoutes: [GitIdentityRoute] {
+        appState.gitRoutes(for: key.id)
     }
 
     private var otherHosts: [ManagedHost] {
@@ -1389,14 +1860,17 @@ struct KeyBoundServicesSection: View {
     }
 
     var body: some View {
-        WorkspaceSection(title: "已绑定的主机与 SSH 服务") {
+        WorkspaceSection(title: "已绑定的主机与 Git 路径路由") {
             VStack(alignment: .leading, spacing: 10) {
-                if boundHosts.isEmpty {
-                    Text("尚未绑定任何受管主机或 Git 服务。")
+                if boundHosts.isEmpty && boundGitRoutes.isEmpty {
+                    Text("尚未绑定任何受管主机或 Git 路径路由。")
                         .font(.ksDetail)
                         .foregroundStyle(Color.ksMuted)
                 } else {
                     VStack(spacing: 6) {
+                        ForEach(boundGitRoutes) { route in
+                            boundGitRouteRow(route)
+                        }
                         ForEach(boundHosts) { host in
                             boundHostRow(host)
                         }
@@ -1404,6 +1878,14 @@ struct KeyBoundServicesSection: View {
                 }
 
                 HStack(spacing: 8) {
+                    Button {
+                        showAddGitRoute = true
+                    } label: {
+                        Label("添加 Git 路径路由…", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .controlSize(.small)
+
                     if !otherHosts.isEmpty {
                         Menu {
                             ForEach(otherHosts) { host in
@@ -1466,6 +1948,68 @@ struct KeyBoundServicesSection: View {
                 EditHostSheet(appState: appState, existing: nil, defaultKeyID: key.id)
             }
         }
+        .sheet(isPresented: $showAddGitRoute) {
+            EditGitRouteSheet(appState: appState, existing: nil, defaultHost: "github.com", defaultKeyID: key.id)
+        }
+        .sheet(item: $editingGitRoute) { route in
+            EditGitRouteSheet(appState: appState, existing: route)
+        }
+    }
+
+    private func boundGitRouteRow(_ route: GitIdentityRoute) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: "point.3.connected.trianglepath.dotted")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color.ksInfo)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(route.displayPattern)
+                        .font(.ksMono.weight(.semibold))
+                        .foregroundStyle(Color.ksInk)
+                    WorkspacePill(title: "Git 路由", color: .ksInfo)
+                }
+                if !route.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(route.notes)
+                        .font(.caption)
+                        .foregroundStyle(Color.ksMuted)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            Button("管理") {
+                appState.selectedHostsTab = .gitRoutes
+                appState.selectedSection = .hosts
+            }
+            .buttonStyle(WorkspaceButtonStyle())
+            .controlSize(.small)
+
+            Button {
+                editingGitRoute = route
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.ksMuted)
+            }
+            .buttonStyle(.plain)
+            .help("编辑路由「\(route.displayPattern)」")
+
+            Button {
+                Task { await appState.deleteGitRoute(route.id) }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.ksMuted)
+            }
+            .buttonStyle(.plain)
+            .help("删除路由「\(route.displayPattern)」")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.ksInset.opacity(0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private func boundHostRow(_ host: ManagedHost) -> some View {

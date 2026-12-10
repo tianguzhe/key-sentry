@@ -356,6 +356,7 @@ public actor VaultStore {
                 guard let kid = h.keyID else { return false }
                 return selectedKeyIDs.contains(kid)
             }
+            exportPayload.gitRoutes = current.gitRoutes.filter { selectedKeyIDs.contains($0.keyID) }
             exportPayload.auditLog = []
             exportPayload.rotationPlans = current.rotationPlans.filter {
                 selectedKeyIDs.contains($0.oldKeyID) && selectedKeyIDs.contains($0.newKeyID)
@@ -410,6 +411,18 @@ public actor VaultStore {
                 addedHosts += 1
             }
         }
+        var existingRouteKeys = Set(current.gitRoutes.map(\.routeKey))
+        for var route in imported.gitRoutes {
+            guard (try? route.validate()) != nil else { continue }
+            if let mapped = keyIDRemap[route.keyID] {
+                route.keyID = mapped
+            } else if !validKeyIDs.contains(route.keyID) {
+                continue
+            }
+            if existingRouteKeys.insert(route.routeKey).inserted {
+                current.gitRoutes.append(route)
+            }
+        }
         current.updatedAt = Date()
         let outEnvelope = try VaultCrypto.sealWithKey(
             payload: current,
@@ -440,6 +453,15 @@ public actor VaultStore {
                 copy.keyID = nil
             }
             return copy
+        }
+        var seenRouteKeys = Set<String>()
+        restored.gitRoutes = restored.gitRoutes.compactMap { route in
+            guard (try? route.validate()) != nil,
+                  validKeyIDs.contains(route.keyID),
+                  seenRouteKeys.insert(route.routeKey).inserted else {
+                return nil
+            }
+            return route
         }
         let validHostIDs = Set(restored.hosts.map(\.id))
         restored.rotationPlans = restored.rotationPlans.compactMap { plan in

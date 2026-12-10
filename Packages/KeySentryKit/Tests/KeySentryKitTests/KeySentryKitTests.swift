@@ -1753,4 +1753,394 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(d3.processChain, ["ssh", "git", "studio"])
         XCTAssertEqual(d3.originApp, "studio")
     }
+
+    func testGitIdentityRouteParsingValidationAndSpecificityMatching() throws {
+        // 1. Input parsing across shorthand, SCP, HTTPS, and ssh:// formats
+        let p1 = GitIdentityRoute.parseRuleInput("acme", fallbackHost: "github.com")
+        XCTAssertEqual(p1.host, "github.com")
+        XCTAssertEqual(p1.pathPrefix, "acme")
+
+        let p2 = GitIdentityRoute.parseRuleInput("github.com/Acme/App.git", fallbackHost: "gitlab.com")
+        XCTAssertEqual(p2.host, "github.com")
+        XCTAssertEqual(p2.pathPrefix, "acme/app")
+
+        let p3 = GitIdentityRoute.parseRuleInput("git@gitlab.com:Company/Team/Repo.git", fallbackHost: "github.com")
+        XCTAssertEqual(p3.host, "gitlab.com")
+        XCTAssertEqual(p3.pathPrefix, "company/team/repo")
+
+        let p4 = GitIdentityRoute.parseRuleInput("https://github.com/MyOrg/Project.git", fallbackHost: "gitlab.com")
+        XCTAssertEqual(p4.host, "github.com")
+        XCTAssertEqual(p4.pathPrefix, "myorg/project")
+
+        let p5 = GitIdentityRoute.parseRuleInput("ssh://git@github.com:22/OrgX/RepoY.git", fallbackHost: "gitlab.com")
+        XCTAssertEqual(p5.host, "github.com")
+        XCTAssertEqual(p5.pathPrefix, "orgx/repoy")
+
+        let p6 = GitIdentityRoute.parseRuleInput("https://github.com/MyOrg?tab=repositories#top", fallbackHost: "gitlab.com")
+        XCTAssertEqual(p6.host, "github.com")
+        XCTAssertEqual(p6.pathPrefix, "myorg")
+
+        let p7 = GitIdentityRoute.parseRuleInput("https://github.com", fallbackHost: "gitlab.com")
+        XCTAssertEqual(p7.host, "github.com")
+        XCTAssertEqual(p7.pathPrefix, "")
+
+        // 2. Validation rejects ssh_config injection on host and traversal/whitespace on path
+        let badHost = GitIdentityRoute(host: "github.com\nProxyCommand sh", pathPrefix: "acme", keyID: UUID())
+        XCTAssertThrowsError(try badHost.validate())
+
+        let wildcardHost = GitIdentityRoute(host: "*.github.com", pathPrefix: "acme", keyID: UUID())
+        XCTAssertThrowsError(try wildcardHost.validate())
+
+        let traversalPath = GitIdentityRoute(host: "github.com", pathPrefix: "acme/../other", keyID: UUID())
+        XCTAssertThrowsError(try traversalPath.validate())
+
+        let validDefault = GitIdentityRoute(host: "github.com", pathPrefix: "", keyID: UUID())
+        XCTAssertNoThrow(try validDefault.validate())
+
+        // 3. Specificity matching and segment-boundary safety
+        let keyDefault = UUID()
+        let keyOrg = UUID()
+        let keySub = UUID()
+        let keyExact = UUID()
+        let routes = [
+            GitIdentityRoute(host: "github.com", pathPrefix: "", keyID: keyDefault),
+            GitIdentityRoute(host: "github.com", pathPrefix: "acme", keyID: keyOrg),
+            GitIdentityRoute(host: "github.com", pathPrefix: "acme/team", keyID: keySub),
+            GitIdentityRoute(host: "github.com", pathPrefix: "acme/team/secret", keyID: keyExact),
+        ]
+
+        XCTAssertEqual(
+            GitIdentityRoute.match(host: "GitHub.com", repoPath: "'/Acme/Team/Secret.git'", in: routes)?.keyID,
+            keyExact
+        )
+        XCTAssertEqual(
+            GitIdentityRoute.match(host: "github.com", repoPath: "acme/team/other.git", in: routes)?.keyID,
+            keySub
+        )
+        XCTAssertEqual(
+            GitIdentityRoute.match(host: "github.com", repoPath: "acme/web.git", in: routes)?.keyID,
+            keyOrg
+        )
+        // Segment boundary: `acme` must NOT match `acme-corp/web`
+        XCTAssertEqual(
+            GitIdentityRoute.match(host: "github.com", repoPath: "acme-corp/web.git", in: routes)?.keyID,
+            keyDefault
+        )
+        // Empty repoPath (e.g. `ssh -T git@github.com`) falls back to host default
+        XCTAssertEqual(
+            GitIdentityRoute.match(host: "github.com", repoPath: "", in: routes)?.keyID,
+            keyDefault
+        )
+        // Unrelated host returns nil
+        XCTAssertNil(GitIdentityRoute.match(host: "gitlab.com", repoPath: "acme/web.git", in: routes))
+    }
+
+    func testProcessInspectorExtractsGitRepoPathLFSAndExplicitIdentityFlag() {
+        let upload = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "-o", "SendEnv=GIT_PROTOCOL", "git@github.com", "git-upload-pack 'Acme/Web.git'"],
+            parentChain: ["ssh", "git", "zsh"]
+        )
+        XCTAssertEqual(upload.requestKind, .gitFetch)
+        XCTAssertEqual(upload.originalHost, "github.com")
+        XCTAssertEqual(upload.gitRepoPath, "acme/web")
+        XCTAssertFalse(upload.hasExplicitIdentityFlag)
+
+        let sshURLPush = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "ssh://git@github.com:22", "git-receive-pack '/Company/Core.git'"],
+            parentChain: ["ssh", "git"]
+        )
+        XCTAssertEqual(sshURLPush.requestKind, .gitPush)
+        XCTAssertEqual(sshURLPush.originalHost, "github.com")
+        XCTAssertEqual(sshURLPush.requestedPort, 22)
+        XCTAssertEqual(sshURLPush.gitRepoPath, "company/core")
+        XCTAssertFalse(sshURLPush.hasExplicitIdentityFlag)
+
+        let lfs = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "git@github.com", "git-lfs-authenticate", "'Acme/Assets.git'", "download"],
+            parentChain: ["ssh", "git-lfs"]
+        )
+        XCTAssertEqual(lfs.originalHost, "github.com")
+        XCTAssertEqual(lfs.gitRepoPath, "acme/assets")
+        XCTAssertFalse(lfs.hasExplicitIdentityFlag)
+
+        let explicitI = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "-F", "/dev/null", "-T", "-i", "/tmp/k.pub", "--", "git@github.com"],
+            parentChain: ["ssh", "KeySentry"]
+        )
+        XCTAssertTrue(explicitI.hasExplicitIdentityFlag)
+
+        let explicitIdentityNone = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "-o", "IdentityFile=none", "git@github.com", "git-upload-pack 'acme/app.git'"],
+            parentChain: ["ssh", "git"]
+        )
+        XCTAssertFalse(explicitIdentityNone.hasExplicitIdentityFlag)
+
+        // Remote command flags (after destination) must NEVER spoof local `-i` / `-p` ssh options
+        let remoteFlag = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "root@10.0.0.1", "grep", "-i", "pattern", "/var/log/auth.log"],
+            parentChain: ["ssh", "zsh"]
+        )
+        XCTAssertFalse(remoteFlag.hasExplicitIdentityFlag)
+        XCTAssertEqual(remoteFlag.originalHost, "10.0.0.1")
+
+        // git-upload-archive, spaced `git upload-pack`, and flags before repo path
+        let archive = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "git@github.com", "git-upload-archive 'Org/Lib.git'"],
+            parentChain: ["ssh", "git"]
+        )
+        XCTAssertEqual(archive.gitRepoPath, "org/lib")
+
+        let spacedPack = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "git@github.com", "git upload-pack --stateless-rpc 'Org/Spaced.git'"],
+            parentChain: ["ssh", "git"]
+        )
+        XCTAssertEqual(spacedPack.gitRepoPath, "org/spaced")
+    }
+
+    func testAgentCoordinatorDynamicGitPathRoutingAndEnforcement() async throws {
+        let workMat = try OpenSSHKeyCodec.generateEd25519(comment: "work@acme")
+        let personalMat = try OpenSSHKeyCodec.generateEd25519(comment: "me@personal")
+        let specialMat = try OpenSSHKeyCodec.generateEd25519(comment: "special@acme")
+
+        let workKey = ManagedSSHKey(
+            name: "Work",
+            comment: "work@acme",
+            category: .git,
+            algorithm: workMat.algorithm,
+            fingerprintSHA256: workMat.fingerprintSHA256,
+            publicKeyLine: workMat.publicKeyLine,
+            publicKeyBlob: workMat.publicKeyBlob,
+            privateKeyOpenSSH: workMat.normalizedOpenSSHPEM,
+            approvalPolicy: .autoWhileUnlocked
+        )
+        let personalKey = ManagedSSHKey(
+            name: "Personal",
+            comment: "me@personal",
+            category: .git,
+            algorithm: personalMat.algorithm,
+            fingerprintSHA256: personalMat.fingerprintSHA256,
+            publicKeyLine: personalMat.publicKeyLine,
+            publicKeyBlob: personalMat.publicKeyBlob,
+            privateKeyOpenSSH: personalMat.normalizedOpenSSHPEM,
+            approvalPolicy: .autoWhileUnlocked
+        )
+        let specialKey = ManagedSSHKey(
+            name: "Special",
+            comment: "special@acme",
+            category: .git,
+            algorithm: specialMat.algorithm,
+            fingerprintSHA256: specialMat.fingerprintSHA256,
+            publicKeyLine: specialMat.publicKeyLine,
+            publicKeyBlob: specialMat.publicKeyBlob,
+            privateKeyOpenSSH: specialMat.normalizedOpenSSHPEM,
+            approvalPolicy: .autoWhileUnlocked
+        )
+
+        let routes = [
+            GitIdentityRoute(host: "github.com", pathPrefix: "acme", keyID: workKey.id),
+            GitIdentityRoute(host: "github.com", pathPrefix: "acme/secret", keyID: specialKey.id),
+            GitIdentityRoute(host: "github.com", pathPrefix: "", keyID: personalKey.id),
+        ]
+
+        let coordinator = SSHAgentCoordinator()
+        actor AuditBox {
+            var entries: [SigningAuditEntry] = []
+            func append(_ e: SigningAuditEntry) { entries.append(e) }
+            func all() -> [SigningAuditEntry] { entries }
+        }
+        let auditBox = AuditBox()
+        await coordinator.setHandlers(approval: { _ in .approveOnce }, audit: { entry in
+            await auditBox.append(entry)
+        })
+        await coordinator.updateKeys([workKey, personalKey, specialKey], unlocked: true, gitRoutes: routes)
+
+        // 1. Org match -> only WorkKey advertised
+        let acmeCaller = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "git@github.com", "git-upload-pack 'acme/frontend.git'"],
+            parentChain: ["ssh", "git"]
+        )
+        let acmeIDs = await coordinator.advertisedIdentities(for: acmeCaller)
+        XCTAssertEqual(acmeIDs.map(\.blob), [workKey.publicKeyBlob])
+
+        // 2. Exact repo match -> only SpecialKey advertised
+        let secretCaller = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "git@github.com", "git-receive-pack 'acme/secret.git'"],
+            parentChain: ["ssh", "git"]
+        )
+        let secretIDs = await coordinator.advertisedIdentities(for: secretCaller)
+        XCTAssertEqual(secretIDs.map(\.blob), [specialKey.publicKeyBlob])
+
+        // 3. Unmatched org on github.com -> host default PersonalKey advertised
+        let otherCaller = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "git@github.com", "git-upload-pack 'apple/swift.git'"],
+            parentChain: ["ssh", "git"]
+        )
+        let otherIDs = await coordinator.advertisedIdentities(for: otherCaller)
+        XCTAssertEqual(otherIDs.map(\.blob), [personalKey.publicKeyBlob])
+
+        // 4. `ssh -T git@github.com` -> host default PersonalKey advertised
+        let testCaller = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "-T", "git@github.com"],
+            parentChain: ["ssh", "zsh"]
+        )
+        let testIDs = await coordinator.advertisedIdentities(for: testCaller)
+        XCTAssertEqual(testIDs.map(\.blob), [personalKey.publicKeyBlob])
+
+        // 5. Explicit `-i` bypasses dynamic filtering so key connectivity testing works
+        let explicitCaller = ProcessInspector.inspect(
+            argv: ["/usr/bin/ssh", "-F", "/dev/null", "-T", "-i", "/tmp/work.pub", "--", "git@github.com"],
+            parentChain: ["ssh", "KeySentry"]
+        )
+        let explicitIDs = await coordinator.advertisedIdentities(for: explicitCaller)
+        XCTAssertEqual(explicitIDs.count, 3)
+
+        // 6. Generic caller (ssh-add -L) sees all keys
+        let allIDs = await coordinator.advertisedIdentities(for: nil)
+        XCTAssertEqual(allIDs.count, 3)
+
+        // 7. Signing with routed key succeeds & audits route; signing with wrong key for matched path route is refused
+        let okSig = await coordinator.handleSignRequest(
+            keyBlob: workKey.publicKeyBlob,
+            dataToSign: Data("payload".utf8),
+            flags: 0,
+            caller: acmeCaller
+        )
+        XCTAssertNotNil(okSig)
+
+        let wrongSig = await coordinator.handleSignRequest(
+            keyBlob: personalKey.publicKeyBlob,
+            dataToSign: Data("payload".utf8),
+            flags: 0,
+            caller: acmeCaller
+        )
+        XCTAssertNil(wrongSig)
+
+        let entries = await auditBox.all()
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertTrue(entries[0].callerChain.contains("路由：github.com/acme"))
+        XCTAssertEqual(entries[1].decision, .failed)
+
+        // 8. Routed host WITHOUT a default rule must NOT leak unrelated VPS keys on unmatched repos
+        let vpsMat = try OpenSSHKeyCodec.generateEd25519(comment: "vps-only")
+        let vpsKey = ManagedSSHKey(
+            name: "VPS-Only",
+            algorithm: vpsMat.algorithm,
+            fingerprintSHA256: vpsMat.fingerprintSHA256,
+            publicKeyLine: vpsMat.publicKeyLine,
+            publicKeyBlob: vpsMat.publicKeyBlob,
+            privateKeyOpenSSH: vpsMat.normalizedOpenSSHPEM,
+            approvalPolicy: .autoWhileUnlocked
+        )
+        let routesWithoutDefault = [
+            GitIdentityRoute(host: "github.com", pathPrefix: "acme", keyID: workKey.id),
+            GitIdentityRoute(host: "github.com", pathPrefix: "me", keyID: personalKey.id),
+        ]
+        await coordinator.updateKeys([vpsKey, workKey, personalKey], unlocked: true, gitRoutes: routesWithoutDefault)
+        let unmatchedIDs = await coordinator.advertisedIdentities(for: otherCaller)
+        XCTAssertEqual(unmatchedIDs.map(\.blob), [workKey.publicKeyBlob, personalKey.publicKeyBlob])
+        XCTAssertFalse(unmatchedIDs.map(\.blob).contains(vpsKey.publicKeyBlob))
+    }
+
+    func testSSHConfigManagerRendersAliasFreeGitRouteAndOpenSSHResolvesIt() throws {
+        let dir = try makeTempDir("git-route-config")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sshDir = dir.appendingPathComponent("ssh", isDirectory: true)
+        let pubDir = dir.appendingPathComponent("pub", isDirectory: true)
+        let sockURL = dir.appendingPathComponent("agent.sock")
+
+        let workMat = try OpenSSHKeyCodec.generateEd25519(comment: "work")
+        let personalMat = try OpenSSHKeyCodec.generateEd25519(comment: "personal")
+        let workKey = ManagedSSHKey(
+            name: "Work",
+            algorithm: workMat.algorithm,
+            fingerprintSHA256: workMat.fingerprintSHA256,
+            publicKeyLine: workMat.publicKeyLine,
+            publicKeyBlob: workMat.publicKeyBlob,
+            privateKeyOpenSSH: workMat.normalizedOpenSSHPEM
+        )
+        let personalKey = ManagedSSHKey(
+            name: "Personal",
+            algorithm: personalMat.algorithm,
+            fingerprintSHA256: personalMat.fingerprintSHA256,
+            publicKeyLine: personalMat.publicKeyLine,
+            publicKeyBlob: personalMat.publicKeyBlob,
+            privateKeyOpenSSH: personalMat.normalizedOpenSSHPEM
+        )
+
+        // Keep an explicit alias alongside dynamic routes on github.com to verify both coexist cleanly.
+        let legacyAlias = ManagedHost(alias: "github-work", hostName: "github.com", user: "git", port: 22, keyID: workKey.id)
+        let routes = [
+            GitIdentityRoute(host: "github.com", pathPrefix: "acme", keyID: workKey.id),
+            GitIdentityRoute(host: "github.com", pathPrefix: "me", keyID: personalKey.id),
+        ]
+
+        try SSHConfigManager.syncManagedConfig(
+            keys: [workKey, personalKey],
+            hosts: [legacyAlias],
+            gitRoutes: routes,
+            sshDirectory: sshDir,
+            pubDirectory: pubDir,
+            agentSocketURL: sockURL
+        )
+
+        let mainConfig = sshDir.appendingPathComponent("config")
+        let ghResolved = try ProcessRunner.run("/usr/bin/ssh", arguments: ["-G", "-F", mainConfig.path, "git@github.com"], timeout: 10)
+        XCTAssertEqual(ghResolved.exitCode, 0)
+        let ghLines = Set(ghResolved.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) })
+        XCTAssertTrue(ghLines.contains("identityagent \(sockURL.path)"))
+        XCTAssertTrue(ghLines.contains("identityfile none"))
+        XCTAssertTrue(ghLines.contains("identitiesonly no"))
+        XCTAssertTrue(ghLines.contains("controlmaster false"))
+
+        // Explicit alias still pins Work key directly
+        let aliasResolved = try ProcessRunner.run("/usr/bin/ssh", arguments: ["-G", "-F", mainConfig.path, "github-work"], timeout: 10)
+        XCTAssertEqual(aliasResolved.exitCode, 0)
+        let aliasLines = Set(aliasResolved.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) })
+        XCTAssertTrue(aliasLines.contains("identitiesonly yes"))
+        XCTAssertTrue(aliasLines.contains("identityfile \(pubDir.appendingPathComponent("\(workKey.id.uuidString).pub").path)"))
+
+        // Injection in route host must be refused before touching disk
+        let badRoute = GitIdentityRoute(host: "github.com\nLocalCommand id", pathPrefix: "acme", keyID: workKey.id)
+        XCTAssertThrowsError(try SSHConfigManager.syncManagedConfig(
+            keys: [workKey],
+            hosts: [],
+            gitRoutes: [badRoute],
+            sshDirectory: sshDir,
+            pubDirectory: pubDir,
+            agentSocketURL: sockURL
+        ))
+    }
+
+    func testVaultBundlePreservesAndSanitizesGitRoutes() async throws {
+        let dir = try makeTempDir("git-route-bundle")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let storeA = VaultStore(vaultURL: dir.appendingPathComponent("a.ks"), kdfParameters: .fastForTests)
+        _ = try await storeA.createNew(masterPassword: "pw-a")
+        let mat = try OpenSSHKeyCodec.generateEd25519(comment: "route-key")
+        let key = ManagedSSHKey(
+            name: "RouteKey",
+            algorithm: mat.algorithm,
+            fingerprintSHA256: mat.fingerprintSHA256,
+            publicKeyLine: mat.publicKeyLine,
+            publicKeyBlob: mat.publicKeyBlob,
+            privateKeyOpenSSH: mat.normalizedOpenSSHPEM
+        )
+        let route = GitIdentityRoute(host: "github.com", pathPrefix: "acme", keyID: key.id, notes: "Acme Org")
+        _ = try await storeA.update { p in
+            p.keys.append(key)
+            p.gitRoutes.append(route)
+        }
+
+        let bundleURL = dir.appendingPathComponent("export.keysentry")
+        try await storeA.exportEncryptedBundle(to: bundleURL, exportPassword: "exp", selectedKeyIDs: [key.id])
+
+        let storeB = VaultStore(vaultURL: dir.appendingPathComponent("b.ks"), kdfParameters: .fastForTests)
+        let (restored, _) = try await storeB.restoreNewVault(from: bundleURL, exportPassword: "exp", newMasterPassword: "pw-b")
+        XCTAssertEqual(restored.gitRoutes.count, 1)
+        XCTAssertEqual(restored.gitRoutes[0].host, "github.com")
+        XCTAssertEqual(restored.gitRoutes[0].pathPrefix, "acme")
+        XCTAssertEqual(restored.gitRoutes[0].keyID, key.id)
+    }
 }

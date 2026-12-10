@@ -68,6 +68,7 @@ public actor SSHAgentCoordinator {
     }
 
     private var keys: [ManagedSSHKey] = []
+    private var gitRoutes: [GitIdentityRoute] = []
     private var isUnlocked: Bool = false
     private var approvalCache: [CacheKey: Date] = [:]
     /// Prompts currently on screen per cache key; parallel requests for the same scope wait for the first answer
@@ -87,8 +88,13 @@ public actor SSHAgentCoordinator {
         self.auditHandler = audit
     }
 
-    public func updateKeys(_ keys: [ManagedSSHKey], unlocked: Bool) {
+    public func updateKeys(
+        _ keys: [ManagedSSHKey],
+        unlocked: Bool,
+        gitRoutes: [GitIdentityRoute] = []
+    ) {
         self.keys = unlocked ? keys : []
+        self.gitRoutes = unlocked ? gitRoutes : []
         self.isUnlocked = unlocked
         if !unlocked {
             self.approvalCache.removeAll()
@@ -99,11 +105,47 @@ public actor SSHAgentCoordinator {
         self.approvalCache.removeAll()
     }
 
-    public func advertisedIdentities() -> [(blob: Data, comment: String)] {
+    /// Resolves the dynamic Git identity route matching `caller` (if any).
+    /// Callers that explicitly passed `-i <file>` on the command line bypass dynamic routing so explicit
+    /// key testing (`RemoteSSHTools`) and manual `ssh -i` overrides continue to work as requested.
+    public func matchedGitRoute(for caller: AgentCallerInfo) -> GitIdentityRoute? {
+        guard isUnlocked,
+              !caller.hasExplicitIdentityFlag,
+              !caller.originalHost.isEmpty,
+              !gitRoutes.isEmpty else {
+            return nil
+        }
+        let activeKeyIDs = Set(keys.map(\.id))
+        let activeRoutes = gitRoutes.filter { activeKeyIDs.contains($0.keyID) }
+        return GitIdentityRoute.match(
+            host: caller.originalHost,
+            repoPath: caller.gitRepoPath,
+            in: activeRoutes
+        )
+    }
+
+    public func advertisedIdentities(for caller: AgentCallerInfo? = nil) -> [(blob: Data, comment: String)] {
         guard isUnlocked else { return [] }
+        let candidateKeys: [ManagedSSHKey]
+        if let caller, !caller.hasExplicitIdentityFlag, !caller.originalHost.isEmpty, !gitRoutes.isEmpty {
+            if let route = matchedGitRoute(for: caller),
+               let routedKey = keys.first(where: { $0.id == route.keyID }) {
+                candidateKeys = [routedKey]
+            } else {
+                // If this host has Git path routes configured (without a default fallback), restrict
+                // advertised keys to the unique keys configured for this host so unrelated VPS/other-platform
+                // keys are never leaked to GitHub/GitLab or trigger MaxAuthTries failures.
+                let targetHost = GitIdentityRoute.normalizeHost(caller.originalHost)
+                let hostKeyIDs = Set(gitRoutes.filter { $0.normalizedHost == targetHost }.map(\.keyID))
+                let hostKeys = keys.filter { hostKeyIDs.contains($0.id) }
+                candidateKeys = hostKeys.isEmpty ? keys : hostKeys
+            }
+        } else {
+            candidateKeys = keys
+        }
         let now = Date()
         var list: [(Data, String)] = []
-        for key in keys {
+        for key in candidateKeys {
             if let cert = key.certificate, !cert.isExpired(at: now), !cert.isNotYetValid(at: now) {
                 list.append((cert.rawCertBlob, "\(key.name) (cert)"))
             }
@@ -188,6 +230,22 @@ public actor SSHAgentCoordinator {
         }
         enrichedCaller.isForwarded = bindings.contains(where: \.isForwarding)
 
+        // Annotate matched Git route for approval UI & audit log, and enforce specific path routes
+        // so a client cannot bypass advertised identity filtering to sign with a different org's key.
+        if !enrichedCaller.isForwarded, let route = matchedGitRoute(for: enrichedCaller) {
+            enrichedCaller.matchedGitRoute = route.displayPattern
+            if !route.isHostDefault && matched.id != route.keyID {
+                await emitAudit(
+                    keyID: matched.id,
+                    keyName: matched.name,
+                    fingerprint: matched.fingerprintSHA256,
+                    caller: enrichedCaller,
+                    decision: .failed
+                )
+                return nil
+            }
+        }
+
         let destination = enrichedCaller.boundHostKeyFingerprint.isEmpty
             ? enrichedCaller.targetHost
             : enrichedCaller.boundHostKeyFingerprint
@@ -252,9 +310,16 @@ public actor SSHAgentCoordinator {
             }
         }
 
-        // The vault may have been locked or the key deleted while the prompt was open.
+        // The vault may have been locked, the key deleted, or its Git path route changed while the prompt was open.
         guard isUnlocked, let signingKey = keys.first(where: { $0.id == matched.id }) else {
             await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedLocked)
+            return nil
+        }
+        if !enrichedCaller.isForwarded,
+           let postPromptRoute = matchedGitRoute(for: enrichedCaller),
+           !postPromptRoute.isHostDefault,
+           postPromptRoute.keyID != signingKey.id {
+            await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .failed)
             return nil
         }
 
@@ -347,6 +412,7 @@ public actor SSHAgentCoordinator {
             caller.intentSummary,
             caller.targetHost.isEmpty ? nil : caller.targetHost,
             caller.targetDetail.isEmpty ? nil : caller.targetDetail,
+            caller.matchedGitRoute.map { "路由：\($0)" },
             caller.boundHostKeyFingerprint.isEmpty ? nil : "主机密钥 \(caller.boundHostKeyFingerprint)",
             caller.chainDescription,
         ].compactMap { $0 }.joined(separator: " · ")
@@ -581,7 +647,7 @@ public final class SSHAgentServer: @unchecked Sendable {
 
             switch msgType {
             case msgRequestIdentities:
-                let identities = runBlocking { await coordinator.advertisedIdentities() }
+                let identities = runBlocking { await coordinator.advertisedIdentities(for: caller) }
                 var w = SSHWireWriter()
                 w.writeByte(msgIdentitiesAnswer)
                 w.writeUInt32(UInt32(identities.count))

@@ -1774,6 +1774,9 @@ struct SigningApprovalModal: View {
                     let repo = caller.targetDetail.hasPrefix("仓库：") ? String(caller.targetDetail.dropFirst(3)) : caller.targetDetail
                     summaryField("仓库", value: repo)
                 }
+                if let route = caller.matchedGitRoute, !route.isEmpty {
+                    summaryField("路径路由", value: route, note: "自动选键")
+                }
                 if !caller.targetHost.isEmpty {
                     summaryField("Git 目标", value: caller.targetHost, note: "来自命令行")
                 }

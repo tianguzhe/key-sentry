@@ -122,6 +122,7 @@ public enum SSHConfigManager {
     public static func syncManagedConfig(
         keys: [ManagedSSHKey],
         hosts: [ManagedHost],
+        gitRoutes: [GitIdentityRoute] = [],
         sshDirectory: URL = KeySentryPaths.sshDirectory,
         pubDirectory: URL = KeySentryPaths.publicKeysDirectory,
         agentSocketURL: URL = KeySentryPaths.agentSocketURL,
@@ -129,10 +130,13 @@ public enum SSHConfigManager {
         // (1Password, Secretive, gpg-agent, SSH_AUTH_SOCK) and breaking key auth whenever KeySentry isn't running.
         enableGlobalIdentityAgent: Bool = false
     ) throws {
-        // Defense in depth: hosts are rendered verbatim into ssh_config, so refuse to write anything
-        // if any host could inject directives, even if an upstream entry point forgot to validate.
+        // Defense in depth: hosts and Git route hostnames are rendered verbatim into ssh_config, so refuse
+        // to write anything if any entry could inject directives, even if an upstream entry point forgot to validate.
         for host in hosts {
             try host.validate()
+        }
+        for route in gitRoutes {
+            try route.validate()
         }
 
         let fm = FileManager.default
@@ -188,6 +192,11 @@ public enum SSHConfigManager {
         ]
 
         let socketPath = quoteIfNeeded(agentSocketURL.path)
+        let routedHosts = Set(
+            gitRoutes
+                .filter { pubPathByKeyID[$0.keyID] != nil }
+                .map(\.normalizedHost)
+        )
 
         func appendIdentity(for host: ManagedHost) {
             lines.append("    IdentityAgent \(socketPath)")
@@ -200,6 +209,17 @@ public enum SSHConfigManager {
             }
         }
 
+        // For hosts with dynamic Git path routes, let KeySentry's agent choose the single matching identity
+        // per `git-upload-pack` / `git-receive-pack` repo path, disable default disk keys (`IdentityFile none`),
+        // and disable ControlMaster so different orgs on the same host never reuse a multiplexed SSH session.
+        func appendRoutedGitIdentity() {
+            lines.append("    IdentityAgent \(socketPath)")
+            lines.append("    IdentityFile none")
+            lines.append("    IdentitiesOnly no")
+            lines.append("    ControlMaster no")
+            lines.append("    ControlPath none")
+        }
+
         for host in hosts {
             lines.append("Host \(host.alias)")
             lines.append("    HostName \(host.hostName)")
@@ -207,7 +227,11 @@ public enum SSHConfigManager {
             if host.port != 22 {
                 lines.append("    Port \(host.port)")
             }
-            appendIdentity(for: host)
+            if routedHosts.contains(host.alias.lowercased()) {
+                appendRoutedGitIdentity()
+            } else {
+                appendIdentity(for: host)
+            }
             if host.serverAliveInterval > 0 {
                 lines.append("    ServerAliveInterval \(host.serverAliveInterval)")
                 lines.append("    ServerAliveCountMax \(max(1, host.serverAliveCountMax))")
@@ -223,14 +247,21 @@ public enum SSHConfigManager {
         }
 
         // Git remotes often use the server address directly. Keep address-only blocks limited to
-        // identity routing, and let aliases distinguish multiple accounts or ports on one address.
+        // identity routing, and let aliases or dynamic Git path routes distinguish multiple accounts on one address.
         let aliases = Set(hosts.map { $0.alias.lowercased() })
         let hostsByAddress = Dictionary(grouping: hosts) { $0.hostName.lowercased() }
         for host in hosts {
             let address = host.hostName.lowercased()
-            guard !aliases.contains(address), hostsByAddress[address]?.count == 1 else { continue }
+            guard !aliases.contains(address), !routedHosts.contains(address), hostsByAddress[address]?.count == 1 else { continue }
             lines.append("Host \(host.hostName)")
             appendIdentity(for: host)
+            lines.append("")
+        }
+
+        for routedHost in routedHosts.sorted() where !aliases.contains(routedHost) {
+            lines.append("# Git 路径动态路由（按仓库路径自动选键，免主机别名）")
+            lines.append("Host \(routedHost)")
+            appendRoutedGitIdentity()
             lines.append("")
         }
 
