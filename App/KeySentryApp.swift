@@ -7,15 +7,72 @@ import SwiftUI
 @MainActor
 final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
     var onWillTerminate: (@MainActor () -> Void)?
+    var onReopenMainWindow: (@MainActor () -> Void)?
+    /// Only true when the user clicks "退出 KeySentry" in the Menu Bar (or macOS is shutting down/logging out).
+    var allowExplicitQuit: Bool = false
+    private var powerOffObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Explicitly apply the bundled BrandIcon so macOS Dock never shows a stale LaunchServices placeholder.
+        if let icon = NSImage(named: "BrandIcon") {
+            NSApp.applicationIconImage = icon
+        }
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.allowExplicitQuit = true
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // Closing the main window keeps KeySentry running in the Menu Bar so SSH Agent stays alive.
+        false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if allowExplicitQuit {
+            return .terminateNow
+        }
+        // Hide/close the main window to the Menu Bar instead of killing the background SSH Agent.
+        closeMainWindowsToBackground()
+        return .terminateCancel
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            onReopenMainWindow?()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         onWillTerminate?()
+    }
+
+    func closeMainWindowsToBackground() {
+        for window in NSApp.windows where !(window is NSPanel) && window.styleMask.contains(.titled) {
+            if window.isVisible {
+                window.close()
+            }
+        }
+    }
+
+    func quitFromMenuBar() {
+        allowExplicitQuit = true
+        onWillTerminate?()
+        NSApp.terminate(nil)
     }
 }
 
 @main
 struct KeySentryApp: App {
     @NSApplicationDelegateAdaptor(KeySentryAppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @State private var appState: AppState
 
     init() {
@@ -29,20 +86,31 @@ struct KeySentryApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("KeySentry", id: "main") {
+        Window("KeySentry", id: "main") {
             RootContainerView(appState: appState)
                 .frame(minWidth: 980, minHeight: 640)
                 .onAppear {
-                    appDelegate.onWillTerminate = { [appState] in
-                        appState.shutdown()
-                    }
+                    wireAppDelegate()
                 }
         }
         .defaultSize(width: 1200, height: 760)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(replacing: .appTermination) {
+                Button("隐藏主窗口到菜单栏") {
+                    appDelegate.closeMainWindowsToBackground()
+                }
+                .keyboardShortcut("q", modifiers: .command)
+            }
+        }
 
         MenuBarExtra {
-            MenuBarContentView(appState: appState)
+            MenuBarContentView(appState: appState, onExplicitQuit: {
+                appDelegate.quitFromMenuBar()
+            })
+            .onAppear {
+                wireAppDelegate()
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(nsImage: KeySentryMenuBarIcon.image(for: menuBarState))
@@ -53,6 +121,16 @@ struct KeySentryApp: App {
             }
         }
         .menuBarExtraStyle(.window)
+    }
+
+    private func wireAppDelegate() {
+        appDelegate.onWillTerminate = { [appState] in
+            appState.shutdown()
+        }
+        appDelegate.onReopenMainWindow = {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     private var menuBarState: KeySentryMenuBarIcon.State {
@@ -267,6 +345,7 @@ struct RootContainerView: View {
 
 struct MenuBarContentView: View {
     @Bindable var appState: AppState
+    var onExplicitQuit: () -> Void
     @Environment(\.openWindow) private var openWindow
 
     @State private var copiedKeyID: UUID?
@@ -350,8 +429,7 @@ struct MenuBarContentView: View {
             WorkspaceSheetFooter {
                 Menu("更多", systemImage: "ellipsis.circle") {
                     Button("退出 KeySentry") {
-                        appState.shutdown()
-                        NSApp.terminate(nil)
+                        onExplicitQuit()
                     }
                 }
                 .labelStyle(.iconOnly)

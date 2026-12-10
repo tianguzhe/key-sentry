@@ -17,10 +17,10 @@ struct VaultGateView: View {
             ScrollView {
                 VStack(spacing: 24) {
                     VStack(spacing: 10) {
-                        Image(nsImage: NSApp.applicationIconImage)
+                        Image("BrandIcon")
                             .resizable()
                             .interpolation(.high)
-                            .frame(width: 56, height: 56)
+                            .frame(width: 64, height: 64)
                             .accessibilityHidden(true)
                         Text("KeySentry")
                             .font(.ksHeading)
