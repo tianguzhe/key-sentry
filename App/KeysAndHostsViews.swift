@@ -1323,31 +1323,16 @@ struct KeyBoundServicesSection: View {
         }
         .sheet(item: $hostSheetRequest) { req in
             if let svc = req.service {
-                let suggestedAlias = Self.suggestedAlias(for: svc)
                 EditHostSheet(
                     appState: appState,
                     existing: nil,
                     defaultKeyID: key.id,
-                    prefill: (alias: suggestedAlias, hostName: svc.host, user: svc.user, port: svc.port)
+                    prefill: (alias: GitHostCatalog.suggestedAlias(forHost: svc.host), hostName: svc.host, user: svc.user, port: svc.port)
                 )
             } else {
                 EditHostSheet(appState: appState, existing: nil, defaultKeyID: key.id)
             }
         }
-    }
-
-    private static func suggestedAlias(for svc: KeyObservedService) -> String {
-        let lower = svc.host.lowercased()
-        if lower == "github.com" { return "github" }
-        if lower == "gitlab.com" { return "gitlab" }
-        if lower == "codeup.aliyun.com" { return "codeup" }
-        if lower == "gitee.com" { return "gitee" }
-        if lower == "bitbucket.org" { return "bitbucket" }
-        let cleaned = lower
-            .replacingOccurrences(of: ".com", with: "")
-            .replacingOccurrences(of: ".", with: "_")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
-        return cleaned.isEmpty ? "host" : cleaned
     }
 
     private func boundHostRow(_ host: ManagedHost) -> some View {
@@ -1673,14 +1658,7 @@ struct AddRotationTargetSheet: View {
     @State private var testHost = ""
     @State private var testUser = "git"
     @State private var testPort = "22"
-
-    private let gitPresets: [(label: String, host: String)] = [
-        ("GitHub (github.com)", "github.com"),
-        ("阿里云效 Codeup (codeup.aliyun.com)", "codeup.aliyun.com"),
-        ("GitLab (gitlab.com)", "gitlab.com"),
-        ("Gitee (gitee.com)", "gitee.com"),
-        ("Bitbucket (bitbucket.org)", "bitbucket.org"),
-    ]
+    @State private var localError: String?
 
     private var availableHosts: [ManagedHost] {
         let existingHostIDs = Set(plan.targets.compactMap(\.hostID))
@@ -1733,13 +1711,14 @@ struct AddRotationTargetSheet: View {
                     .foregroundStyle(Color.ksMuted)
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
-                        ForEach(gitPresets, id: \.host) { preset in
+                        ForEach(GitHostCatalog.presets) { preset in
                             Button(preset.host) {
                                 kind = .gitService
                                 label = preset.label
                                 testHost = preset.host
                                 testUser = "git"
                                 testPort = "22"
+                                localError = nil
                             }
                             .buttonStyle(WorkspaceButtonStyle())
                             .controlSize(.small)
@@ -1781,6 +1760,12 @@ struct AddRotationTargetSheet: View {
                 }
             }
 
+            if let localError {
+                Text(localError)
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksDanger)
+            }
+
             WorkspaceSheetFooter {
                 Spacer()
                 Button("取消") { dismiss() }
@@ -1790,13 +1775,28 @@ struct AddRotationTargetSheet: View {
                     let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanHost = testHost.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanUser = testUser.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let portNum = Int(testPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22
+                    let portTrimmed = testPort.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var portNum = 22
+                    if kind != .other && !cleanHost.isEmpty {
+                        guard let parsedPort = Int(portTrimmed), (1...65535).contains(parsedPort) else {
+                            localError = "端口必须是 1–65535 的数字"
+                            return
+                        }
+                        portNum = parsedPort
+                        let effectiveUser = cleanUser.isEmpty ? (kind == .gitService ? "git" : "root") : cleanUser
+                        do {
+                            try ManagedHost(alias: "target", hostName: cleanHost, user: effectiveUser, port: portNum).validate()
+                        } catch {
+                            localError = error.localizedDescription
+                            return
+                        }
+                    }
                     let target = RotationTarget(
                         label: cleanLabel.isEmpty ? cleanHost : cleanLabel,
                         kind: kind,
                         testHost: kind == .other || cleanHost.isEmpty ? nil : cleanHost,
                         testUser: kind == .other || cleanUser.isEmpty ? nil : cleanUser,
-                        testPort: (1...65535).contains(portNum) ? portNum : 22
+                        testPort: portNum
                     )
                     dismiss()
                     Task { await appState.addRotationTarget(planID: plan.id, target: target) }

@@ -652,3 +652,66 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 }
+
+/// Shared catalog of well-known Git SSH hosting providers used across host discovery, reverse lookup,
+/// and rotation progress suggestions.
+public enum GitHostCatalog {
+    public struct Preset: Sendable, Equatable, Identifiable {
+        public var id: String { host }
+        public let alias: String
+        public let label: String
+        public let host: String
+        public let keywords: [String]
+
+        public init(alias: String, label: String, host: String, keywords: [String]) {
+            self.alias = alias
+            self.label = label
+            self.host = host
+            self.keywords = keywords
+        }
+    }
+
+    public static let presets: [Preset] = [
+        Preset(alias: "github", label: "GitHub (github.com)", host: "github.com", keywords: ["github", "gh_", "gh-"]),
+        Preset(alias: "codeup", label: "阿里云效 Codeup (codeup.aliyun.com)", host: "codeup.aliyun.com", keywords: ["codeup", "aliyun"]),
+        Preset(alias: "gitlab", label: "GitLab (gitlab.com)", host: "gitlab.com", keywords: ["gitlab"]),
+        Preset(alias: "gitee", label: "Gitee (gitee.com)", host: "gitee.com", keywords: ["gitee"]),
+        Preset(alias: "bitbucket", label: "Bitbucket (bitbucket.org)", host: "bitbucket.org", keywords: ["bitbucket"]),
+        Preset(alias: "codeberg", label: "Codeberg (codeberg.org)", host: "codeberg.org", keywords: ["codeberg"]),
+    ]
+
+    public static func isGitService(host: String, user: String = "") -> Bool {
+        let lower = host.lowercased()
+        return user.lowercased() == "git"
+            || lower.contains("github.com")
+            || lower.contains("gitlab.")
+            || lower.contains("gitee.com")
+            || lower.contains("bitbucket.org")
+            || lower.contains("codeberg.org")
+            || lower.contains("codeup.aliyun.com")
+            || lower.contains("coding.net")
+            || lower.contains("gitcode.")
+            || lower.contains("git.code.tencent.com")
+            || lower.contains("dev.azure.com")
+            || lower.hasPrefix("git.")
+    }
+
+    public static func inferredPresets(matching text: String) -> [Preset] {
+        let lower = text.lowercased()
+        return presets.filter { preset in
+            preset.keywords.contains { lower.contains($0) }
+        }
+    }
+
+    public static func suggestedAlias(forHost host: String) -> String {
+        let lower = host.lowercased()
+        if let preset = presets.first(where: { $0.host == lower }) {
+            return preset.alias
+        }
+        let cleaned = lower
+            .replacingOccurrences(of: ".com", with: "")
+            .replacingOccurrences(of: ".", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
+        return cleaned.isEmpty ? "host" : cleaned
+    }
+}

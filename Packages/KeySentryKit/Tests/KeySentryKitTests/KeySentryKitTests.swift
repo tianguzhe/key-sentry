@@ -1645,5 +1645,53 @@ final class KeySentryKitTests: XCTestCase {
             targetHost: nil
         )
         XCTAssertEqual(legacyEntry.resolvedTargetHost, "git@codeup.aliyun.com")
+
+        // 4. Shared GitHostCatalog inference and alias generation.
+        XCTAssertTrue(GitHostCatalog.isGitService(host: "github.com"))
+        XCTAssertTrue(GitHostCatalog.isGitService(host: "codeup.aliyun.com"))
+        XCTAssertTrue(GitHostCatalog.isGitService(host: "10.0.0.1", user: "git"))
+        XCTAssertFalse(GitHostCatalog.isGitService(host: "198.84.116.41", user: "root"))
+        XCTAssertEqual(GitHostCatalog.suggestedAlias(forHost: "github.com"), "github")
+        XCTAssertEqual(GitHostCatalog.suggestedAlias(forHost: "codeup.aliyun.com"), "codeup")
+        XCTAssertEqual(GitHostCatalog.inferredPresets(matching: "gh_tianguzhe").map(\.host), ["github.com"])
+        XCTAssertEqual(GitHostCatalog.inferredPresets(matching: "codeup_rongyi").map(\.host), ["codeup.aliyun.com"])
+    }
+
+    func testPartialBundleExportAndRestoreSanitizeRotationPlans() async throws {
+        let dir = try makeTempDir("rotation-export")
+        let vaultURL = dir.appendingPathComponent("vault.ks")
+        let store = VaultStore(vaultURL: vaultURL, kdfParameters: .fastForTests)
+        _ = try await store.createNew(masterPassword: "Master#Pass2026")
+
+        let k1 = try OpenSSHKeyCodec.generateECDSAP384(comment: "k1")
+        let k2 = try OpenSSHKeyCodec.generateECDSAP384(comment: "k2")
+        let k3 = try OpenSSHKeyCodec.generateECDSAP384(comment: "k3")
+        let mk1 = ManagedSSHKey(name: "K1", algorithm: k1.algorithm, fingerprintSHA256: k1.fingerprintSHA256, publicKeyLine: k1.publicKeyLine, publicKeyBlob: k1.publicKeyBlob, privateKeyOpenSSH: k1.normalizedOpenSSHPEM)
+        let mk2 = ManagedSSHKey(name: "K2", algorithm: k2.algorithm, fingerprintSHA256: k2.fingerprintSHA256, publicKeyLine: k2.publicKeyLine, publicKeyBlob: k2.publicKeyBlob, privateKeyOpenSSH: k2.normalizedOpenSSHPEM)
+        let mk3 = ManagedSSHKey(name: "K3", algorithm: k3.algorithm, fingerprintSHA256: k3.fingerprintSHA256, publicKeyLine: k3.publicKeyLine, publicKeyBlob: k3.publicKeyBlob, privateKeyOpenSSH: k3.normalizedOpenSSHPEM)
+        let planIncluded = KeyRotationPlan(oldKeyID: mk1.id, newKeyID: mk2.id)
+        let planExcluded = KeyRotationPlan(oldKeyID: mk1.id, newKeyID: mk3.id)
+
+        _ = try await store.update { p in
+            p.keys = [mk1, mk2, mk3]
+            p.rotationPlans = [planIncluded, planExcluded]
+        }
+
+        let partialBundle = dir.appendingPathComponent("partial.keysentry")
+        try await store.exportEncryptedBundle(
+            to: partialBundle,
+            exportPassword: "Export#Pass2026",
+            selectedKeyIDs: [mk1.id, mk2.id]
+        )
+
+        let restoredStore = VaultStore(vaultURL: dir.appendingPathComponent("restored.ks"), kdfParameters: .fastForTests)
+        let (restored, _) = try await restoredStore.restoreNewVault(
+            from: partialBundle,
+            exportPassword: "Export#Pass2026",
+            newMasterPassword: "NewMaster#2026"
+        )
+        XCTAssertEqual(restored.keys.count, 2)
+        XCTAssertEqual(restored.rotationPlans.count, 1)
+        XCTAssertEqual(restored.rotationPlans[0].id, planIncluded.id)
     }
 }

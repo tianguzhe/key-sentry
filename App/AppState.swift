@@ -701,9 +701,13 @@ public final class AppState {
         guard let plan = payload.rotationPlans.first(where: { $0.id == planID }),
               let target = plan.targets.first(where: { $0.id == targetID }),
               let newKey = payload.keys.first(where: { $0.id == plan.newKeyID }),
-              let host = target.testHost, !host.isEmpty else { return nil }
-        let user = (target.testUser?.isEmpty == false) ? target.testUser! : (target.kind == .gitService ? "git" : "root")
+              let rawHost = target.testHost else { return nil }
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = (target.testUser?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? target.testUser!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : (target.kind == .gitService ? "git" : "root")
         do {
+            try ManagedHost(alias: "verify", hostName: host, user: user, port: target.testPort).validate()
             let result = try await RemoteSSHTools.testKeyAuthentication(
                 key: newKey,
                 user: user,
@@ -774,24 +778,16 @@ public final class AppState {
         }
 
         // 2. Smart Git hosting inference from key name / comment / tags (e.g. `gh_tianguzhe` -> github.com).
-        let hintText = "\(oldKey.name) \(oldKey.comment) \(oldKey.tags.joined(separator: " ")) \(oldKey.notes)".lowercased()
-        let gitHints: [(keywords: [String], label: String, host: String)] = [
-            (["github", "gh_", "gh-"], "GitHub (github.com)", "github.com"),
-            (["codeup", "aliyun"], "阿里云效 Codeup (codeup.aliyun.com)", "codeup.aliyun.com"),
-            (["gitlab"], "GitLab (gitlab.com)", "gitlab.com"),
-            (["gitee"], "Gitee (gitee.com)", "gitee.com"),
-            (["bitbucket"], "Bitbucket (bitbucket.org)", "bitbucket.org"),
-            (["codeberg"], "Codeberg (codeberg.org)", "codeberg.org"),
-        ]
+        let hintText = "\(oldKey.name) \(oldKey.comment) \(oldKey.tags.joined(separator: " ")) \(oldKey.notes)"
         var addedGit = false
-        for hint in gitHints where hint.keywords.contains(where: { hintText.contains($0) }) {
-            let dedup = recordKey(host: hint.host, port: 22)
+        for preset in GitHostCatalog.inferredPresets(matching: hintText) {
+            let dedup = recordKey(host: preset.host, port: 22)
             guard !seenHostPort.contains(dedup) else { continue }
             seenHostPort.insert(dedup)
             targets.append(RotationTarget(
-                label: hint.label,
+                label: preset.label,
                 kind: .gitService,
-                testHost: hint.host,
+                testHost: preset.host,
                 testUser: "git",
                 testPort: 22
             ))
@@ -942,19 +938,7 @@ public final class AppState {
     }
 
     public static func isGitServiceHost(_ host: String, user: String = "") -> Bool {
-        let lower = host.lowercased()
-        return user.lowercased() == "git"
-            || lower.contains("github.com")
-            || lower.contains("gitlab.")
-            || lower.contains("gitee.com")
-            || lower.contains("bitbucket.org")
-            || lower.contains("codeberg.org")
-            || lower.contains("codeup.aliyun.com")
-            || lower.contains("coding.net")
-            || lower.contains("gitcode.")
-            || lower.contains("git.code.tencent.com")
-            || lower.contains("dev.azure.com")
-            || lower.hasPrefix("git.")
+        GitHostCatalog.isGitService(host: host, user: user)
     }
 
     private static func parseObservedTarget(_ raw: String) -> (user: String, host: String, port: Int)? {
@@ -1049,7 +1033,14 @@ public final class AppState {
     public func deleteHost(_ hostID: UUID) async {
         clearBanners()
         do {
-            try await updateVault { $0.hosts.removeAll { $0.id == hostID } }
+            try await updateVault { p in
+                p.hosts.removeAll { $0.id == hostID }
+                for pi in p.rotationPlans.indices {
+                    for ti in p.rotationPlans[pi].targets.indices where p.rotationPlans[pi].targets[ti].hostID == hostID {
+                        p.rotationPlans[pi].targets[ti].hostID = nil
+                    }
+                }
+            }
             if selectedHostID == hostID { selectedHostID = payload.hosts.first?.id }
             await syncAgentState()
         } catch {

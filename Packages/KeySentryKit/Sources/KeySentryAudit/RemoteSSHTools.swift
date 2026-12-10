@@ -113,17 +113,7 @@ public enum RemoteSSHTools {
                   !cleanHost.contains("*"),
                   !cleanHost.contains("?") else { return }
             let lower = cleanHost.lowercased()
-            let isGit = lower.contains("github.com")
-                || lower.contains("gitlab.")
-                || lower.contains("gitee.com")
-                || lower.contains("bitbucket.org")
-                || lower.contains("codeberg.org")
-                || lower.contains("codeup.aliyun.com")
-                || lower.contains("coding.net")
-                || lower.contains("gitcode.")
-                || lower.contains("git.code.tencent.com")
-                || lower.contains("dev.azure.com")
-                || lower.hasPrefix("git.")
+            let isGit = GitHostCatalog.isGitService(host: cleanHost)
             let user = isGit ? "git" : (userHintByHost[lower] ?? "root")
             let dedupKey = "\(lower):\(port)"
             guard !seen.contains(dedupKey) else { return }

@@ -357,6 +357,9 @@ public actor VaultStore {
                 return selectedKeyIDs.contains(kid)
             }
             exportPayload.auditLog = []
+            exportPayload.rotationPlans = current.rotationPlans.filter {
+                selectedKeyIDs.contains($0.oldKeyID) && selectedKeyIDs.contains($0.newKeyID)
+            }
         }
         let envelope = try VaultCrypto.seal(
             payload: exportPayload,
@@ -435,6 +438,21 @@ public actor VaultStore {
             var copy = host
             if let kid = copy.keyID, !validKeyIDs.contains(kid) {
                 copy.keyID = nil
+            }
+            return copy
+        }
+        let validHostIDs = Set(restored.hosts.map(\.id))
+        restored.rotationPlans = restored.rotationPlans.compactMap { plan in
+            guard validKeyIDs.contains(plan.oldKeyID), validKeyIDs.contains(plan.newKeyID) else {
+                return nil
+            }
+            var copy = plan
+            copy.targets = plan.targets.map { t in
+                var tc = t
+                if let hid = tc.hostID, !validHostIDs.contains(hid) {
+                    tc.hostID = nil
+                }
+                return tc
             }
             return copy
         }

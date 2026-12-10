@@ -95,7 +95,6 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
 
     func quitFromMenuBar() {
         allowExplicitQuit = true
-        onWillTerminate?()
         NSApp.terminate(nil)
     }
 
@@ -201,7 +200,7 @@ struct KeySentryApp: App {
 
 /// Crisp macOS template menu bar icon echoing KeySentry's SSH terminal (`>_`) + key silhouette.
 enum KeySentryMenuBarIcon {
-    enum State {
+    enum State: Hashable {
         case unlocked
         case locked
         case pendingApproval
@@ -209,7 +208,13 @@ enum KeySentryMenuBarIcon {
     }
 
     @MainActor
+    private static var cache: [State: NSImage] = [:]
+
+    @MainActor
     static func image(for state: State) -> NSImage {
+        if let cached = cache[state] {
+            return cached
+        }
         let size = NSSize(width: 18, height: 18)
         let img = NSImage(size: size, flipped: true) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
@@ -294,6 +299,7 @@ enum KeySentryMenuBarIcon {
             return true
         }
         img.isTemplate = true
+        cache[state] = img
         return img
     }
 }
@@ -398,7 +404,9 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         // Keep the top edge pinned below the menu bar when "请求详情" expands/collapses.
         guard let panel, let topY = pinnedTopY else { return }
         var frame = panel.frame
-        let desiredOriginY = topY - frame.height
+        let visible = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        let minY = (visible?.minY ?? 0) + 12
+        let desiredOriginY = max(minY, topY - frame.height)
         if abs(frame.origin.y - desiredOriginY) > 0.5 {
             frame.origin.y = desiredOriginY
             panel.setFrame(frame, display: true)
