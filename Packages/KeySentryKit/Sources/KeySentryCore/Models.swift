@@ -436,6 +436,85 @@ public enum SigningDecision: String, Codable, Sendable {
         case .failed: return "签名失败"
         }
     }
+
+    public var shortLabel: String {
+        switch self {
+        case .approvedOnce: return "已批准"
+        case .approvedCached: return "缓存放行"
+        case .approvedAuto: return "自动放行"
+        case .deniedByUser: return "已拒绝"
+        case .deniedLocked: return "锁定拦截"
+        case .deniedSessionBinding: return "绑定拦截"
+        case .failed: return "签名失败"
+        }
+    }
+}
+
+public enum SigningAuditActionKind: String, Sendable, Equatable {
+    case gitPush
+    case gitFetch
+    case gitTest
+    case git
+    case login
+    case remoteCommand
+    case transfer
+    case forwarded
+    case unknown
+
+    public var shortTitle: String {
+        switch self {
+        case .gitPush: return "推送代码"
+        case .gitFetch: return "拉取代码"
+        case .gitTest: return "Git 连通测试"
+        case .git: return "Git 操作"
+        case .login: return "SSH 登录"
+        case .remoteCommand: return "执行命令"
+        case .transfer: return "文件传输"
+        case .forwarded: return "Agent 转发"
+        case .unknown: return "SSH 签名"
+        }
+    }
+
+    public var icon: String {
+        switch self {
+        case .gitPush: return "arrow.up.right"
+        case .gitFetch: return "arrow.down.left"
+        case .gitTest: return "link"
+        case .git: return "point.3.connected.trianglepath.dotted"
+        case .login: return "server.rack"
+        case .remoteCommand: return "terminal"
+        case .transfer: return "arrow.left.arrow.right"
+        case .forwarded: return "exclamationmark.shield"
+        case .unknown: return "key"
+        }
+    }
+}
+
+public struct SigningAuditDetail: Sendable, Equatable {
+    public var actionKind: SigningAuditActionKind
+    public var isForwarded: Bool
+    public var intentSummary: String
+    public var targetHost: String?
+    public var repository: String?
+    public var operationDetail: String?
+    public var hostKeyFingerprint: String?
+    /// Process chain ordered leaf → root (e.g. `["ssh", "git", "Codex", "ChatGPT"]`).
+    public var processChain: [String]
+    public var commandLine: String?
+
+    /// Primary concise target for collapsed log rows (e.g. repo path or `user@host`).
+    public var primaryTarget: String? {
+        if let repository, !repository.isEmpty { return repository }
+        if let targetHost, !targetHost.isEmpty { return targetHost }
+        if let operationDetail, !operationDetail.isEmpty { return operationDetail }
+        return nil
+    }
+
+    /// Root-most caller app in the process chain when distinct from the leaf `ssh` process.
+    public var originApp: String? {
+        guard processChain.count > 1 else { return nil }
+        return processChain.last
+    }
 }
 
 public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
@@ -495,6 +574,123 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
                 return trimmed
             }
         }
+        return nil
+    }
+
+    /// Parses `callerChain`, `targetHost`, and `callerPath` into structured display fields for compact & expanded UI.
+    public var parsedDetail: SigningAuditDetail {
+        let segments = callerChain
+            .components(separatedBy: " · ")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var isForwarded = false
+        var actionKind: SigningAuditActionKind = .unknown
+        var intentSummary = ""
+        var parsedTargetHost = resolvedTargetHost
+        var repository: String?
+        var operationDetail: String?
+        var hostKeyFingerprint: String?
+        var processChain: [String] = []
+
+        for segment in segments {
+            if segment.contains("Agent 转发") {
+                isForwarded = true
+                continue
+            }
+            if segment.hasPrefix("主机密钥 ") {
+                let fp = String(segment.dropFirst("主机密钥 ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fp.isEmpty { hostKeyFingerprint = fp }
+                continue
+            }
+            if segment.contains(" ← ") {
+                processChain = segment
+                    .components(separatedBy: " ← ")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                continue
+            }
+            if segment.hasPrefix("仓库：") || segment.hasPrefix("仓库:") {
+                let prefixLen = segment.hasPrefix("仓库：") ? "仓库：".count : "仓库:".count
+                let repo = String(segment.dropFirst(prefixLen)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !repo.isEmpty { repository = repo }
+                continue
+            }
+            if let detectedKind = Self.detectActionKind(fromIntent: segment) {
+                if actionKind == .unknown {
+                    actionKind = detectedKind
+                }
+                if intentSummary.isEmpty {
+                    intentSummary = segment
+                }
+                continue
+            }
+            if let resolved = parsedTargetHost, segment == resolved {
+                continue
+            }
+            if segment.contains("@"), !segment.contains(" "), !segment.hasPrefix("SHA256:") {
+                if parsedTargetHost == nil { parsedTargetHost = segment }
+                continue
+            }
+            if processChain.isEmpty && segment == callerProcess {
+                processChain = [segment]
+                continue
+            }
+            if operationDetail == nil {
+                operationDetail = segment
+            } else {
+                operationDetail = "\(operationDetail!) · \(segment)"
+            }
+        }
+
+        if processChain.isEmpty && !callerProcess.isEmpty {
+            processChain = [callerProcess]
+        }
+
+        let trimmedCommand = callerPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let commandLine = trimmedCommand.isEmpty ? nil : trimmedCommand
+
+        if actionKind == .unknown {
+            let lowerCmd = (commandLine ?? "").lowercased()
+            if isForwarded {
+                actionKind = .forwarded
+            } else if lowerCmd.contains("git-receive-pack") {
+                actionKind = .gitPush
+            } else if lowerCmd.contains("git-upload-pack") {
+                actionKind = .gitFetch
+            } else if processChain.contains(where: { $0.lowercased() == "git" }) {
+                actionKind = .git
+            } else if parsedTargetHost != nil {
+                actionKind = .login
+            }
+        }
+
+        if intentSummary.isEmpty {
+            intentSummary = actionKind.shortTitle
+        }
+
+        return SigningAuditDetail(
+            actionKind: actionKind,
+            isForwarded: isForwarded,
+            intentSummary: intentSummary,
+            targetHost: parsedTargetHost,
+            repository: repository,
+            operationDetail: operationDetail,
+            hostKeyFingerprint: hostKeyFingerprint,
+            processChain: processChain,
+            commandLine: commandLine
+        )
+    }
+
+    private static func detectActionKind(fromIntent segment: String) -> SigningAuditActionKind? {
+        if segment.contains("推送代码") { return .gitPush }
+        if segment.contains("拉取代码") { return .gitFetch }
+        if segment.contains("文件传输") { return .transfer }
+        if segment.contains("Git SSH 连通测试") { return .gitTest }
+        if segment.contains("Git SSH 操作") { return .git }
+        if segment.contains("连接服务器并执行命令") { return .remoteCommand }
+        if segment.contains("连接服务器") { return .login }
+        if segment.contains("SSH 签名请求") { return .unknown }
         return nil
     }
 }

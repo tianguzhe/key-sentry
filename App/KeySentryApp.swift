@@ -67,6 +67,9 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
             applyBrandIcon()
         }
         onReopenMainWindow?()
+        for window in NSApp.windows where isMainWindow(window) {
+            window.makeKeyAndOrderFront(nil)
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -487,7 +490,18 @@ struct MenuBarContentView: View {
     var onOpenMainWindow: () -> Void
     var onExplicitQuit: () -> Void
 
+    @Environment(\.dismiss) private var dismiss
     @State private var copiedKeyID: UUID?
+
+    private func dismissMenuBarPopover() {
+        dismiss()
+        for window in NSApp.windows where window.isVisible {
+            let className = NSStringFromClass(type(of: window))
+            if className.contains("MenuBarExtra") {
+                window.close()
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -520,6 +534,7 @@ struct MenuBarContentView: View {
                         .lineLimit(2)
                     HStack(spacing: 8) {
                         Button("查看请求") {
+                            dismissMenuBarPopover()
                             SigningApprovalPanelController.shared.sync(request: request, configuredHost: appState.configuredHost(for: request)) { outcome, id in
                                 appState.resolvePendingApproval(outcome, requestID: id)
                             }
@@ -585,6 +600,7 @@ struct MenuBarContentView: View {
                 }
 
                 Button("打开 KeySentry") {
+                    dismissMenuBarPopover()
                     onOpenMainWindow()
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))

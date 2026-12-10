@@ -1694,4 +1694,63 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(restored.rotationPlans.count, 1)
         XCTAssertEqual(restored.rotationPlans[0].id, planIncluded.id)
     }
+
+    func testSigningAuditEntryParsedDetail() {
+        let gitPull = SigningAuditEntry(
+            keyID: UUID(),
+            keyName: "gh_tianguzhe",
+            keyFingerprint: "SHA256:keyfp123",
+            callerProcess: "ssh",
+            callerPath: "/usr/bin/ssh -o SendEnv=GIT_PROTOCOL git@github.com git-upload-pack 'tianguzhe/key-sentry.git'",
+            callerChain: "拉取代码 (git pull / fetch) · git@github.com · 仓库: tianguzhe/key-sentry.git · 主机密钥 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU · ssh ← git ← Codex (Aperitif) ← ChatGPT",
+            callerPID: 50561,
+            decision: .approvedOnce,
+            targetHost: "git@github.com"
+        )
+        let d1 = gitPull.parsedDetail
+        XCTAssertEqual(d1.actionKind, .gitFetch)
+        XCTAssertFalse(d1.isForwarded)
+        XCTAssertEqual(d1.targetHost, "git@github.com")
+        XCTAssertEqual(d1.repository, "tianguzhe/key-sentry.git")
+        XCTAssertEqual(d1.primaryTarget, "tianguzhe/key-sentry.git")
+        XCTAssertEqual(d1.hostKeyFingerprint, "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU")
+        XCTAssertEqual(d1.processChain, ["ssh", "git", "Codex (Aperitif)", "ChatGPT"])
+        XCTAssertEqual(d1.originApp, "ChatGPT")
+        XCTAssertEqual(d1.commandLine, gitPull.callerPath)
+
+        let forwardedLogin = SigningAuditEntry(
+            keyID: nil,
+            keyName: "RackNerd-VPS",
+            keyFingerprint: "SHA256:vpsfp",
+            callerProcess: "ssh",
+            callerPath: "/usr/bin/ssh root@198.84.116.41 -p 22222",
+            callerChain: "⚠️ 来自 Agent 转发 · 连接服务器（SSH 登录） · root@198.84.116.41:22222 · ssh ← zsh ← Terminal",
+            callerPID: 9001,
+            decision: .deniedByUser,
+            targetHost: "root@198.84.116.41:22222"
+        )
+        let d2 = forwardedLogin.parsedDetail
+        XCTAssertEqual(d2.actionKind, .login)
+        XCTAssertTrue(d2.isForwarded)
+        XCTAssertEqual(d2.primaryTarget, "root@198.84.116.41:22222")
+        XCTAssertEqual(d2.originApp, "Terminal")
+
+        let legacyPush = SigningAuditEntry(
+            keyID: nil,
+            keyName: "codeup_rongyi",
+            keyFingerprint: "SHA256:codeup",
+            callerProcess: "ssh",
+            callerPath: "/usr/bin/ssh",
+            callerChain: "⬆️ 推送代码 (git push) · git@codeup.aliyun.com · NovelNow.git · ssh ← git ← studio",
+            callerPID: 101,
+            decision: .approvedCached,
+            targetHost: nil
+        )
+        let d3 = legacyPush.parsedDetail
+        XCTAssertEqual(d3.actionKind, .gitPush)
+        XCTAssertEqual(d3.targetHost, "git@codeup.aliyun.com")
+        XCTAssertEqual(d3.operationDetail, "NovelNow.git")
+        XCTAssertEqual(d3.processChain, ["ssh", "git", "studio"])
+        XCTAssertEqual(d3.originApp, "studio")
+    }
 }
