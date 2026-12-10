@@ -148,6 +148,16 @@ public enum VaultCrypto {
         password: String,
         expectedPurpose: String? = nil
     ) throws -> VaultPayload {
+        try openReturningKey(envelope: envelope, password: password, expectedPurpose: expectedPurpose).payload
+    }
+
+    /// Like `open`, but also returns the derived key so callers that keep the vault unlocked don't have to run
+    /// Argon2id (64 MiB, deliberately slow) a second time.
+    static func openReturningKey(
+        envelope: VaultEnvelope,
+        password: String,
+        expectedPurpose: String? = nil
+    ) throws -> (payload: VaultPayload, key: SymmetricKey) {
         guard envelope.magic == VaultEnvelope.magicHeader, envelope.formatVersion == 1 else {
             throw VaultError.invalidEnvelope("不兼容的文件魔数或版本")
         }
@@ -171,7 +181,7 @@ public enum VaultCrypto {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(VaultPayload.self, from: plaintext)
+        return (try decoder.decode(VaultPayload.self, from: plaintext), key)
     }
 
     public static func sealWithKey(
@@ -247,8 +257,7 @@ public actor VaultStore {
 
     public func unlock(masterPassword: String) throws -> VaultPayload {
         let envelope = try readEnvelope(from: vaultURL)
-        let opened = try VaultCrypto.open(envelope: envelope, password: masterPassword, expectedPurpose: "vault")
-        let key = try VaultCrypto.deriveKey(password: masterPassword, salt: envelope.salt, params: envelope.kdf)
+        let (opened, key) = try VaultCrypto.openReturningKey(envelope: envelope, password: masterPassword, expectedPurpose: "vault")
         self.vaultID = envelope.vaultID
         self.salt = envelope.salt
         self.activeKey = key

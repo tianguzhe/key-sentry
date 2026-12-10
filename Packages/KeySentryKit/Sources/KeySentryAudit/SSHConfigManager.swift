@@ -37,9 +37,11 @@ public enum SSHConfigManager {
     public static func parseExistingHosts(from configURL: URL = KeySentryPaths.sshConfigURL) -> [ParsedSSHHostEntry] {
         guard let text = try? String(contentsOf: configURL, encoding: .utf8) else { return [] }
         var entries: [ParsedSSHHostEntry] = []
+        // ssh's default login user is the local account name, not root.
+        let defaultUser = NSUserName()
         var currentAlias: String?
         var hostName = ""
-        var user = "root"
+        var user = defaultUser
         var port = 22
         var identityFile: String?
         var aliveInterval = 15
@@ -71,7 +73,7 @@ public enum SSHConfigManager {
                 flush()
                 currentAlias = val.split(separator: " ").first.map(String.init)
                 hostName = ""
-                user = "root"
+                user = defaultUser
                 port = 22
                 identityFile = nil
                 aliveInterval = 15
@@ -114,7 +116,9 @@ public enum SSHConfigManager {
         let fm = FileManager.default
         let configDDir = sshDirectory.appendingPathComponent("config.d", isDirectory: true)
         let managedConfURL = configDDir.appendingPathComponent("keysentry.conf")
-        let mainConfigURL = sshDirectory.appendingPathComponent("config")
+        // Write through symlinks: dotfile managers (stow, chezmoi, …) often link ~/.ssh/config, and an atomic
+        // write to the link path would replace the link with a regular file.
+        let mainConfigURL = sshDirectory.appendingPathComponent("config").resolvingSymlinksInPath()
 
         try fm.createDirectory(at: sshDirectory, withIntermediateDirectories: true)
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sshDirectory.path)
@@ -227,7 +231,7 @@ public enum SSHConfigManager {
     /// Cleanly removes KeySentry's Include line and managed config file without touching user's own config.
     public static func disableTakeover(sshDirectory: URL = KeySentryPaths.sshDirectory) throws {
         let managedConfURL = sshDirectory.appendingPathComponent("config.d/keysentry.conf")
-        let mainConfigURL = sshDirectory.appendingPathComponent("config")
+        let mainConfigURL = sshDirectory.appendingPathComponent("config").resolvingSymlinksInPath() // see syncManagedConfig
         if let content = try? String(contentsOf: mainConfigURL, encoding: .utf8) {
             let filtered = content
                 .components(separatedBy: .newlines)

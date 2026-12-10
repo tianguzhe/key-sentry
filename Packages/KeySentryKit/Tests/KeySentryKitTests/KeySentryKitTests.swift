@@ -579,6 +579,55 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertGreaterThan(snapshots, 1)
     }
 
+    func testUnlockRoundTripDerivesKeyOnce() async throws {
+        let dir = try makeTempDir("unlock")
+        // Standard (64 MiB) parameters so a second Argon2 derivation would be clearly measurable.
+        let store = VaultStore(vaultURL: dir.appendingPathComponent("v.ks"), kdfParameters: .standard)
+        _ = try await store.createNew(masterPassword: "Master#Password2026")
+        _ = try await store.update { $0.hosts.append(ManagedHost(alias: "h", hostName: "10.0.0.1")) }
+        await store.lock()
+
+        let kdfStart = Date()
+        _ = try VaultCrypto.deriveKey(password: "x", salt: try VaultCrypto.randomBytes(16), params: .standard)
+        let oneDerivation = Date().timeIntervalSince(kdfStart)
+
+        let unlockStart = Date()
+        let opened = try await store.unlock(masterPassword: "Master#Password2026")
+        let unlockTime = Date().timeIntervalSince(unlockStart)
+        XCTAssertEqual(opened.hosts.map(\.alias), ["h"])
+        XCTAssertLessThan(unlockTime, oneDerivation * 1.6, "unlock should run Argon2id once, not twice")
+
+        // The cached key must still re-seal correctly after unlock.
+        _ = try await store.update { $0.hosts.append(ManagedHost(alias: "h2", hostName: "10.0.0.2")) }
+        await store.lock()
+        let reopened = try await store.unlock(masterPassword: "Master#Password2026")
+        XCTAssertEqual(reopened.hosts.map(\.alias), ["h", "h2"])
+    }
+
+    func testSSHConfigSymlinkPreservedAndDefaultUserIsLocal() throws {
+        let dir = try makeTempDir("symlink")
+        let sshDir = dir.appendingPathComponent(".ssh", isDirectory: true)
+        let dotfiles = dir.appendingPathComponent("dotfiles", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dotfiles, withIntermediateDirectories: true)
+        let realConfig = dotfiles.appendingPathComponent("ssh_config")
+        try Data("Host nouser\n    HostName 1.2.3.4\n".utf8).write(to: realConfig)
+        let linkURL = sshDir.appendingPathComponent("config")
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: realConfig)
+
+        // ssh's default login user is the local user, not root.
+        XCTAssertEqual(SSHConfigManager.parseExistingHosts(from: linkURL).first?.user, NSUserName())
+
+        let args = (sshDirectory: sshDir, pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: dir.appendingPathComponent("a.sock"))
+        try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: args.sshDirectory, pubDirectory: args.pubDirectory, agentSocketURL: args.agentSocketURL)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: linkURL.path), realConfig.path, "symlink replaced by a regular file")
+        XCTAssertTrue(try String(contentsOf: realConfig, encoding: .utf8).contains("keysentry.conf"))
+
+        try SSHConfigManager.disableTakeover(sshDirectory: sshDir)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: linkURL.path), realConfig.path)
+        XCTAssertFalse(try String(contentsOf: realConfig, encoding: .utf8).contains("keysentry.conf"))
+    }
+
     // MARK: - 7. Signature Verification & session-bind@openssh.com
 
     func testInMemorySignaturesVerifyForEveryAlgorithm() throws {

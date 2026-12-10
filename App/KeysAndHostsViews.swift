@@ -929,6 +929,7 @@ struct EditHostSheet: View {
     @State private var user = "root"
     @State private var port = "22"
     @State private var selectedKeyID: UUID?
+    @State private var localError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -946,18 +947,31 @@ struct EditHostSheet: View {
                     Text("\(key.name) (\(key.algorithm.displayName))").tag(UUID?.some(key.id))
                 }
             }
+            if let localError {
+                Text(localError).font(.caption).foregroundStyle(.red)
+            }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("保存") {
-                    let host = ManagedHost(
-                        id: existing?.id ?? UUID(),
-                        alias: alias.trimmingCharacters(in: .whitespaces),
-                        hostName: hostName.trimmingCharacters(in: .whitespaces),
-                        user: user.isEmpty ? "root" : user,
-                        port: Int(port) ?? 22,
-                        keyID: selectedKeyID
-                    )
+                    guard let portNumber = Int(port.trimmingCharacters(in: .whitespaces)) else {
+                        localError = "端口必须是数字"
+                        return
+                    }
+                    // Start from the existing host so fields this sheet doesn't edit (extra options, notes,
+                    // keepalive settings) survive an edit.
+                    var host = existing ?? ManagedHost(alias: "", hostName: "")
+                    host.alias = alias.trimmingCharacters(in: .whitespaces)
+                    host.hostName = hostName.trimmingCharacters(in: .whitespaces)
+                    host.user = user.trimmingCharacters(in: .whitespaces).isEmpty ? "root" : user.trimmingCharacters(in: .whitespaces)
+                    host.port = portNumber
+                    host.keyID = selectedKeyID
+                    do {
+                        try host.validate()
+                    } catch {
+                        localError = error.localizedDescription
+                        return
+                    }
                     dismiss()
                     Task { await appState.upsertHost(host) }
                 }
