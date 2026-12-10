@@ -670,29 +670,21 @@ public enum RemoteSSHTools {
         arguments: [String],
         agentSocketURL: URL
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
-        try await withCheckedThrowingContinuation { continuation in
+        var env = ProcessInfo.processInfo.environment
+        if FileManager.default.fileExists(atPath: agentSocketURL.path) {
+            env["SSH_AUTH_SOCK"] = agentSocketURL.path
+        }
+        let environment = env
+        // Runs on a GCD thread because ProcessRunner blocks; never block the cooperative pool.
+        return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-                    proc.arguments = arguments
-                    var env = ProcessInfo.processInfo.environment
-                    if FileManager.default.fileExists(atPath: agentSocketURL.path) {
-                        env["SSH_AUTH_SOCK"] = agentSocketURL.path
-                    }
-                    proc.environment = env
-                    let outPipe = Pipe()
-                    let errPipe = Pipe()
-                    proc.standardOutput = outPipe
-                    proc.standardError = errPipe
-                    try proc.run()
-                    proc.waitUntilExit()
-                    let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                    let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    // ConnectTimeout only bounds the TCP connect; this bounds auth prompts and remote commands.
+                    let out = try ProcessRunner.run("/usr/bin/ssh", arguments: arguments, environment: environment, timeout: 60)
                     continuation.resume(returning: (
-                        proc.terminationStatus,
-                        outStr.trimmingCharacters(in: .whitespacesAndNewlines),
-                        errStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        out.exitCode,
+                        out.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+                        out.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     ))
                 } catch {
                     continuation.resume(throwing: error)

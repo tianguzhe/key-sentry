@@ -516,6 +516,69 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertTrue(snippet.hasPrefix("ssh -- 'u;id@h' "), snippet)
     }
 
+    /// Output larger than the pipe buffer must not deadlock, and a hung child must be killed at the deadline.
+    func testProcessRunnerDrainsLargeOutputAndEnforcesTimeout() throws {
+        let big = try ProcessRunner.run(
+            "/bin/sh",
+            arguments: ["-c", "head -c 300000 /dev/zero | tr '\\0' a; head -c 300000 /dev/zero | tr '\\0' b >&2"],
+            timeout: 10
+        )
+        XCTAssertEqual(big.exitCode, 0)
+        XCTAssertEqual(big.stdout.count, 300_000)
+        XCTAssertEqual(big.stderr.count, 300_000)
+
+        let start = Date()
+        XCTAssertThrowsError(try ProcessRunner.run("/bin/sleep", arguments: ["30"], timeout: 0.5)) { error in
+            XCTAssertEqual(error as? ProcessRunnerError, .timedOut(seconds: 0.5))
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
+    /// Passphrases must never appear in any process's argv or environment (both readable by same-user processes).
+    func testKeyPassphraseNeverVisibleInProcessTable() throws {
+        let dir = try makeTempDir("pass-leak")
+        let secret = "Leak#\(UUID().uuidString.prefix(12))"
+        let keyURL = dir.appendingPathComponent("enc")
+        // High bcrypt rounds so ssh-keygen runs long enough for the process-table watcher to observe it.
+        let gen = try ProcessRunner.run(
+            "/usr/bin/ssh-keygen",
+            arguments: ["-q", "-t", "ed25519", "-a", "400", "-N", secret, "-C", "enc", "-f", keyURL.path],
+            timeout: 60
+        )
+        XCTAssertEqual(gen.exitCode, 0)
+        let keyData = try Data(contentsOf: keyURL)
+
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            var isDone: Bool { lock.withLock { done } }
+            func finish() { lock.withLock { done = true } }
+        }
+        let importDone = Flag()
+        let imported = expectation(description: "import")
+        DispatchQueue.global().async {
+            defer { importDone.finish(); imported.fulfill() }
+            let comment = (try? OpenSSHKeyCodec.importPrivateKey(keyData, passphrase: secret))?.comment
+            XCTAssertEqual(comment, "enc")
+            do {
+                _ = try OpenSSHKeyCodec.importPrivateKey(keyData, passphrase: "wrong-pass")
+                XCTFail("wrong passphrase must fail")
+            } catch SSHKeyCodecError.wrongPassphrase {
+                // Expected
+            } catch {
+                XCTFail("expected wrongPassphrase, got \(error)")
+            }
+        }
+        var snapshots = 0
+        while !importDone.isDone {
+            let ps = try ProcessRunner.run("/bin/ps", arguments: ["-axwwE", "-o", "args"], timeout: 10)
+            XCTAssertFalse(ps.stdout.contains(secret), "passphrase leaked into the process table")
+            snapshots += 1
+        }
+        wait(for: [imported], timeout: 60)
+        XCTAssertGreaterThan(snapshots, 1)
+    }
+
     private func connectUnixSocket(_ path: String) throws -> Int32 {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }

@@ -258,11 +258,17 @@ public enum OpenSSHKeyCodec {
         return try withEphemeralSecureDirectory { dir in
             let tempKey = dir.appendingPathComponent("import_key")
             FileManager.default.createFile(atPath: tempKey.path, contents: data, attributes: [.posixPermissions: 0o600])
-            let oldPass = passphrase ?? ""
-            let res = try runProcess(
-                "/usr/bin/ssh-keygen",
-                arguments: ["-p", "-P", oldPass, "-N", "", "-o", "-f", tempKey.path, "-q"]
-            )
+            // Old passphrase comes from askpass (never argv); an unencrypted legacy PEM uses an explicit empty one.
+            let res: (exitCode: Int32, stdout: String, stderr: String)
+            if let passphrase {
+                res = try runKeygenWithSecret(
+                    passphrase,
+                    arguments: ["-p", "-N", "", "-o", "-f", tempKey.path, "-q"],
+                    in: dir
+                )
+            } else {
+                res = try runProcess("/usr/bin/ssh-keygen", arguments: ["-p", "-P", "", "-N", "", "-o", "-f", tempKey.path, "-q"])
+            }
             guard res.exitCode == 0 else {
                 if res.stderr.localizedCaseInsensitiveContains("incorrect passphrase") ||
                     res.stderr.localizedCaseInsensitiveContains("bad passphrase") {
@@ -288,18 +294,19 @@ public enum OpenSSHKeyCodec {
         return try withEphemeralSecureDirectory { dir in
             let tempKey = dir.appendingPathComponent("export_key")
             FileManager.default.createFile(atPath: tempKey.path, contents: unencryptedOpenSSHPEM, attributes: [.posixPermissions: 0o600])
-            let res = try runProcess(
-                "/usr/bin/ssh-keygen",
+            // New passphrase (asked twice by ssh-keygen) comes from askpass, never argv.
+            let res = try runKeygenWithSecret(
+                passphrase,
                 arguments: [
                     "-p",
                     "-P", "",
-                    "-N", passphrase,
                     "-a", "\(max(bcryptRounds, 64))",
                     "-Z", "aes256-gcm@openssh.com",
                     "-o",
                     "-f", tempKey.path,
                     "-q",
-                ]
+                ],
+                in: dir
             )
             guard res.exitCode == 0 else {
                 throw SSHKeyCodecError.exportFailed(res.stderr.isEmpty ? "ssh-keygen 加密失败" : res.stderr)
@@ -800,19 +807,47 @@ public enum OpenSSHKeyCodec {
         return try body(dir)
     }
 
-    private static func runProcess(_ executable: String, arguments: [String]) throws -> (exitCode: Int32, stdout: String, stderr: String) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executable)
-        proc.arguments = arguments
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-        let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return (proc.terminationStatus, outStr.trimmingCharacters(in: .whitespacesAndNewlines), errStr.trimmingCharacters(in: .whitespacesAndNewlines))
+    /// Runs `ssh-keygen` answering every passphrase prompt with `secret`.
+    ///
+    /// argv and the environment of any process are readable by every same-user process on macOS
+    /// (`ps -wwE`, `KERN_PROCARGS2`), so the secret is never passed there. Instead it is written to a 0600 file
+    /// inside the caller's 0700 ephemeral directory (which `withEphemeralSecureDirectory` wipes) and handed over
+    /// through an askpass helper with `SSH_ASKPASS_REQUIRE=force`. ssh-keygen strips the trailing newline itself;
+    /// passphrases cannot contain newlines with this mechanism (nor via an interactive prompt).
+    private static func runKeygenWithSecret(
+        _ secret: String,
+        arguments: [String],
+        in dir: URL
+    ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        let fm = FileManager.default
+        let secretURL = dir.appendingPathComponent("askpass-secret")
+        let helperURL = dir.appendingPathComponent("askpass.sh")
+        guard fm.createFile(atPath: secretURL.path, contents: Data(secret.utf8), attributes: [.posixPermissions: 0o600]) else {
+            throw SSHKeyCodecError.corruptedKey("无法创建临时口令文件")
+        }
+        // The ephemeral dir name is a UUID, so the path needs no shell quoting beyond the single quotes.
+        let script = "#!/bin/sh\nexec /bin/cat '\(secretURL.path)'\n"
+        guard fm.createFile(atPath: helperURL.path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o700]) else {
+            throw SSHKeyCodecError.corruptedKey("无法创建 askpass 辅助脚本")
+        }
+        var env = ProcessInfo.processInfo.environment
+        env["SSH_ASKPASS"] = helperURL.path
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        return try runProcess("/usr/bin/ssh-keygen", arguments: arguments, environment: env)
+    }
+
+    private static func runProcess(
+        _ executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil
+    ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        // RSA-4096 generation can take several seconds; the deadline only guards against a wedged ssh-keygen.
+        let out = try ProcessRunner.run(executable, arguments: arguments, environment: environment, timeout: 120)
+        return (
+            out.exitCode,
+            out.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+            out.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 }
 
