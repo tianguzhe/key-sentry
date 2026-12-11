@@ -201,7 +201,9 @@ struct BackupPasswordSheet: View {
                 Button("取消") { dismiss() }
                     .buttonStyle(WorkspaceButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                if working { ProgressView().controlSize(.small) }
+                if working {
+                    ProgressView(restoring ? "正在恢复保险库…" : "正在合并备份…").controlSize(.small)
+                }
                 Button(restoring ? "恢复并解锁" : "合并备份") {
                     guard !working else { return }
                     working = true

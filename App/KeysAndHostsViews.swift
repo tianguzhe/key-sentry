@@ -1561,7 +1561,7 @@ struct GitRoutesWorkspacePane: View {
                     Button("复制 Include") { appState.copyManagedSSHInclude() }
                         .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                 } else {
-                    Button("生成托管配置") { appState.toggleTakeover(true) }
+                    Button("生成托管配置") { Task { await appState.toggleTakeover(true) } }
                         .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                 }
             }

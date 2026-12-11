@@ -626,8 +626,12 @@ public enum SSHConfigManager {
 
     private static func readMainConfig(_ url: URL) throws -> String {
         do {
-            return try String(contentsOf: url, encoding: .utf8)
-        } catch CocoaError.fileReadNoSuchFile {
+            let file = try KeyFileSnapshot.read(at: url)
+            guard let text = String(data: file.data, encoding: .utf8) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            return text
+        } catch let error as POSIXError where error.code == .ENOENT {
             return ""
         } catch {
             throw VaultError.ioFailed("无法读取现有 SSH 配置 \(url.path)：\(error.localizedDescription)")

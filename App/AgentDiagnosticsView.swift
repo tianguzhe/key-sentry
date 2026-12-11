@@ -95,8 +95,10 @@ struct AgentDiagnosticsView: View {
         }
         .confirmationDialog("生成托管 SSH 配置？", isPresented: $confirmTakeover, titleVisibility: .visible) {
             Button("生成配置") {
-                appState.toggleTakeover(true, allowWildcardActivation: true)
-                refreshCount += 1
+                Task {
+                    await appState.toggleTakeover(true, allowWildcardActivation: true)
+                    refreshCount += 1
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -147,8 +149,10 @@ struct AgentDiagnosticsView: View {
 
     private func syncConfiguration() {
         appState.noteVaultActivity()
-        appState.retryConfigSync()
-        refreshCount += 1
+        Task {
+            await appState.retryConfigSync()
+            refreshCount += 1
+        }
     }
 
     private func authenticationRow(_ host: ManagedHost) -> some View {

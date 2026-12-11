@@ -1615,9 +1615,11 @@ struct ConnectivityTestSheet: View {
                     let resolved = try? appState.payload.takeoverHost(for: target, selectedAlias: alias)
                     Button(pendingConfigSync ? "重试同步" : (savedTakeover ? "已启用接管" : "为「\(resolved?.alias ?? alias ?? target.alias)」启用接管")) {
                         if pendingConfigSync {
-                            savedTakeover = appState.retryConfigSync()
-                            pendingConfigSync = !savedTakeover
-                            localError = appState.configSyncError
+                            appState.performWorkspaceTask {
+                                savedTakeover = await appState.retryConfigSync()
+                                pendingConfigSync = !savedTakeover
+                                localError = appState.configSyncError
+                            }
                         } else { enableTakeover(for: target, keyID: keyID) }
                     }
                     .buttonStyle(WorkspaceButtonStyle())

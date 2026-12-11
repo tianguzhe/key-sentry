@@ -1748,6 +1748,26 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("config.d").path))
     }
 
+    func testSSHConfigReaderRejectsAnIncludedNamedPipe() async throws {
+        let dir = try makeTempDir("config-pipe")
+        let config = dir.appendingPathComponent("config")
+        let pipe = dir.appendingPathComponent("pipe.conf")
+        XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+        try Data("Include pipe.conf\n".utf8).write(to: config)
+
+        let returned = expectation(description: "Named pipe is rejected without waiting for a writer")
+        DispatchQueue.global().async {
+            defer { returned.fulfill() }
+            do {
+                _ = try SSHConfigManager.readExistingHosts(from: config)
+                XCTFail("A named pipe must not be read as an OpenSSH config")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("pipe.conf"))
+            }
+        }
+        await fulfillment(of: [returned], timeout: 2)
+    }
+
     func testTakeoverPreservesForeignSnippetsAndSymlinks() throws {
         let dir = try makeTempDir("config tokens")
         let config = dir.appendingPathComponent("config")

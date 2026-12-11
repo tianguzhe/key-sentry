@@ -25,13 +25,13 @@ struct MainWorkspaceView: View {
         }
         .alert("启用全局接管？", isPresented: $confirmGlobalAgent) {
             Button("取消", role: .cancel) {}
-            Button("启用全局接管", role: .destructive) { appState.setGlobalAgent(true) }
+            Button("启用全局接管", role: .destructive) { Task { await appState.setGlobalAgent(true) } }
         } message: {
             Text(globalAgentWarning)
         }
         .alert("生成并启用托管 SSH 配置？", isPresented: $appState.confirmWildcardActivation) {
             Button("取消", role: .cancel) {}
-            Button("生成配置") { appState.toggleTakeover(true, allowWildcardActivation: true) }
+            Button("生成配置") { Task { await appState.toggleTakeover(true, allowWildcardActivation: true) } }
         } message: {
             Text("现有 SSH 配置中的通配 Include 会立即载入 keysentry.conf。")
         }
@@ -44,7 +44,9 @@ struct MainWorkspaceView: View {
                     Text(issue).foregroundStyle(Color.ksDanger)
                     Spacer()
                     Button("重试同步") {
-                        if appState.retryConfigSync() { appState.statusBanner = "SSH 配置已同步" }
+                        Task {
+                            if await appState.retryConfigSync() { appState.statusBanner = "SSH 配置已同步" }
+                        }
                     }
                 }
                 .font(.ksBody)
@@ -161,9 +163,11 @@ struct MainWorkspaceView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("生成托管 SSH 配置", isOn: Binding(
                     get: { appState.hasManagedSSHConfig },
-                    set: {
-                        appState.toggleTakeover($0)
-                        if appState.confirmWildcardActivation { showAgentSettings = false }
+                    set: { enabled in
+                        Task {
+                            await appState.toggleTakeover(enabled)
+                            if appState.confirmWildcardActivation { showAgentSettings = false }
+                        }
                     }
                 ))
                 Text("由你决定是否将托管配置加入 SSH 的 Include。")
@@ -184,7 +188,7 @@ struct MainWorkspaceView: View {
                             showAgentSettings = false
                             confirmGlobalAgent = true
                         } else {
-                            appState.setGlobalAgent(false)
+                            Task { await appState.setGlobalAgent(false) }
                         }
                     }
                 ))
