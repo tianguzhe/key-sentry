@@ -619,6 +619,7 @@ struct SigningAuditLogView: View {
                 entry.callerChain,
                 entry.callerPath,
                 entry.callerProcess,
+                entry.parsedDetail.sourceDisplayName,
                 entry.purpose?.label ?? "",
                 entry.verifiedCaller?.label ?? "",
                 entry.resolvedTargetHost ?? "",
@@ -699,7 +700,7 @@ struct SigningAuditLogView: View {
 
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
-                    WorkspaceSearchField(prompt: "搜索密钥、目标主机、仓库或进程", query: $searchText)
+                    WorkspaceSearchField(prompt: "搜索软件、密钥、主机或仓库", query: $searchText)
                         .frame(maxWidth: 340)
                     Spacer(minLength: 8)
                     outcomeFilters(for: matches)
@@ -904,31 +905,19 @@ private struct AuditLogEntryRow: View {
     }
 
     private var shortTimeText: String {
-        entry.timestamp.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
+        WorkspaceFormat.time(entry.timestamp, includingSeconds: true)
     }
 
     private var fullTimestampText: String {
         entry.timestamp.formatted(date: .abbreviated, time: .standard)
     }
 
-    /// Compact secondary subtitle under the action/target line: key name + host (if not already primary) + origin app.
-    private var compactSubtitleParts: [String] {
-        var parts: [String] = []
-        if detail.repository != nil, let host = detail.targetHost, !host.isEmpty {
-            parts.append(host)
-        }
-        if let app = detail.originApp, !app.isEmpty {
-            parts.append(app)
-        } else if detail.primaryTarget == nil, !entry.callerProcess.isEmpty {
-            parts.append(entry.callerProcess)
-        }
-        return parts
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onToggle) {
                 HStack(spacing: 12) {
+                    WorkspaceSigningSource(name: detail.sourceDisplayName)
+
                     Image(systemName: badgeIcon)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(iconTint)
@@ -970,10 +959,10 @@ private struct AuditLogEntryRow: View {
                             Text(verbatim: entry.keyName)
                                 .font(.ksDetail.weight(.medium))
                                 .foregroundStyle(Color.ksMuted)
-                            ForEach(compactSubtitleParts, id: \.self) { part in
+                            if detail.repository != nil, let host = detail.targetHost, !host.isEmpty {
                                 Text("·")
                                     .foregroundStyle(Color.ksMuted.opacity(0.55))
-                                Text(verbatim: part)
+                                Text(verbatim: host)
                                     .foregroundStyle(Color.ksMuted)
                             }
                         }
@@ -1012,7 +1001,7 @@ private struct AuditLogEntryRow: View {
             .buttonStyle(.plain)
             .background(rowBackground)
             .onHover { isHovered = $0 }
-            .accessibilityLabel("\(actionTitle)，\(detail.primaryTarget ?? "")，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(fullTimestampText)")
+            .accessibilityLabel("来源 \(detail.sourceDisplayName)，\(actionTitle)，\(detail.primaryTarget ?? "")，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(fullTimestampText)")
             .accessibilityHint(isExpanded ? "点击收起详细信息" : "点击展开详细信息")
 
             if isExpanded {

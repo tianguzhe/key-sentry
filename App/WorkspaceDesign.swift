@@ -69,8 +69,11 @@ enum WorkspaceFormat {
         date.formatted(.relative(presentation: .named).locale(locale))
     }
 
-    static func time(_ date: Date) -> String {
-        date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute().locale(locale))
+    static func time(_ date: Date, includingSeconds: Bool = false) -> String {
+        let components = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
+        let time = String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
+        guard includingSeconds else { return time }
+        return time + String(format: ":%02d", components.second ?? 0)
     }
 }
 
@@ -323,6 +326,61 @@ struct WorkspacePill: View {
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
         .background(color.opacity(0.10), in: Capsule())
+    }
+}
+
+struct WorkspaceSigningSource: View {
+    let name: String
+
+    static let columnWidth: CGFloat = 156
+    private static let applications: [String: String] = [
+        "android studio": "com.google.android.studio",
+        "chatgpt": "com.openai.chat",
+        "codex": "com.openai.codex",
+        "terminal": "com.apple.Terminal",
+        "visual studio code": "com.microsoft.VSCode",
+    ]
+    private static let icons: [String: NSImage] = applications.compactMapValues { identifier in
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else { return nil }
+        return NSWorkspace.shared.icon(forFile: url.path)
+    }
+
+    var body: some View {
+        let source = name.lowercased()
+        HStack(spacing: 8) {
+            Group {
+                if let icon = Self.icons[source] {
+                    Image(nsImage: icon).resizable().aspectRatio(contentMode: .fit)
+                } else {
+                    Image(systemName: symbol(for: source))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.ksAccent)
+                }
+            }
+            .frame(width: 18, height: 18)
+            .accessibilityHidden(true)
+
+            Text(verbatim: name)
+                .font(.ksLabel)
+                .foregroundStyle(Color.ksInk)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color.ksNavigation, in: RoundedRectangle(cornerRadius: 7))
+        .frame(width: Self.columnWidth, alignment: .leading)
+        .accessibilityLabel("来源 \(name)")
+    }
+
+    private func symbol(for source: String) -> String {
+        switch source {
+        case "android studio": "hammer"
+        case "chatgpt", "codex": "bubble.left"
+        case "visual studio code": "chevron.left.forwardslash.chevron.right"
+        case "terminal", "iterm2", "ghostty", "ssh", "zsh", "bash": "terminal"
+        case "git": "point.3.connected.trianglepath.dotted"
+        default: "app"
+        }
     }
 }
 

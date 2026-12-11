@@ -323,8 +323,7 @@ struct RiskBadge: View {
     }
 }
 
-/// Always-visible strip at the bottom of the workspace answering "who just used my keys": the latest signing
-/// request as a process chain → destination, expandable to the last few requests.
+/// Latest signing requests grouped visually by source, operation, and result.
 struct SigningActivityStrip: View {
     @Bindable var appState: AppState
     @AppStorage("KeySentry.activityStripExpanded") private var expanded = false
@@ -393,39 +392,51 @@ private struct SigningActivityRow: View {
     var body: some View {
         let detail = entry.parsedDetail
         let allowed = entry.decision.wasAllowed
-        let chain = detail.processChain.isEmpty ? entry.callerProcess : detail.processChain.joined(separator: " ← ")
-        HStack(spacing: 10) {
-            Text(WorkspaceFormat.time(entry.timestamp))
-                .font(.ksDetail.monospacedDigit())
-                .foregroundStyle(Color.ksMuted)
-                .frame(width: compact ? nil : 44, alignment: .leading)
+        HStack(spacing: 12) {
+            WorkspaceSigningSource(name: detail.sourceDisplayName)
+
+            HStack(spacing: 8) {
+                Label(detail.actionKind.shortTitle, systemImage: detail.actionKind.icon)
+                    .font(.ksBody.weight(.semibold))
+                    .foregroundStyle(Color.ksInk)
+                    .fixedSize()
+
+                if let target = detail.primaryTarget {
+                    Text(verbatim: target)
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .layoutPriority(1)
+
+            if detail.isForwarded {
+                WorkspacePill(title: "Agent 转发", icon: "exclamationmark.shield", color: .ksDanger)
+            }
+
+            Spacer(minLength: 4)
+
+            if !compact {
+                Text(verbatim: entry.keyName)
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+                    .lineLimit(1)
+            }
+
             Label(entry.decision.shortLabel, systemImage: allowed ? "checkmark.circle.fill" : "xmark.octagon.fill")
                 .font(.ksDetail.weight(.semibold))
                 .foregroundStyle(allowed ? Color.ksSuccess : Color.ksDanger)
                 .fixedSize()
-                .frame(width: compact ? nil : 92, alignment: .leading)
-            Text(chain)
-                .font(.ksBody)
-                .foregroundStyle(Color.ksInk)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .layoutPriority(1)
-            if let target = detail.primaryTarget {
-                Text("→ \(target)")
-                    .font(.ksMono)
-                    .foregroundStyle(Color.ksInk)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            if detail.isForwarded {
-                WorkspacePill(title: "Agent 转发", icon: "exclamationmark.shield", color: .ksDanger)
-            }
-            if !compact { Spacer(minLength: 8) }
-            Text(entry.keyName)
-                .font(.ksDetail)
+                .frame(width: compact ? nil : 76, alignment: .leading)
+
+            Text(WorkspaceFormat.time(entry.timestamp))
+                .font(.ksDetail.monospacedDigit())
                 .foregroundStyle(Color.ksMuted)
-                .lineLimit(1)
+                .fixedSize()
+                .frame(width: compact ? nil : 48, alignment: .trailing)
         }
+        .help(detail.processChain.joined(separator: " ← "))
         .accessibilityElement(children: .combine)
     }
 }

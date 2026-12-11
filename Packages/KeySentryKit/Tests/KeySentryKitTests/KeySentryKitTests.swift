@@ -2591,6 +2591,7 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(d1.hostKeyFingerprint, "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU")
         XCTAssertEqual(d1.processChain, ["ssh", "git", "Codex (Aperitif)", "ChatGPT"])
         XCTAssertEqual(d1.originApp, "ChatGPT")
+        XCTAssertEqual(d1.sourceDisplayName, "ChatGPT")
         XCTAssertEqual(d1.commandLine, gitPull.callerPath)
 
         let forwardedLogin = SigningAuditEntry(
@@ -2627,6 +2628,19 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(d3.operationDetail, "NovelNow.git")
         XCTAssertEqual(d3.processChain, ["ssh", "git", "studio"])
         XCTAssertEqual(d3.originApp, "studio")
+        XCTAssertEqual(d3.sourceDisplayName, "Android Studio")
+    }
+
+    func testSigningAuditPrefersRecordedAppOverProcessChain() throws {
+        let entry = SigningAuditEntry(
+            keyID: nil, keyName: "test", keyFingerprint: "test", callerProcess: "ssh",
+            callerPath: "/usr/bin/ssh", callerChain: "ssh ← git ← studio ← zsh",
+            callerPID: 1, decision: .approvedOnce, sourceApplication: "Android Studio"
+        )
+        let encoded = try JSONEncoder().encode(entry)
+        let reopened = try JSONDecoder().decode(SigningAuditEntry.self, from: encoded)
+        XCTAssertEqual(reopened.parsedDetail.sourceDisplayName, "Android Studio")
+        XCTAssertEqual(reopened.parsedDetail.processChain, ["ssh", "git", "studio", "zsh"])
     }
 
     func testBackupHostConflictSkipsBindingOnRestoreAndMerge() async throws {

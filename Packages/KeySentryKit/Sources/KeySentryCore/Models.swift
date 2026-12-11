@@ -824,6 +824,7 @@ public struct SigningAuditDetail: Sendable, Equatable {
     /// Process chain ordered leaf → root (e.g. `["ssh", "git", "Codex", "ChatGPT"]`).
     public var processChain: [String]
     public var commandLine: String?
+    public var sourceApplication: String?
 
     /// Primary concise target for collapsed log rows (e.g. repo path or `user@host`).
     public var primaryTarget: String? {
@@ -833,10 +834,23 @@ public struct SigningAuditDetail: Sendable, Equatable {
         return nil
     }
 
-    /// Root-most caller app in the process chain when distinct from the leaf `ssh` process.
+    /// Application name observed from the local bundle, with legacy records falling back to the process chain.
     public var originApp: String? {
+        if let sourceApplication = sourceApplication?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sourceApplication.isEmpty {
+            return sourceApplication
+        }
         guard processChain.count > 1 else { return nil }
         return processChain.last
+    }
+
+    public var sourceDisplayName: String {
+        let name = originApp ?? processChain.first ?? "未知进程"
+        switch name.lowercased() {
+        case "studio", "studio64", "android studio": return "Android Studio"
+        case "codex (aperitif)": return "Codex"
+        default: return name
+        }
     }
 }
 
@@ -856,6 +870,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var purpose: SigningPurpose?
     public var verifiedCaller: SigningCallerIdentity?
     public var usesDefaultSSHConfig: Bool?
+    /// Display metadata only. The verified identity describes the process connected to the Agent.
+    public var sourceApplication: String?
 
     public init(
         id: UUID = UUID(),
@@ -871,7 +887,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         targetHost: String? = nil,
         purpose: SigningPurpose? = nil,
         verifiedCaller: SigningCallerIdentity? = nil,
-        usesDefaultSSHConfig: Bool? = nil
+        usesDefaultSSHConfig: Bool? = nil,
+        sourceApplication: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -887,6 +904,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         self.purpose = purpose
         self.verifiedCaller = verifiedCaller
         self.usesDefaultSSHConfig = usesDefaultSSHConfig
+        self.sourceApplication = sourceApplication
     }
 
     /// Returns `targetHost` if stored structurally, or falls back to extracting a `user@host[:port]` token from
@@ -1052,7 +1070,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
             operationDetail: operationDetail,
             hostKeyFingerprint: hostKeyFingerprint,
             processChain: processChain,
-            commandLine: commandLine
+            commandLine: commandLine,
+            sourceApplication: sourceApplication
         )
     }
 

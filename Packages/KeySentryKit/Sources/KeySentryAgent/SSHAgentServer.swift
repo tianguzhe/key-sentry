@@ -514,7 +514,8 @@ public actor SSHAgentCoordinator {
             targetHost: targetHost,
             purpose: caller.signingPurpose,
             verifiedCaller: caller.verifiedIdentity,
-            usesDefaultSSHConfig: caller.signingPurpose == .sshLogin ? caller.usesDefaultDestinationConfig : nil
+            usesDefaultSSHConfig: caller.signingPurpose == .sshLogin ? caller.usesDefaultDestinationConfig : nil,
+            sourceApplication: caller.sourceApplication
         )
         await auditHandler(entry)
     }
