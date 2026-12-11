@@ -64,10 +64,8 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
 
     public var securityLevel: RiskSeverity {
         switch self {
-        case .ecdsaP384, .ecdsaP521:
+        case .ed25519, .ecdsaP256, .ecdsaP384, .ecdsaP521:
             return .safe
-        case .ed25519, .ecdsaP256:
-            return .warning
         case .rsa(let bits):
             if bits < 2048 { return .critical }
             if bits < 3072 { return .warning }
@@ -79,18 +77,14 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
         }
     }
 
-    public var isLegacy256BitCurve: Bool {
-        self == .ed25519 || self == .ecdsaP256
-    }
-
     public var securityReason: String {
         switch self {
         case .ed25519:
-            return "Ed25519 属于 256 位椭圆曲线（经典强度约 128-bit）。2026 年 12 月后 OpenSSH 已将默认算法升级为 ECDSA P-384，当前仍可正常登录，建议按计划轮换为 ECDSA P-384 或 RSA-4096。"
+            return "Ed25519 属于 256 位椭圆曲线（经典强度约 128-bit）。适用于现代 OpenSSH 公钥认证。"
         case .ecdsaP256:
-            return "NIST P-256 属于 256 位椭圆曲线（经典强度约 128-bit）。最新安全公告已不推荐继续新签 256 位曲线，建议轮换为 ECDSA P-384 或 RSA-4096。"
+            return "NIST P-256 属于 256 位椭圆曲线（经典强度约 128-bit）。可按照组织的算法策略选择使用。"
         case .ecdsaP384, .ecdsaP521:
-            return "NIST 高强度椭圆曲线（\(displayName)），满足 OpenSSH 最新默认标准与高安全余量要求。"
+            return "NIST 高强度椭圆曲线（\(displayName)），是 KeySentry 支持的高强度算法。"
         case .rsa(let bits) where bits < 2048:
             return "RSA-\(bits) 密钥长度过短，已被现代密码学淘汰，极易被分解破解，建议立即轮换为 ECDSA P-384。"
         case .rsa(let bits) where bits < 3072:
@@ -108,6 +102,8 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
 public enum KeyCategory: String, Codable, Sendable, CaseIterable, Identifiable {
     case vps
     case git
+    case nas
+    case networkDevice
     case work
     case personal
     case other
@@ -118,6 +114,8 @@ public enum KeyCategory: String, Codable, Sendable, CaseIterable, Identifiable {
         switch self {
         case .vps: return "VPS 服务器"
         case .git: return "Git 代码托管"
+        case .nas: return "NAS 存储"
+        case .networkDevice: return "网络设备"
         case .work: return "工作 / 生产"
         case .personal: return "个人设备"
         case .other: return "其他"
@@ -179,8 +177,29 @@ public struct CertificateInfo: Codable, Sendable, Equatable, Hashable {
         self.rawCertBlob = rawCertBlob
     }
 
+    public enum Validity: String, Sendable {
+        case pending = "尚未生效"
+        case valid = "有效"
+        case expiring = "即将到期"
+        case expired = "已过期"
+
+        public var severity: RiskSeverity {
+            switch self {
+            case .pending, .expiring: .warning
+            case .valid: .safe
+            case .expired: .critical
+            }
+        }
+    }
+
+    public func validity(at now: Date = Date()) -> Validity {
+        if isExpired(at: now) { return .expired }
+        if isNotYetValid(at: now) { return .pending }
+        return isExpiringSoon(at: now) ? .expiring : .valid
+    }
+
     public func isExpired(at now: Date = Date()) -> Bool {
-        validBefore < now
+        validBefore <= now
     }
 
     public func isNotYetValid(at now: Date = Date()) -> Bool {
@@ -284,15 +303,29 @@ public struct ManagedSSHKey: Codable, Sendable, Identifiable, Equatable {
     }
 
     public var effectiveRisk: RiskSeverity {
-        var risk = algorithm.securityLevel
-        if let cert = certificate {
-            if cert.isExpired() {
-                risk = max(risk, .critical)
-            } else if cert.isExpiringSoon() {
-                risk = max(risk, .warning)
-            }
-        }
-        return risk
+        max(algorithm.securityLevel, certificate?.validity().severity ?? .safe)
+    }
+}
+
+/// Editable fields of a key. A draft must never replace signing history, policy, or key material.
+public struct KeyMetadata: Equatable, Sendable {
+    public var name: String
+    public var category: KeyCategory
+    public var tags: [String]
+    public var notes: String
+
+    public init(_ key: ManagedSSHKey) {
+        name = key.name
+        category = key.category
+        tags = key.tags
+        notes = key.notes
+    }
+
+    public func applyChanges(since original: Self, to key: inout ManagedSSHKey) {
+        if name != original.name { key.name = name }
+        if category != original.category { key.category = category }
+        if tags != original.tags { key.tags = tags }
+        if notes != original.notes { key.notes = notes }
     }
 }
 
@@ -303,6 +336,7 @@ public struct ManagedHost: Codable, Sendable, Identifiable, Equatable {
     public var user: String
     public var port: Int
     public var keyID: UUID?
+    public var inheritsSSHConfig: Bool?
     public var serverAliveInterval: Int
     public var serverAliveCountMax: Int
     public var extraOptions: String
@@ -335,6 +369,8 @@ public struct ManagedHost: Codable, Sendable, Identifiable, Equatable {
 
 public enum HostValidationError: Error, LocalizedError, Sendable, Equatable {
     case invalidField(field: String, value: String)
+    case duplicateAlias(String, String)
+    case invalidPortText
     case invalidPort(Int)
     case forbiddenOption(String)
 
@@ -342,6 +378,9 @@ public enum HostValidationError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .invalidField(let field, let value):
             return "主机字段「\(field)」不合法：\(value.debugDescription)（不能为空，不能含空白、控制字符、引号、#、通配符，不能以 - 开头）"
+        case .duplicateAlias(let alias, let destination):
+            return "别名「\(alias)」已用于 \(destination)，请换一个别名"
+        case .invalidPortText: return "请输入 1–65535 之间的整数端口"
         case .invalidPort(let port):
             return "端口 \(port) 超出范围 1–65535"
         case .forbiddenOption(let keyword):
@@ -351,6 +390,12 @@ public enum HostValidationError: Error, LocalizedError, Sendable, Equatable {
 }
 
 extension ManagedHost {
+    public static func parsePort(_ text: String) throws -> Int {
+        guard let port = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { throw HostValidationError.invalidPortText }
+        guard (1...65_535).contains(port) else { throw HostValidationError.invalidPort(port) }
+        return port
+    }
+
     /// ssh_config keywords rejected in `extraOptions`.
     /// Hosts can arrive from imported `.keysentry` bundles, i.e. untrusted input, and are rendered into
     /// `~/.ssh/config.d/keysentry.conf`. These keywords run local commands or load native code on the next
@@ -568,6 +613,13 @@ public struct GitIdentityRoute: Codable, Sendable, Identifiable, Equatable, Hash
         }
 
         return (normalizeHost(fallbackHost), normalizePathPrefix(trimmed))
+    }
+
+    /// An explicit URL port is a presentation hint; Git identity routes match across ports.
+    public static func explicitPort(in input: String) -> Int? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+        guard text.contains("://") else { return nil }
+        return URLComponents(string: text)?.port
     }
 
     private static func stripUserAndPort(from authority: String) -> String {
@@ -955,6 +1007,10 @@ public struct RotationTarget: Codable, Sendable, Equatable, Identifiable {
     public var completedAt: Date?
     public var verifiedWithNewKey: Bool
 
+    public func matchesEndpoint(of host: ManagedHost) -> Bool {
+        testHost?.lowercased() == host.hostName.lowercased() && testUser == host.user && testPort == host.port
+    }
+
     public init(
         id: UUID = UUID(),
         label: String,
@@ -985,6 +1041,8 @@ public struct KeyRotationPlan: Codable, Sendable, Equatable, Identifiable {
     public var oldKeyID: UUID
     public var newKeyID: UUID
     public var targets: [RotationTarget]
+    /// Missing in plans built before audit targets were matched by user, host and port.
+    public var accountsReconciled: Bool?
     public var createdAt: Date
     public var completedAt: Date?
 
@@ -1000,6 +1058,7 @@ public struct KeyRotationPlan: Codable, Sendable, Equatable, Identifiable {
         self.oldKeyID = oldKeyID
         self.newKeyID = newKeyID
         self.targets = targets
+        self.accountsReconciled = true
         self.createdAt = createdAt
         self.completedAt = completedAt
     }
@@ -1014,6 +1073,24 @@ public struct KeyRotationPlan: Codable, Sendable, Equatable, Identifiable {
 
     public var isAllCompleted: Bool {
         !targets.isEmpty && completedCount == totalCount
+    }
+
+    public func retirementNotes(hosts: [ManagedHost], gitRoutes: [GitIdentityRoute]) -> [String] {
+        var notes: [String] = []
+        let bound = hosts.filter { $0.keyID == oldKeyID }.count
+        if bound > 0 { notes.append("\(bound) 个主机账号仍绑定旧密钥") }
+        let routes = gitRoutes.filter { $0.keyID == oldKeyID }.map(\.displayPattern).sorted()
+        if !routes.isEmpty { notes.append("仍有 Git 规则使用旧密钥：" + routes.joined(separator: "、")) }
+        let unverified = targets.filter { target in
+            guard target.verifiedWithNewKey else { return true }
+            // Older vaults may hold a verification from before the linked host was edited.
+            guard let id = target.hostID, let host = hosts.first(where: { $0.id == id }) else { return false }
+            return !target.matchesEndpoint(of: host)
+        }.count
+        if unverified > 0 { notes.append("\(unverified) 个目标尚未验证新密钥") }
+        if targets.isEmpty { notes.append("尚未登记轮换目标") }
+        else if !isAllCompleted { notes.append("\(totalCount - completedCount) 个目标尚未完成切换") }
+        return notes
     }
 
     public var progressFraction: Double {
@@ -1072,6 +1149,97 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         auditLog = try c.decodeIfPresent([SigningAuditEntry].self, forKey: .auditLog) ?? []
         rotationPlans = try c.decodeIfPresent([KeyRotationPlan].self, forKey: .rotationPlans) ?? []
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+}
+
+extension VaultPayload {
+    public func gitRouteConflict(for route: GitIdentityRoute) -> String? {
+        guard let other = gitRoutes.first(where: { $0.id != route.id && $0.routeKey == route.routeKey }) else { return nil }
+        let name = keys.first { $0.id == other.keyID }?.name ?? "已移除的密钥"
+        return "「\(other.displayPattern)」已绑定「\(name)」。请改用其他路径，或编辑已有规则。"
+    }
+
+    public mutating func saveGitRoute(_ route: GitIdentityRoute, editing: Bool) throws {
+        try route.validate()
+        guard keys.contains(where: { $0.id == route.keyID }) else { throw VaultError.ioFailed("所选密钥已被删除") }
+        if let conflict = gitRouteConflict(for: route) { throw VaultError.ioFailed(conflict) }
+        if let index = gitRoutes.firstIndex(where: { $0.id == route.id }) {
+            gitRoutes[index] = route
+        } else if editing {
+            throw VaultError.ioFailed("这条规则已被删除")
+        } else {
+            gitRoutes.append(route)
+        }
+    }
+
+    /// Reorder only visible rows so a filtered move preserves the positions of hidden hosts.
+    public mutating func moveHost(_ id: UUID, relativeTo anchor: UUID, after: Bool, visibleIDs: Set<UUID>) {
+        guard id != anchor else { return }
+        let slots = hosts.indices.filter { visibleIDs.contains(hosts[$0].id) }
+        var visible = slots.map { hosts[$0] }
+        guard let source = visible.firstIndex(where: { $0.id == id }),
+              let target = visible.firstIndex(where: { $0.id == anchor }) else { return }
+        let moving = visible.remove(at: source)
+        let insertion = target - (source < target ? 1 : 0) + (after ? 1 : 0)
+        visible.insert(moving, at: insertion)
+        for (slot, host) in zip(slots, visible) { hosts[slot] = host }
+    }
+
+    public func matchingHosts(for target: ManagedHost) -> [ManagedHost] {
+        hosts.filter { $0.hostName.caseInsensitiveCompare(target.hostName) == .orderedSame && $0.port == target.port && $0.user == target.user }
+    }
+
+    public func takeoverHost(for target: ManagedHost, selectedAlias: String?) throws -> ManagedHost {
+        let matches = matchingHosts(for: target)
+        if let selectedAlias {
+            if let existing = matches.first(where: { $0.alias.caseInsensitiveCompare(selectedAlias) == .orderedSame }) { return existing }
+        } else {
+            guard matches.count <= 1 else { throw VaultError.ioFailed("此账号有多个主机别名，请选择要接管的别名") }
+            if let existing = matches.first { return existing }
+        }
+        var host = target
+        host.alias = selectedAlias ?? target.alias
+        if let conflict = aliasConflict(for: host.alias, excluding: nil) { throw conflict }
+        try host.validate()
+        return host
+    }
+
+    public func aliasConflict(for alias: String, excluding id: UUID?) -> HostValidationError? {
+        guard let other = hosts.first(where: { $0.id != id && $0.alias.caseInsensitiveCompare(alias) == .orderedSame }) else { return nil }
+        return .duplicateAlias(alias, "\(other.user)@\(other.hostName):\(other.port)")
+    }
+
+    public mutating func saveHost(_ host: ManagedHost, now: Date = Date()) throws {
+        try host.validate()
+        if let error = aliasConflict(for: host.alias, excluding: host.id) { throw error }
+        if let index = hosts.firstIndex(where: { $0.id == host.id }) { hosts[index] = host }
+        else { hosts.append(host) }
+
+        for pi in rotationPlans.indices {
+            let newID = rotationPlans[pi].newKeyID
+            for ti in rotationPlans[pi].targets.indices {
+                var target = rotationPlans[pi].targets[ti]
+                guard target.kind == .managedHost else { continue }
+                let sameAccount = target.matchesEndpoint(of: host)
+                // A linked target belongs to its host ID even when two aliases share an endpoint.
+                if let linkedID = target.hostID {
+                    guard linkedID == host.id else { continue }
+                } else {
+                    guard sameAccount,
+                          hosts.filter({ target.matchesEndpoint(of: $0) }).count == 1 else { continue }
+                }
+                target.hostID = host.id
+                target.testHost = host.hostName
+                target.testUser = host.user
+                target.testPort = host.port
+                target.label = host.alias
+                target.isCompleted = host.keyID == newID
+                target.completedAt = target.isCompleted ? (target.completedAt ?? now) : nil
+                if !sameAccount || !target.isCompleted { target.verifiedWithNewKey = false }
+                rotationPlans[pi].targets[ti] = target
+            }
+            rotationPlans[pi].completedAt = rotationPlans[pi].isAllCompleted ? now : nil
+        }
     }
 }
 

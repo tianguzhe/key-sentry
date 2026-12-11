@@ -13,6 +13,7 @@
 		436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */; };
 		49C45E3C898A4224E819F1E0 /* KeySentryApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */; };
 		4A816F0F5023ABD5F6CA2916 /* MainWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */; };
+		537D4D01AEC59728F48A613B /* OrderedHostList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DBB7117B31948DC507BA491 /* OrderedHostList.swift */; };
 		708C6EEB71F8A19D7F23CC7D /* KeySentryCore in Frameworks */ = {isa = PBXBuildFile; productRef = 549F90CB2676E5AE1E39858C /* KeySentryCore */; };
 		8B64F82A940E7A53D785FE3F /* KeySentryAudit in Frameworks */ = {isa = PBXBuildFile; productRef = 475A5630FE4E6541F9952832 /* KeySentryAudit */; };
 		97D1F6169D269559EDE596B7 /* KeySentryAgent in Frameworks */ = {isa = PBXBuildFile; productRef = 13233C9C9AF669E6A2BC7BCD /* KeySentryAgent */; };
@@ -27,6 +28,7 @@
 		5BA5514AD759D267933C8FC7 /* VaultGateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultGateView.swift; sourceTree = "<group>"; };
 		600B049C314D7AF526948A4E /* WorkspaceDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceDesign.swift; sourceTree = "<group>"; };
 		67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeysAndHostsViews.swift; sourceTree = "<group>"; };
+		9DBB7117B31948DC507BA491 /* OrderedHostList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrderedHostList.swift; sourceTree = "<group>"; };
 		AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MigrationAndAuditViews.swift; sourceTree = "<group>"; };
 		B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeySentryApp.swift; sourceTree = "<group>"; };
 		C0322732D36F496B457CEDB1 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
@@ -73,6 +75,7 @@
 				B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */,
 				39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */,
 				AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */,
+				9DBB7117B31948DC507BA491 /* OrderedHostList.swift */,
 				5BA5514AD759D267933C8FC7 /* VaultGateView.swift */,
 				600B049C314D7AF526948A4E /* WorkspaceDesign.swift */,
 			);
@@ -169,6 +172,7 @@
 				436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */,
 				4A816F0F5023ABD5F6CA2916 /* MainWorkspaceView.swift in Sources */,
 				3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */,
+				537D4D01AEC59728F48A613B /* OrderedHostList.swift in Sources */,
 				CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */,
 				D4E55B41731000B06DE59075 /* WorkspaceDesign.swift in Sources */,
 			);

@@ -741,38 +741,38 @@ public enum OpenSSHKeyCodec {
 
     // MARK: - Ephemeral Secure Temp File & Secure Shredding
 
-    /// Overwrites a file with random bytes and zeros, then deletes it.
+    /// Unlinks a file and best-effort overwrites its contents through the open descriptor.
     ///
     /// Best effort only: on APFS (copy-on-write) and SSDs (wear levelling, TRIM) the overwrite usually lands on new
     /// blocks, so the original data may remain physically recoverable. Real protection for data at rest is FileVault.
     /// UI copy must not promise an unrecoverable erase.
     public static func secureDeleteFile(at url: URL) throws {
-        let fm = FileManager.default
         let path = url.path
         var st = stat()
         guard lstat(path, &st) == 0 else {
             if errno == ENOENT { return }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        let fileType = st.st_mode & S_IFMT
-        // Never follow symlinks when overwriting: doing so would corrupt whatever the symlink points to.
-        if fileType == S_IFREG, st.st_size > 0 {
-            let size = Int(min(st.st_size, Int64(16 * 1024 * 1024)))
-            let fd = open(path, O_WRONLY | O_NOFOLLOW)
-            if fd >= 0 {
-                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                defer { try? handle.close() }
-                if let rand = try? VaultCrypto.randomBytes(size) {
-                    try? handle.seek(toOffset: 0)
-                    try? handle.write(contentsOf: rand)
-                }
-                let zeros = Data(repeating: 0, count: size)
-                try? handle.seek(toOffset: 0)
-                try? handle.write(contentsOf: zeros)
-                try? handle.synchronize()
-            }
+        var handle: FileHandle?
+        if st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1, st.st_size > 0 {
+            let fd = open(path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            if fd >= 0 { handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true) }
         }
-        try fm.removeItem(at: url)
+        defer { try? handle?.close() }
+
+        // If unlink fails, the caller can put the claimed entry back with its contents intact.
+        guard unlink(path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var unlinked = stat()
+        guard let handle, fstat(handle.fileDescriptor, &unlinked) == 0,
+              unlinked.st_dev == st.st_dev, unlinked.st_ino == st.st_ino,
+              unlinked.st_nlink == 0 else { return }
+        let size = Int(min(unlinked.st_size, Int64(16 * 1024 * 1024)))
+        if let random = try? VaultCrypto.randomBytes(size) {
+            try? handle.write(contentsOf: random)
+        }
+        try? handle.seek(toOffset: 0)
+        try? handle.write(contentsOf: Data(repeating: 0, count: size))
+        try? handle.synchronize()
     }
 }
 

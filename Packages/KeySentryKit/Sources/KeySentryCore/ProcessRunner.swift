@@ -30,7 +30,8 @@ public enum ProcessRunner {
         _ executable: String,
         arguments: [String],
         environment: [String: String]? = nil,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        onLaunch: (@Sendable (Int32) -> Void)? = nil
     ) throws -> Output {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
@@ -45,6 +46,7 @@ public enum ProcessRunner {
         proc.terminationHandler = { _ in exited.signal() }
 
         try proc.run()
+        onLaunch?(proc.processIdentifier)
 
         let outBox = DataBox()
         let errBox = DataBox()

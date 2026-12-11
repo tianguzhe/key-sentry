@@ -173,6 +173,65 @@ struct WorkspaceButtonStyle: ButtonStyle {
     }
 }
 
+struct WorkspaceMenu<Items: View>: View {
+    let title: String
+    let icon: String
+    @ViewBuilder let items: () -> Items
+
+    init(_ title: String, icon: String, @ViewBuilder items: @escaping () -> Items) {
+        self.title = title
+        self.icon = icon
+        self.items = items
+    }
+
+    var body: some View {
+        Menu(content: items) {
+            HStack(spacing: 5) {
+                Label(title, systemImage: icon)
+                Image(systemName: "chevron.down").font(.caption2).accessibilityHidden(true)
+            }
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(WorkspaceButtonStyle())
+        .fixedSize()
+    }
+}
+
+struct WorkspaceSegmentedControl<Value: Hashable>: View {
+    let title: String
+    let options: [Value]
+    @Binding var selection: Value
+    let label: (Value) -> String
+    @FocusState private var focused: Value?
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { value in
+                Button { selection = value } label: {
+                    Text(label(value)).lineLimit(1).fixedSize()
+                }
+                .buttonStyle(WorkspaceButtonStyle(kind: selection == value ? .primary : .quiet))
+                .focused($focused, equals: value)
+                .accessibilityAddTraits(selection == value ? [.isSelected] : [])
+            }
+        }
+        .padding(3)
+        .background(Color.ksInset, in: RoundedRectangle(cornerRadius: 8))
+        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.ksLine).allowsHitTesting(false) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+        .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
+            guard let focused, let index = options.firstIndex(of: focused) else { return .ignored }
+            let next = index + (press.key == .leftArrow ? -1 : 1)
+            guard options.indices.contains(next) else { return .handled }
+            selection = options[next]
+            self.focused = options[next]
+            return .handled
+        }
+    }
+}
+
 struct WorkspacePageHeader<Actions: View>: View {
     var title: String
     var subtitle: String
@@ -544,6 +603,7 @@ struct WorkspaceRecordRow: View {
     var icon: String
     var selected: Bool
     var warning: Bool = false
+    var reorderable: Bool = false
 
     var body: some View {
         HStack(spacing: 9) {
@@ -564,6 +624,10 @@ struct WorkspaceRecordRow: View {
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
 
+            if reorderable {
+                Image(systemName: "line.3.horizontal").font(.caption2).foregroundStyle(Color.ksMuted)
+                    .help("上下拖动以调整顺序").accessibilityHidden(true)
+            }
             if warning {
                 Image(systemName: "exclamationmark.triangle")
                     .foregroundStyle(Color.ksWarning)

@@ -5,6 +5,8 @@ import Foundation
 import Security
 
 public enum VaultError: Error, LocalizedError, Sendable {
+    case inUse
+    case protectedDestination
     case alreadyExists
     case vaultNotFound
     case locked
@@ -15,6 +17,8 @@ public enum VaultError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case .inUse: return "另一份 KeySentry 正在使用此文件，请切换到已打开的应用"
+        case .protectedDestination: return "此位置用于当前保险库，请另选导出文件"
         case .alreadyExists: return "保险库已存在"
         case .vaultNotFound: return "未找到保险库文件"
         case .locked: return "保险库当前处于锁定状态，请先解锁"
@@ -237,10 +241,30 @@ public enum VaultCrypto {
     }
 }
 
+public struct BackupImportReport: Sendable {
+    public fileprivate(set) var addedKeys = 0
+    public fileprivate(set) var addedHosts = 0
+    public fileprivate(set) var duplicateKeys: [String] = []
+    public fileprivate(set) var duplicateHosts: [String] = []
+    public fileprivate(set) var failedKeys: [String] = []
+    public fileprivate(set) var failedHosts: [String] = []
+    public fileprivate(set) var notes: [String] = []
+
+    public var summary: String {
+        "密钥：成功 \(addedKeys)，重复 \(duplicateKeys.count)，失败 \(failedKeys.count)；主机：成功 \(addedHosts)，重复 \(duplicateHosts.count)，失败 \(failedHosts.count)"
+    }
+
+    public var details: [String] {
+        failedKeys.map { "密钥失败 · " + $0 } + failedHosts.map { "主机失败 · " + $0 }
+            + duplicateKeys.map { "重复密钥 · " + $0 } + duplicateHosts.map { "重复主机 · " + $0 } + notes
+    }
+}
+
 public actor VaultStore {
     public let vaultURL: URL
     public let kdfParameters: Argon2Parameters
 
+    private var writerLease: ExclusiveFileLease?
     private var vaultID: UUID?
     private var salt: Data?
     private var activeKDF: Argon2Parameters?
@@ -248,7 +272,7 @@ public actor VaultStore {
     private var payload: VaultPayload?
 
     public init(vaultURL: URL = KeySentryPaths.vaultFileURL, kdfParameters: Argon2Parameters = .standard) {
-        self.vaultURL = vaultURL
+        self.vaultURL = vaultURL.resolvingSymlinksInPath().standardizedFileURL
         self.kdfParameters = kdfParameters
     }
 
@@ -261,6 +285,7 @@ public actor VaultStore {
     }
 
     public func createNew(masterPassword: String) throws -> VaultPayload {
+        let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         guard !isInitialized else { throw VaultError.alreadyExists }
         let id = UUID()
         let salt = try VaultCrypto.randomBytes(16)
@@ -278,17 +303,20 @@ public actor VaultStore {
         self.salt = salt
         self.activeKDF = kdfParameters
         self.activeKey = key
+        self.writerLease = lease
         self.payload = initial
         return initial
     }
 
     public func unlock(masterPassword: String) throws -> VaultPayload {
+        let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         let envelope = try readEnvelope(from: vaultURL)
         let (opened, key) = try VaultCrypto.openReturningKey(envelope: envelope, password: masterPassword, expectedPurpose: "vault")
         self.vaultID = envelope.vaultID
         self.salt = envelope.salt
         self.activeKDF = envelope.kdf
         self.activeKey = key
+        self.writerLease = lease
         self.payload = opened
         return opened
     }
@@ -297,6 +325,7 @@ public actor VaultStore {
         self.activeKDF = nil
         self.activeKey = nil
         self.payload = nil
+        self.writerLease = nil
     }
 
     public func currentPayload() throws -> VaultPayload {
@@ -322,6 +351,15 @@ public actor VaultStore {
         return current
     }
 
+    /// Serialize deletion with key removal and vault locking.
+    public func removeMigratedFile(at url: URL, snapshot: KeyFileSnapshot, fingerprint: String) throws {
+        guard let payload else { throw VaultError.locked }
+        guard payload.keys.contains(where: { $0.fingerprintSHA256 == fingerprint }) else {
+            throw VaultError.ioFailed("保险库中未找到对应私钥，已保留原文件")
+        }
+        try snapshot.remove(at: url, fingerprint: fingerprint)
+    }
+
     public func changeMasterPassword(currentPassword: String, newPassword: String) throws {
         let current = try unlock(masterPassword: currentPassword)
         let newID = self.vaultID ?? UUID()
@@ -342,6 +380,19 @@ public actor VaultStore {
         self.payload = current
     }
 
+    public nonisolated func validateExportDestination(_ destination: URL) throws {
+        let path = destination.resolvingSymlinksInPath().standardizedFileURL.path
+        var item = stat()
+        let exists = stat(path, &item) == 0
+        for protected in [vaultURL, ExclusiveFileLease.lockURL(for: vaultURL)] {
+            var original = stat()
+            if path == protected.path || (exists && stat(protected.path, &original) == 0
+                && original.st_dev == item.st_dev && original.st_ino == item.st_ino) {
+                throw VaultError.protectedDestination
+            }
+        }
+    }
+
     /// Exports the entire vault (or selected keys/hosts) as a high-strength `.keysentry` encrypted bundle.
     public func exportEncryptedBundle(
         to destinationURL: URL,
@@ -349,6 +400,7 @@ public actor VaultStore {
         selectedKeyIDs: Set<UUID>? = nil
     ) throws {
         guard let current = payload, let vaultID else { throw VaultError.locked }
+        try validateExportDestination(destinationURL)
         var exportPayload = current
         if let selectedKeyIDs {
             exportPayload.keys = current.keys.filter { selectedKeyIDs.contains($0.id) }
@@ -376,53 +428,16 @@ public actor VaultStore {
     /// Bundles are untrusted input: keys are re-parsed and self-tested (recomputing public blobs/fingerprints/lines),
     /// and hosts failing `ManagedHost.validate()` are dropped and counted in `skippedHosts`.
     public func importEncryptedBundle(from sourceURL: URL, exportPassword: String) throws -> (addedKeys: Int, addedHosts: Int, skippedHosts: Int) {
+        let report = try importEncryptedBundleWithReport(from: sourceURL, exportPassword: exportPassword)
+        return (report.addedKeys, report.addedHosts, report.failedHosts.count)
+    }
+
+    public func importEncryptedBundleWithReport(from sourceURL: URL, exportPassword: String, localSSHHosts: [ManagedHost] = []) throws -> BackupImportReport {
+        guard var current = payload, let activeKey, let salt, let vaultID else { throw VaultError.locked }
         let envelope = try readEnvelope(from: sourceURL)
         let imported = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
-        guard var current = payload, let activeKey, let salt, let vaultID else {
-            throw VaultError.locked
-        }
-        var addedKeys = 0
-        var addedHosts = 0
-        var existingFingerprints = Set(current.keys.map(\.fingerprintSHA256))
-        var keyIDRemap: [UUID: UUID] = [:]
-        let verifiedKeys = Self.sanitizeImportedKeys(imported.keys)
-        for key in verifiedKeys {
-            if let match = current.keys.first(where: { $0.fingerprintSHA256 == key.fingerprintSHA256 }) {
-                keyIDRemap[key.id] = match.id
-            } else if existingFingerprints.insert(key.fingerprintSHA256).inserted {
-                current.keys.append(key)
-                keyIDRemap[key.id] = key.id
-                addedKeys += 1
-            }
-        }
-        var existingAliases = Set(current.hosts.map(\.alias))
-        let (safeHosts, skippedHosts) = Self.partitionSafeHosts(imported.hosts)
-        let validKeyIDs = Set(current.keys.map(\.id))
-        for var host in safeHosts {
-            if let kid = host.keyID {
-                if let mapped = keyIDRemap[kid] {
-                    host.keyID = mapped
-                } else if !validKeyIDs.contains(kid) {
-                    host.keyID = nil
-                }
-            }
-            if existingAliases.insert(host.alias).inserted {
-                current.hosts.append(host)
-                addedHosts += 1
-            }
-        }
-        var existingRouteKeys = Set(current.gitRoutes.map(\.routeKey))
-        for var route in imported.gitRoutes {
-            guard (try? route.validate()) != nil else { continue }
-            if let mapped = keyIDRemap[route.keyID] {
-                route.keyID = mapped
-            } else if !validKeyIDs.contains(route.keyID) {
-                continue
-            }
-            if existingRouteKeys.insert(route.routeKey).inserted {
-                current.gitRoutes.append(route)
-            }
-        }
+        var report = BackupImportReport()
+        _ = Self.mergeRecords(imported, into: &current, localSSHHosts: localSSHHosts, report: &report)
         current.updatedAt = Date()
         let outEnvelope = try VaultCrypto.sealWithKey(
             payload: current,
@@ -433,42 +448,35 @@ public actor VaultStore {
         )
         try writeEnvelope(outEnvelope)
         self.payload = current
-        return (addedKeys, addedHosts, skippedHosts)
+        return report
     }
 
     /// Creates a brand new vault directly from an encrypted `.keysentry` backup (migration to a new Mac).
     /// Keys are re-validated via sign/verify self-test and hosts failing `ManagedHost.validate()` are dropped.
     public func restoreNewVault(from sourceURL: URL, exportPassword: String, newMasterPassword: String) throws -> (payload: VaultPayload, skippedHosts: Int) {
+        let restored = try restoreNewVaultWithReport(from: sourceURL, exportPassword: exportPassword, newMasterPassword: newMasterPassword)
+        return (restored.payload, restored.report.failedHosts.count)
+    }
+
+    public func restoreNewVaultWithReport(from sourceURL: URL, exportPassword: String, newMasterPassword: String, localSSHHosts: [ManagedHost] = []) throws -> (payload: VaultPayload, report: BackupImportReport) {
+        let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         guard !isInitialized else { throw VaultError.alreadyExists }
         let envelope = try readEnvelope(from: sourceURL)
-        var restored = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
-        restored.keys = Self.sanitizeImportedKeys(restored.keys)
-        let validKeyIDs = Set(restored.keys.map(\.id))
-        let (safeHosts, skippedHosts) = Self.partitionSafeHosts(restored.hosts)
-        var seenAliases = Set<String>()
-        restored.hosts = safeHosts.compactMap { host in
-            guard seenAliases.insert(host.alias).inserted else { return nil }
-            var copy = host
-            if let kid = copy.keyID, !validKeyIDs.contains(kid) {
-                copy.keyID = nil
-            }
-            return copy
-        }
-        var seenRouteKeys = Set<String>()
-        restored.gitRoutes = restored.gitRoutes.compactMap { route in
-            guard (try? route.validate()) != nil,
-                  validKeyIDs.contains(route.keyID),
-                  seenRouteKeys.insert(route.routeKey).inserted else {
-                return nil
-            }
-            return route
-        }
+        let source = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
+        var restored = source
+        restored.keys = []
+        restored.hosts = []
+        restored.gitRoutes = []
+        var report = BackupImportReport()
+        let keyIDs = Self.mergeRecords(source, into: &restored, localSSHHosts: localSSHHosts, report: &report)
         let validHostIDs = Set(restored.hosts.map(\.id))
         restored.rotationPlans = restored.rotationPlans.compactMap { plan in
-            guard validKeyIDs.contains(plan.oldKeyID), validKeyIDs.contains(plan.newKeyID) else {
+            guard let oldID = keyIDs[plan.oldKeyID], let newID = keyIDs[plan.newKeyID], oldID != newID else {
                 return nil
             }
             var copy = plan
+            copy.oldKeyID = oldID
+            copy.newKeyID = newID
             copy.targets = plan.targets.map { t in
                 var tc = t
                 if let hid = tc.hostID, !validHostIDs.contains(hid) {
@@ -493,18 +501,25 @@ public actor VaultStore {
         self.salt = salt
         self.activeKDF = kdfParameters
         self.activeKey = key
+        self.writerLease = lease
         self.payload = restored
-        return (restored, skippedHosts)
+        return (restored, report)
     }
 
     /// Re-parses and self-tests keys coming from an untrusted `.keysentry` bundle so spoofed fingerprints,
     /// mismatched public/private blobs, injected newlines in `publicKeyLine`, or mismatched certs cannot enter the vault.
-    private static func sanitizeImportedKeys(_ keys: [ManagedSSHKey]) -> [ManagedSSHKey] {
-        var result: [ManagedSSHKey] = []
-        var seenFingerprints = Set<String>()
-        for rawKey in keys {
-            guard let material = try? OpenSSHKeyCodec.importPrivateKey(rawKey.privateKeyOpenSSH, passphrase: nil),
-                  seenFingerprints.insert(material.fingerprintSHA256).inserted else {
+    private static func mergeRecords(_ source: VaultPayload, into current: inout VaultPayload, localSSHHosts: [ManagedHost], report: inout BackupImportReport) -> [UUID: UUID] {
+        var fingerprints: [String: UUID] = [:]
+        for key in current.keys { fingerprints[key.fingerprintSHA256] = key.id }
+        let originalIDs = Set(current.keys.map(\.id))
+        let incomingIDs = Set(source.keys.map(\.id))
+        var usedIDs = originalIDs
+        var remapped: [UUID: UUID] = [:]
+        for rawKey in source.keys {
+            let material: ParsedPrivateKeyMaterial
+            do { material = try OpenSSHKeyCodec.importPrivateKey(rawKey.privateKeyOpenSSH, passphrase: nil) }
+            catch {
+                report.failedKeys.append("\(rawKey.name)（\(error.localizedDescription)）")
                 continue
             }
             var verifiedCert: CertificateInfo?
@@ -512,6 +527,16 @@ public actor VaultStore {
                let parsedCert = try? OpenSSHKeyCodec.parseCertificateLine(cert.rawCertLine),
                parsedCert.innerPublicKeyBlob == material.publicKeyBlob {
                 verifiedCert = parsedCert.info
+            }
+            if rawKey.certificate != nil && verifiedCert == nil { report.notes.append("证书校验失败 · " + rawKey.name) }
+            if let id = fingerprints[material.fingerprintSHA256] {
+                report.duplicateKeys.append(rawKey.name)
+                if let existing = current.keys.first(where: { $0.id == id }),
+                   let verifiedCert, verifiedCert.rawCertBlob != existing.certificate?.rawCertBlob {
+                    report.notes.append("「\(existing.name)」的备份证书与本机不同，已保留本机设置。请在密钥详情的「OpenSSH CA 证书」中核对并更新。")
+                }
+                remapped[rawKey.id] = id
+                continue
             }
             let safeComment = OpenSSHKeyCodec.sanitizePublicKeyComment(rawKey.comment.isEmpty ? material.comment : rawKey.comment)
             var copy = rawKey
@@ -526,17 +551,61 @@ public actor VaultStore {
             )
             copy.privateKeyOpenSSH = material.normalizedOpenSSHPEM
             copy.certificate = verifiedCert
-            result.append(copy)
+            if usedIDs.contains(copy.id) { copy.id = UUID() }
+            usedIDs.insert(copy.id)
+            fingerprints[material.fingerprintSHA256] = copy.id
+            remapped[rawKey.id] = copy.id
+            current.keys.append(copy)
+            report.addedKeys += 1
         }
-        return result
-    }
-
-    private static func partitionSafeHosts(_ hosts: [ManagedHost]) -> (safe: [ManagedHost], skipped: Int) {
-        let safe = hosts.filter { (try? $0.validate()) != nil }
-        return (safe, hosts.count - safe.count)
+        let localByAlias = Dictionary(grouping: localSSHHosts) { $0.alias.lowercased() }
+        var conflictingAliases = Set<String>()
+        var aliases = Set(current.hosts.map { $0.alias.lowercased() })
+        var hostIDs = Set(current.hosts.map(\.id))
+        for var host in source.hosts {
+            do { try host.validate() }
+            catch {
+                report.failedHosts.append("\(host.alias)（\(error.localizedDescription)）")
+                continue
+            }
+            let alias = host.alias.lowercased()
+            if let local = localByAlias[alias]?.first(where: {
+                $0.hostName.caseInsensitiveCompare(host.hostName) != .orderedSame || $0.user != host.user || $0.port != host.port
+            }) {
+                conflictingAliases.insert(alias)
+                report.failedHosts.append("\(host.alias) · 备份 \(host.user)@\(host.hostName):\(host.port)，本机 \(local.user)@\(local.hostName):\(local.port)。已跳过此主机和密钥绑定，请在 SSH 主机页核对。")
+                continue
+            }
+            guard aliases.insert(host.alias.lowercased()).inserted else {
+                report.duplicateHosts.append(host.alias)
+                continue
+            }
+            if let original = host.keyID {
+                host.keyID = remapped[original] ?? (!incomingIDs.contains(original) && originalIDs.contains(original) ? original : nil)
+                if host.keyID == nil { report.notes.append("关联密钥未恢复 · " + host.alias) }
+            }
+            if hostIDs.contains(host.id) { host.id = UUID() }
+            hostIDs.insert(host.id)
+            current.hosts.append(host)
+            report.addedHosts += 1
+        }
+        var routeKeys = Set(current.gitRoutes.map(\.routeKey))
+        for var route in source.gitRoutes {
+            if conflictingAliases.contains(route.normalizedHost) {
+                report.notes.append("已跳过同名主机的 Git 路径路由 · " + route.displayPattern)
+                continue
+            }
+            guard (try? route.validate()) != nil,
+                  let keyID = remapped[route.keyID] ?? (!incomingIDs.contains(route.keyID) && originalIDs.contains(route.keyID) ? route.keyID : nil),
+                  routeKeys.insert(route.routeKey).inserted else { continue }
+            route.keyID = keyID
+            current.gitRoutes.append(route)
+        }
+        return remapped
     }
 
     private func writeEnvelope(_ envelope: VaultEnvelope, to url: URL? = nil) throws {
+        if let url { try validateExportDestination(url) }
         let target = url ?? vaultURL
         let dir = target.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

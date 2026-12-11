@@ -12,8 +12,20 @@ struct MigrationWizardView: View {
     @State private var customNames: [String: String] = [:]
     @State private var passphrases: [String: String] = [:]
     @State private var importExistingHosts: Bool = true
+    @State private var migrationResult: LocalMigrationResult?
+    @State private var migrating = false
     @State private var showShredConfirm: Bool = false
+    @State private var confirmedKeys: [DiscoveredLocalKey] = []
     @State private var showConnectivityTestSheet: Bool = false
+
+    private struct HostPreview: Identifiable {
+        let id = UUID()
+        let entries: [ParsedSSHHostEntry]
+        let keys: [DiscoveredLocalKey]
+    }
+    @State private var hostPreview: HostPreview?
+    @State private var loadingHosts = false
+    @State private var previewError: String?
 
     private var localKeys: [DiscoveredLocalKey] {
         appState.scanReport.localPrivateKeys
@@ -27,8 +39,10 @@ struct MigrationWizardView: View {
         VStack(spacing: 0) {
             WorkspacePageHeader(title: "零明文迁移", subtitle: "迁入现有私钥、验证连接，再删除原文件。") {
                 Button {
-                    appState.refreshScan()
-                    syncSelection()
+                    appState.performWorkspaceTask {
+                        await appState.refreshScan()
+                        syncSelection()
+                    }
                 } label: {
                     Label("重新扫描", systemImage: "arrow.clockwise")
                 }
@@ -44,8 +58,8 @@ struct MigrationWizardView: View {
                 MigrationStep(number: 1, title: "迁入私钥") {
                     VStack(alignment: .leading, spacing: 12) {
                         if localKeys.isEmpty {
-                            Label("在 ~/.ssh 中未发现私钥文件。", systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(Color.ksAccent)
+                            Label(appState.scanReport.isZeroPlaintextAchieved ? "在 ~/.ssh 中未发现私钥文件。" : "尚无法确认零明文，请查看风险扫描。", systemImage: appState.scanReport.isZeroPlaintextAchieved ? "checkmark.circle.fill" : "info.circle")
+                                .foregroundStyle(Color.ksMuted)
                         } else {
                             Text("在 ~/.ssh 中发现 \(localKeys.count) 个私钥文件。")
                                 .foregroundStyle(Color.ksMuted)
@@ -57,24 +71,33 @@ struct MigrationWizardView: View {
                             Toggle("同时导入 ~/.ssh/config 中已有 Host 并自动绑定对应密钥", isOn: $importExistingHosts)
                                 .font(.ksDetail)
 
-                            Button {
-                                let chosen = localKeys.filter { selectedPaths.contains($0.id) && !$0.alreadyInVault }
-                                let capturedPassphrases = passphrases
-                                passphrases.removeAll()
-                                Task {
-                                    _ = await appState.migrateLocalSelection(
-                                        keys: chosen,
-                                        customNames: customNames,
-                                        passphrases: capturedPassphrases,
-                                        importHosts: importExistingHosts
-                                    )
-                                    syncSelection()
-                                }
-                            } label: {
-                                Text("迁入选中密钥并启用接管")
+                            Button("迁入选中密钥并启用接管") {
+                                let keys = localKeys.filter { selectedPaths.contains($0.id) && !$0.alreadyInVault }
+                                if importExistingHosts { previewHosts(with: keys) }
+                                else { migrate(keys: keys, importHosts: false) }
                             }
                             .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                            .disabled(appState.isBusy || !localKeys.contains { selectedPaths.contains($0.id) && !$0.alreadyInVault })
+                            .disabled(appState.isBusy || migrating || loadingHosts || !localKeys.contains { selectedPaths.contains($0.id) && !$0.alreadyInVault })
+                        }
+                        Button("仅迁入 SSH 主机配置…") { previewHosts(with: []) }
+                            .buttonStyle(WorkspaceButtonStyle())
+                            .disabled(appState.isBusy || migrating || loadingHosts)
+                        if let previewError { Text(previewError).font(.ksDetail).foregroundStyle(Color.ksDanger) }
+                        if migrating {
+                            ProgressView("正在迁移…").controlSize(.small)
+                        } else if let result = migrationResult {
+                            Text(result.summary).font(.ksDetail)
+                            ForEach(Array(result.issues.enumerated()), id: \.offset) { _, message in
+                                Text(message).font(.ksDetail).foregroundStyle(Color.ksDanger)
+                            }
+                            if !result.issues.isEmpty {
+                                Button("只重试失败项") {
+                                    let aliases = result.failedHostAliases
+                                    migrate(keys: result.failedKeys, importHosts: result.retryHostList || !aliases.isEmpty,
+                                            onlyAliases: result.retryHostList && aliases.isEmpty ? nil : aliases, previousPaths: result.importedPaths)
+                                }
+                                .disabled(appState.isBusy)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -92,7 +115,7 @@ struct MigrationWizardView: View {
                         HStack {
                             Image(systemName: appState.isTakeoverEnabled ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                                 .foregroundStyle(appState.isTakeoverEnabled ? Color.ksAccent : .ksWarning)
-                            Text(appState.isTakeoverEnabled ? "SSH 自动接管已启用" : "SSH 自动接管未启用，可在左侧的 Agent 设置中开启")
+                            Text(appState.isTakeoverEnabled ? "SSH 自动接管已启用" : "SSH 自动接管未启用，可在顶部的 Agent 设置中开启")
                         }
                         HStack(spacing: 10) {
                             Button("导出加密备份") {
@@ -125,7 +148,7 @@ struct MigrationWizardView: View {
                             VStack(alignment: .leading, spacing: 7) {
                                 Text("删除前请验证连接并备份")
                                     .font(.ksBody.weight(.semibold))
-                                Text("只有已迁入保险库的私钥文件可以删除。KeySentry 会先覆写再删除原文件。")
+                                Text("只有已迁入保险库的私钥文件可以删除。删除前会再次核对原文件和保险库中的密钥。")
                                 Text("在 APFS 或 SSD 上，覆写无法保证物理擦除旧数据。请确认已开启 FileVault 全盘加密。")
                             }
                             .font(.ksBody)
@@ -139,6 +162,7 @@ struct MigrationWizardView: View {
 
                         if !readyToShredKeys.isEmpty {
                             Button(role: .destructive) {
+                                confirmedKeys = readyToShredKeys
                                 showShredConfirm = true
                             } label: {
                                 Label("删除 \(readyToShredKeys.count) 个已迁入的原文件", systemImage: "trash")
@@ -154,16 +178,47 @@ struct MigrationWizardView: View {
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .padding(.bottom, WorkspaceMetrics.pageBottomInset)
         }
-        .onAppear {
-            appState.refreshScan()
+        .task {
+            await appState.refreshScan()
             syncSelection()
+        }
+        .sheet(item: $hostPreview) { preview in
+            VStack(alignment: .leading, spacing: 14) {
+                WorkspaceSheetHeader(title: "核对主机迁移", icon: "server.rack",
+                                     detail: "下方预览静态配置。实际登录沿用原 SSH 配置，包括动态 Match 条件。")
+                if preview.entries.isEmpty {
+                    Text("当前 SSH 配置没有可迁入的主机别名。").foregroundStyle(Color.ksMuted)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 9) {
+                            ForEach(preview.entries) { entry in
+                                Text(entry.alias).font(.ksLabel)
+                                Text("\(entry.user)@\(entry.hostName):\(entry.port)").font(.ksMono)
+                                Text(bindingSummary(for: entry, keys: preview.keys)).font(.ksDetail).foregroundStyle(Color.ksMuted)
+                                Divider()
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxHeight: 350)
+                }
+                WorkspaceSheetFooter {
+                    Spacer()
+                    Button("取消") { hostPreview = nil }.keyboardShortcut(.cancelAction)
+                    Button("确认迁入") {
+                        hostPreview = nil
+                        migrate(keys: preview.keys, importHosts: true, onlyAliases: Set(preview.entries.map { $0.alias.lowercased() }))
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    .disabled(preview.entries.isEmpty && preview.keys.isEmpty)
+                }
+            }.padding(24).frame(width: 470)
         }
         .sheet(isPresented: $showConnectivityTestSheet) {
             ConnectivityTestSheet(appState: appState, initialKeyID: nil)
         }
-        .confirmationDialog("确认永久安全销毁 \(readyToShredKeys.count) 个本地明文私钥？", isPresented: $showShredConfirm) {
+        .confirmationDialog("确认永久安全销毁 \(confirmedKeys.count) 个本地明文私钥？", isPresented: $showShredConfirm) {
             Button("确认删除原文件", role: .destructive) {
-                appState.shredMigratedLocalFiles(readyToShredKeys)
+                let keys = confirmedKeys
+                appState.performWorkspaceTask { await appState.shredMigratedLocalFiles(keys) }
             }
         } message: {
             Text("这些密钥已安全保存在 KeySentry 加密保险库中。原文件删除后，磁盘上可能残留的旧数据块需依赖 FileVault 保护。")
@@ -229,6 +284,49 @@ struct MigrationWizardView: View {
         .padding(.vertical, 5)
     }
 
+    private func previewHosts(with keys: [DiscoveredLocalKey]) {
+        guard !loadingHosts else { return }
+        loadingHosts = true
+        previewError = nil
+        appState.performWorkspaceTask {
+            defer { loadingHosts = false }
+            do {
+                let entries = try await Task.detached {
+                    try SSHConfigManager.readExistingHosts(from: KeySentryPaths.sshConfigURL, includeManaged: false)
+                }.value
+                hostPreview = HostPreview(entries: entries, keys: keys)
+            } catch { previewError = error.localizedDescription }
+        }
+    }
+
+    private func bindingSummary(for entry: ParsedSSHHostEntry, keys: [DiscoveredLocalKey]) -> String {
+        if appState.payload.hosts.contains(where: { $0.alias.caseInsensitiveCompare(entry.alias) == .orderedSame }) { return "已存在，将跳过" }
+        if let id = appState.migrationKeyID(for: entry), let key = appState.payload.keys.first(where: { $0.id == id }) {
+            return "将新增 · 绑定「\(key.name)」"
+        }
+        let paths = Set(entry.identityFiles.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path })
+        if let key = keys.first(where: { paths.contains($0.fileURL.resolvingSymlinksInPath().path) }) {
+            return "将新增 · 等待迁入「\(key.fileName)」"
+        }
+        return "将新增 · 未绑定保险库密钥，沿用现有身份配置"
+    }
+
+    private func migrate(keys: [DiscoveredLocalKey], importHosts: Bool, onlyAliases: Set<String>? = nil, previousPaths: [String: UUID] = [:]) {
+        guard !migrating else { return }
+        migrating = true
+        let passwords = passphrases
+        passphrases.removeAll()
+        appState.performWorkspaceTask {
+            let result = await appState.migrateLocalSelection(keys: keys, customNames: customNames,
+                                                              passphrases: passwords, importHosts: importHosts,
+                                                              onlyHostAliases: onlyAliases, previousPaths: previousPaths)
+            migrationResult = result
+            migrating = false
+            syncSelection()
+            if !result.failedKeys.isEmpty { selectedPaths = Set(result.failedKeys.map(\.id)) }
+        }
+    }
+
     private func syncSelection() {
         selectedPaths = Set(localKeys.filter { !$0.alreadyInVault }.map(\.id))
         for item in localKeys where customNames[item.id] == nil {
@@ -282,8 +380,10 @@ struct RiskAuditView: View {
         VStack(spacing: 0) {
             WorkspacePageHeader(title: "风险扫描", subtitle: "检查本机 SSH 文件、密钥强度、证书有效期和审批策略。") {
                 Button {
-                    appState.refreshScan()
-                    appState.statusBanner = "已完成本地与保险库风险扫描。"
+                    appState.performWorkspaceTask {
+                        await appState.refreshScan()
+                        appState.statusBanner = "已完成本地与保险库风险扫描。"
+                    }
                 } label: {
                     Label("重新扫描", systemImage: "arrow.clockwise")
                 }
@@ -337,7 +437,7 @@ struct RiskAuditView: View {
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .padding(.bottom, WorkspaceMetrics.pageBottomInset)
         }
-        .onAppear { appState.refreshScan() }
+        .task { await appState.refreshScan() }
         .confirmationDialog(
             "确认永久删除本地明文私钥文件？",
             isPresented: Binding(
@@ -348,12 +448,12 @@ struct RiskAuditView: View {
             Button("确认覆写并删除", role: .destructive) {
                 if let target = findingPendingShred {
                     findingPendingShred = nil
-                    Task { await appState.remediate(target) }
+                    appState.performWorkspaceTask { await appState.remediate(target) }
                 }
             }
         } message: {
             if !appState.isTakeoverEnabled {
-                Text("当前尚未启用 KeySentry SSH 自动接管。建议先在左侧的 Agent 设置中开启「SSH 自动接管」并验证连通后再删除原文件。删除文件：\(findingPendingShred?.targetPath ?? "")")
+                Text("当前尚未启用 KeySentry SSH 自动接管。建议先在顶部的 Agent 设置中开启「SSH 自动接管」并验证连通后再删除原文件。删除文件：\(findingPendingShred?.targetPath ?? "")")
             } else {
                 Text("该密钥已在 KeySentry 加密保险库托管，将覆写并删除原文件：\(findingPendingShred?.targetPath ?? "")")
             }
@@ -362,29 +462,37 @@ struct RiskAuditView: View {
 
     private var summary: some View {
         let report = appState.scanReport
-        let color: Color = report.score >= 90 ? .ksSuccess : (report.score >= 60 ? .ksWarning : .ksDanger)
+
         return VStack(alignment: .leading, spacing: 16) {
             Text("SSH 安全评分")
                 .font(.ksLabel)
                 .foregroundStyle(Color.ksMuted)
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(report.score.formatted())
-                    .font(.system(size: 36, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.ksInk)
-                Text("/ 100").font(.ksMono).foregroundStyle(Color.ksMuted)
-            }
-            .accessibilityElement(children: .combine)
+            if let score = report.score {
+                let color: Color = score >= 90 ? .ksSuccess : (score >= 60 ? .ksWarning : .ksDanger)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(score.formatted())
+                        .font(.system(size: 36, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.ksInk)
+                    Text("/ 100").font(.ksMono).foregroundStyle(Color.ksMuted)
+                }
+                .accessibilityElement(children: .combine)
 
-            GeometryReader { proxy in
-                Capsule().fill(Color.ksInset)
-                    .overlay(alignment: .leading) {
-                        Capsule().fill(color).frame(width: proxy.size.width * CGFloat(report.score) / 100)
-                    }
-            }
-            .frame(height: 6)
-            .accessibilityHidden(true)
+                GeometryReader { proxy in
+                    Capsule().fill(Color.ksInset)
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(color).frame(width: proxy.size.width * CGFloat(score) / 100)
+                        }
+                }
+                .frame(height: 6)
+                .accessibilityHidden(true)
 
+            } else {
+                Text(report.uncheckedCount > 0 ? "覆盖不完整" : "等待扫描").font(.ksSectionTitle)
+                if report.uncheckedCount > 0 {
+                    Text("有 \(report.uncheckedCount) 项未检查，无法确认零明文。").font(.ksDetail)
+                }
+            }
             Divider()
 
             metric("高危", value: report.criticalCount, color: .ksDanger)
@@ -429,22 +537,19 @@ struct RiskAuditView: View {
     private func actionButton(for finding: RiskFinding) -> some View {
         switch finding.action {
         case .fixPermissions:
-            Button("一键修复权限") { Task { await appState.remediate(finding) } }
+            Button("一键修复权限") { appState.performWorkspaceTask { await appState.remediate(finding) } }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
         case .migrateToVault:
-            Button("去迁移托管") { Task { await appState.remediate(finding) } }
+            Button("去迁移托管") { appState.performWorkspaceTask { await appState.remediate(finding) } }
                 .buttonStyle(WorkspaceButtonStyle())
         case .shredPlaintextFile:
             Button("销毁磁盘明文", role: .destructive) { findingPendingShred = finding }
                 .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
-        case .deleteOrphanedPublicKey:
-            Button("清理残余公钥") { Task { await appState.remediate(finding) } }
-                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
         case .rotateWeakKey:
-            Button("轮换为 P-384") { Task { await appState.remediate(finding) } }
+            Button("轮换为 P-384") { appState.performWorkspaceTask { await appState.remediate(finding) } }
                 .buttonStyle(WorkspaceButtonStyle())
         case .tightenApprovalPolicy:
-            Button("改为每次确认") { Task { await appState.remediate(finding) } }
+            Button("改为每次确认") { appState.performWorkspaceTask { await appState.remediate(finding) } }
                 .buttonStyle(WorkspaceButtonStyle())
         case .none:
             EmptyView()
@@ -1152,9 +1257,9 @@ extension SigningDecision {
 
 struct BackupAndExportView: View {
     @Bindable var appState: AppState
+    @State private var exportError: String?
     @State private var exportPassword = ""
     @State private var exportConfirm = ""
-    @State private var importPassword = ""
     @State private var importURL: URL?
     @State private var showImportPasswordSheet = false
     @State private var currentMasterPassword = ""
@@ -1212,6 +1317,14 @@ struct BackupAndExportView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
+                        if let report = appState.lastBackupReport {
+                            WorkspaceSection(title: "最近一次恢复或合并") {
+                                Text(report.summary)
+                                ForEach(Array(report.details.enumerated()), id: \.offset) { _, line in
+                                    Text(line).font(.ksDetail).textSelection(.enabled)
+                                }
+                            }
+                        }
                         switch task {
                         case .backup: backupForm
                         case .openSSH: openSSHForm
@@ -1228,31 +1341,12 @@ struct BackupAndExportView: View {
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .padding(.bottom, WorkspaceMetrics.pageBottomInset)
         }
-        .sheet(isPresented: $showImportPasswordSheet, onDismiss: { importPassword = "" }) {
-            VStack(alignment: .leading, spacing: 18) {
-                WorkspaceSheetHeader(title: "合并加密备份", icon: "arrow.triangle.merge", detail: importURL?.lastPathComponent)
-                WorkspaceFieldGroup(title: "备份解密密码") {
-                    SecureField("输入密码", text: $importPassword).workspaceTextInput()
-                        .accessibilityLabel("备份解密密码")
-                }
-                WorkspaceSheetFooter {
-                    Spacer()
-                    Button("取消") { showImportPasswordSheet = false }
-                        .buttonStyle(WorkspaceButtonStyle())
-                        .keyboardShortcut(.cancelAction)
-                    Button("合并备份") {
-                        guard let url = importURL else { return }
-                        let password = importPassword
-                        showImportPasswordSheet = false
-                        Task { await appState.importEncryptedVault(from: url, password: password) }
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                    .disabled(importPassword.isEmpty)
+        .sheet(isPresented: $showImportPasswordSheet) {
+            if let url = importURL {
+                BackupPasswordSheet(file: url, restoring: false) { password, _ in
+                    try await appState.importEncryptedVault(from: url, password: password)
                 }
             }
-            .padding(24)
-            .frame(width: 460)
-            .background(Color.ksSurface)
         }
     }
 
@@ -1270,6 +1364,7 @@ struct BackupAndExportView: View {
                     .accessibilityLabel("确认备份密码")
             }
 
+            if let exportError { Text(exportError).font(.ksDetail).foregroundStyle(Color.ksDanger) }
             Button("导出 .keysentry…", systemImage: "square.and.arrow.up", action: exportBackup)
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                 .disabled(exportPassword.count < 8 || exportPassword != exportConfirm || appState.isBusy)
@@ -1315,7 +1410,7 @@ struct BackupAndExportView: View {
                 currentMasterPassword = ""
                 newMasterPassword = ""
                 confirmNewMasterPassword = ""
-                Task { _ = await appState.changeMasterPassword(currentPassword: current, newPassword: next) }
+                appState.performWorkspaceTask { _ = await appState.changeMasterPassword(currentPassword: current, newPassword: next) }
             }
             .buttonStyle(WorkspaceButtonStyle(kind: .primary))
             .disabled(currentMasterPassword.isEmpty || newMasterPassword.count < 8
@@ -1327,10 +1422,13 @@ struct BackupAndExportView: View {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "KeySentry-Backup-\(Date().formatted(.iso8601.year().month().day())).keysentry"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try appState.store.validateExportDestination(url) }
+        catch { exportError = error.localizedDescription; return }
+        exportError = nil
         let password = exportPassword
         exportPassword = ""
         exportConfirm = ""
-        Task { await appState.exportEncryptedVault(to: url, password: password) }
+        appState.performWorkspaceTask { await appState.exportEncryptedVault(to: url, password: password) }
     }
 
     private func chooseBackup() {
@@ -1350,6 +1448,8 @@ struct ConnectivityTestSheet: View {
     let initialKeyID: UUID?
     @Environment(\.dismiss) private var dismiss
 
+    @State private var chosenHost: KnownHostTarget?
+    @State private var selectedAlias: String?
     @State private var selectedKeyID: UUID? = nil // nil = 自动匹配保险库密钥
     @State private var showKnownHosts = false
     @State private var user = NSUserName()
@@ -1357,6 +1457,7 @@ struct ConnectivityTestSheet: View {
     @State private var port: String = "22"
     @State private var localError: String?
     @State private var savedTakeover = false
+    @State private var pendingConfigSync = false
     @State private var isTesting: Bool = false
     @State private var lastResult: SSHConnectivityResult?
 
@@ -1436,14 +1537,31 @@ struct ConnectivityTestSheet: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
+            if let target = connectionTarget, lastResult?.succeeded == true,
+               appState.payload.matchingHosts(for: target).count > 1, chosenHost?.alias == nil {
+                Picker("接管别名", selection: $selectedAlias) {
+                    Text("请选择…").tag(String?.none)
+                    ForEach(appState.payload.matchingHosts(for: target)) { host in
+                        Text(host.alias).tag(Optional(host.alias))
+                    }
+                }
+                .onChange(of: selectedAlias) { savedTakeover = false; pendingConfigSync = false; localError = nil }
+            }
+
             WorkspaceSheetFooter {
                 if let result = lastResult, result.succeeded,
                    let keyID = result.matchedKeyID, let target = connectionTarget {
-                    Button(savedTakeover ? "已启用接管" : "启用此主机接管") {
-                        enableTakeover(for: target, keyID: keyID)
+                    let alias = chosenHost?.alias ?? selectedAlias
+                    let resolved = try? appState.payload.takeoverHost(for: target, selectedAlias: alias)
+                    Button(pendingConfigSync ? "重试同步" : (savedTakeover ? "已启用接管" : "为「\(resolved?.alias ?? alias ?? target.alias)」启用接管")) {
+                        if pendingConfigSync {
+                            savedTakeover = appState.retryConfigSync()
+                            pendingConfigSync = !savedTakeover
+                            localError = appState.configSyncError
+                        } else { enableTakeover(for: target, keyID: keyID) }
                     }
                     .buttonStyle(WorkspaceButtonStyle())
-                    .disabled(savedTakeover || appState.isBusy)
+                    .disabled(savedTakeover || appState.isBusy || (alias == nil && appState.payload.matchingHosts(for: target).count > 1))
                 }
 
                 Spacer()
@@ -1470,9 +1588,9 @@ struct ConnectivityTestSheet: View {
         .frame(width: 536)
         .background(Color.ksSurface)
         .onAppear { selectedKeyID = initialKeyID }
-        .onChange(of: host) { invalidateResult() }
-        .onChange(of: user) { invalidateResult() }
-        .onChange(of: port) { invalidateResult() }
+        .onChange(of: host) { endpointChanged() }
+        .onChange(of: user) { endpointChanged() }
+        .onChange(of: port) { endpointChanged() }
         .onChange(of: selectedKeyID) { invalidateResult() }
         .sheet(isPresented: $showKnownHosts) {
             KnownHostPicker(onChoose: applyKnownTarget)
@@ -1489,32 +1607,42 @@ struct ConnectivityTestSheet: View {
     }
 
     private func applyKnownTarget(_ target: KnownHostTarget) {
+        chosenHost = target
+        selectedAlias = nil
+        invalidateResult()
         user = target.user
         host = target.host
         port = String(target.port)
     }
 
+    private func endpointChanged() {
+        if let choice = chosenHost, choice.host != host || choice.user != user || choice.port != Int(port) {
+            chosenHost = nil
+        }
+        selectedAlias = nil
+        invalidateResult()
+    }
+
     private func invalidateResult() {
         lastResult = nil
         savedTakeover = false
+        pendingConfigSync = false
         localError = nil
     }
 
     private func enableTakeover(for target: ManagedHost, keyID: UUID) {
-        let hosts = appState.payload.hosts
-        let existing = hosts.first {
-            $0.hostName.caseInsensitiveCompare(target.hostName) == .orderedSame
-                && $0.port == target.port && $0.user == target.user
-        }
-        guard existing != nil || !hosts.contains(where: { $0.alias.caseInsensitiveCompare(target.alias) == .orderedSame }) else {
-            localError = "已存在同名 SSH 别名。请在 SSH 主机页为这组用户和端口指定另一别名。"
-            return
-        }
-        var savedHost = existing ?? target
+        var savedHost: ManagedHost
+        do { savedHost = try appState.payload.takeoverHost(for: target, selectedAlias: chosenHost?.alias ?? selectedAlias) }
+        catch { localError = error.localizedDescription; return }
         savedHost.keyID = keyID
-        Task {
-            savedTakeover = await appState.upsertHost(savedHost, enableTakeover: true)
-            if !savedTakeover { localError = appState.errorBanner }
+        appState.performWorkspaceTask {
+            switch await appState.upsertHost(savedHost, enableTakeover: true) {
+            case .saved: savedTakeover = true
+            case .savedPendingSync(let reason):
+                pendingConfigSync = true
+                localError = "主机已保存到保险库。\(reason)"
+            case .failed(let message): localError = message
+            }
         }
     }
 
@@ -1524,7 +1652,7 @@ struct ConnectivityTestSheet: View {
         let isGit = target.user == "git"
         isTesting = true
         lastResult = nil
-        Task {
+        appState.performWorkspaceTask {
             let res = await appState.testKeyConnectivity(key: key, user: target.user, host: target.hostName,
                                                         port: target.port, isGitService: isGit)
             if res.target == connectionTarget.map({ "\($0.user)@\($0.hostName):\($0.port)" })
@@ -1549,7 +1677,7 @@ struct KnownHostPicker: View {
     private var filteredTargets: [KnownHostTarget] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return targets }
-        return targets.filter { $0.address.localizedCaseInsensitiveContains(term) || $0.user.localizedCaseInsensitiveContains(term) }
+        return targets.filter { $0.address.localizedCaseInsensitiveContains(term) || $0.user.localizedCaseInsensitiveContains(term) || ($0.alias?.localizedCaseInsensitiveContains(term) ?? false) }
     }
 
     private static let rowHeight: CGFloat = 38
@@ -1582,17 +1710,12 @@ struct KnownHostPicker: View {
                                 Image(systemName: "server.rack")
                                     .foregroundStyle(selected ? Color.ksAccent : Color.ksMuted)
                                     .accessibilityHidden(true)
-                                Text(verbatim: target.address)
-                                    .font(.ksLabel)
-                                    .foregroundStyle(Color.ksInk)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                VStack(alignment: .leading) {
+                                    Text(verbatim: target.alias ?? target.host).font(.ksLabel)
+                                    Text(verbatim: "\(target.user)@\(target.address)").font(.ksDetail)
+                                }
+                                .lineLimit(1).truncationMode(.middle)
                                 Spacer(minLength: 3)
-                                Text(verbatim: target.user)
-                                    .font(.ksDetail)
-                                    .foregroundStyle(Color.ksMuted)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: 70, alignment: .trailing)
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(Color.ksAccent)
                                     .opacity(selected ? 1 : 0)
@@ -1649,7 +1772,7 @@ struct KnownHostPicker: View {
             Button("删除", role: .destructive) { delete(target) }
             Button("取消", role: .cancel) {}
         } message: { target in
-            Text("将从 ~/.ssh/known_hosts 移除 \(target.address) 已保存的主机密钥。下次连接会重新核验主机身份。")
+            Text("将从 ~/.ssh/known_hosts 移除 \(target.address) 已保存的主机密钥。此操作影响该地址和端口上的所有账号，下次连接会重新核验主机身份。")
         }
     }
 
@@ -1678,6 +1801,7 @@ struct KnownHostPicker: View {
 
 struct SigningApprovalModal: View {
     let request: SigningApprovalRequest
+    let appState: AppState
     var configuredHost: ParsedSSHHostEntry? = nil
     var arrowCenterX: CGFloat = 215
     let onResolve: (SigningApprovalOutcome) -> Void
@@ -1768,6 +1892,11 @@ struct SigningApprovalModal: View {
 
     private var requestSummary: some View {
         VStack(alignment: .leading, spacing: 10) {
+            summaryField(caller.isForwarded ? "本机转发进程" : "来自", value: caller.sourceApplication ?? caller.processName)
+            if appState.queuedApprovalCount > 1 {
+                Text("另有 \(appState.queuedApprovalCount - 1) 个请求等待审批")
+                    .font(.ksDetail).foregroundStyle(Color.ksMuted)
+            }
             switch caller.requestKind {
             case .gitPush, .gitFetch, .gitTest, .git:
                 if !caller.targetDetail.isEmpty {
@@ -1786,7 +1915,7 @@ struct SigningApprovalModal: View {
                     let port = caller.requestedPort ?? host.port
                     let user = caller.signingUser ?? host.user
                     let address = host.hostName.contains(":") ? "[\(host.hostName)]" : host.hostName
-                    summaryField("登录地址", value: "\(user)@\(address):\(port)")
+                    summaryField("配置中的登录地址", value: "\(user)@\(address):\(port)")
                 } else if !caller.targetHost.isEmpty {
                     summaryField("SSH 目标", value: caller.targetHost, note: "来自命令行")
                 }
@@ -1810,7 +1939,10 @@ struct SigningApprovalModal: View {
 
             if !caller.boundHostKeyFingerprint.isEmpty {
                 ApprovalValue(label: "主机校验") {
-                    Label("会话已绑定主机密钥", systemImage: "checkmark.shield")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("会话已绑定主机密钥", systemImage: "checkmark.shield")
+                        Text(verbatim: caller.boundHostKeyFingerprint).font(.ksMono).textSelection(.enabled)
+                    }
                         .font(.ksBody)
                         .foregroundStyle(Color.ksSuccess)
                 }

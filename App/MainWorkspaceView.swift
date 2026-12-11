@@ -29,6 +29,17 @@ struct MainWorkspaceView: View {
 
     private var workspace: some View {
         VStack(spacing: 0) {
+            if let issue = appState.configSyncError {
+                HStack {
+                    Text(issue).foregroundStyle(Color.ksDanger)
+                    Spacer()
+                    Button("重试同步") {
+                        if appState.retryConfigSync() { appState.statusBanner = "SSH 配置已同步" }
+                    }
+                }
+                .font(.ksBody)
+                .padding(.horizontal, WorkspaceMetrics.pageInset).padding(.top, 12)
+            }
             if let error = appState.errorBanner {
                 BannerBar(text: error, isError: true) { appState.errorBanner = nil }
                     .padding(.horizontal, WorkspaceMetrics.pageInset)

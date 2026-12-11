@@ -7,7 +7,8 @@ import SwiftUI
 
 @MainActor
 final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
-    var onWillTerminate: (@MainActor () -> Void)?
+    var prepareToQuit: (@MainActor () async -> Bool)?
+    private var preparingToQuit = false
     var onReopenMainWindow: (@MainActor () -> Void)?
     /// Only true when the user clicks "退出 KeySentry" in the Menu Bar (or macOS is shutting down/logging out).
     var allowExplicitQuit: Bool = false
@@ -45,7 +46,20 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if allowExplicitQuit {
-            return .terminateNow
+            guard let prepareToQuit else { return .terminateNow }
+            if !preparingToQuit {
+                preparingToQuit = true
+                Task {
+                    let ready = await prepareToQuit()
+                    preparingToQuit = false
+                    if !ready {
+                        allowExplicitQuit = false
+                        showInDockAndOpenMainWindow()
+                    }
+                    sender.reply(toApplicationShouldTerminate: ready)
+                }
+            }
+            return .terminateLater
         }
         // Hide/close the main window to the Menu Bar instead of killing the background SSH Agent.
         closeMainWindowsToBackground()
@@ -55,10 +69,6 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showInDockAndOpenMainWindow()
         return true
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        onWillTerminate?()
     }
 
     func showInDockAndOpenMainWindow() {
@@ -119,9 +129,29 @@ struct KeySentryApp: App {
     @State private var appState: AppState
 
     init() {
-        let state = AppState()
+        let current = NSRunningApplication.current
+        let earlier = Bundle.main.bundleIdentifier.flatMap { identifier in
+            NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+                .filter { app in
+                    guard !app.isTerminated, app.processIdentifier != current.processIdentifier else { return false }
+                    return (app.launchDate ?? .distantPast, app.processIdentifier) < (current.launchDate ?? .distantFuture, current.processIdentifier)
+                }
+                .first
+        }
+        let state = AppState(startServices: earlier == nil)
+        if let earlier {
+            if let url = earlier.bundleURL {
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.createsNewApplicationInstance = false
+                configuration.activates = true
+                NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, _ in exit(EXIT_SUCCESS) }
+            } else {
+                earlier.activate(options: [])
+                exit(EXIT_SUCCESS)
+            }
+        }
         state.onPendingApprovalChanged = { req in
-            SigningApprovalPanelController.shared.sync(request: req, configuredHost: req.flatMap { state.configuredHost(for: $0) }) { outcome, id in
+            SigningApprovalPanelController.shared.sync(request: req, appState: state, configuredHost: req.flatMap { state.configuredHost(for: $0) }) { outcome, id in
                 state.resolvePendingApproval(outcome, requestID: id)
             }
         }
@@ -171,8 +201,8 @@ struct KeySentryApp: App {
     }
 
     private func wireAppDelegate() {
-        appDelegate.onWillTerminate = { [appState] in
-            appState.shutdown()
+        appDelegate.prepareToQuit = { [appState] in
+            await appState.shutdown()
         }
         appDelegate.onReopenMainWindow = {
             openWindow(id: "main")
@@ -320,6 +350,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
 
     func sync(
         request: SigningApprovalRequest?,
+        appState: AppState,
         configuredHost: ParsedSSHHostEntry? = nil,
         resolve: @escaping @MainActor (SigningApprovalOutcome, UUID) -> Void
     ) {
@@ -339,6 +370,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         let hosting = NSHostingController(
             rootView: SigningApprovalModal(
                 request: request,
+                appState: appState,
                 configuredHost: configuredHost,
                 arrowCenterX: placement.arrowCenterX
             ) { outcome in
@@ -537,7 +569,7 @@ struct MenuBarContentView: View {
                     HStack(spacing: 8) {
                         Button("查看请求") {
                             dismissMenuBarPopover()
-                            SigningApprovalPanelController.shared.sync(request: request, configuredHost: appState.configuredHost(for: request)) { outcome, id in
+                            SigningApprovalPanelController.shared.sync(request: request, appState: appState, configuredHost: appState.configuredHost(for: request)) { outcome, id in
                                 appState.resolvePendingApproval(outcome, requestID: id)
                             }
                         }

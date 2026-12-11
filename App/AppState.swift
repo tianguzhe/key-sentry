@@ -50,9 +50,51 @@ public struct KeyObservedService: Identifiable, Equatable, Sendable {
     public var useCount: Int
     public var lastUsedAt: Date
 
+    var rotationTarget: RotationTarget {
+        RotationTarget(label: "待核对 · " + displayAddress, kind: isGitService ? .gitService : .server,
+                       testHost: host, testUser: user, testPort: port)
+    }
+
     public var displayAddress: String {
         let portSuffix = port == 22 ? "" : ":\(port)"
-        return "\(user)@\(host)\(portSuffix)"
+        return user.isEmpty ? "\(host)\(portSuffix)（账号待核对）" : "\(user)@\(host)\(portSuffix)"
+    }
+}
+
+enum HostCheckKind: CaseIterable {
+    case key, login, audit
+}
+
+@MainActor @Observable
+final class HostCheck {
+    let host: ManagedHost
+    var pid: Int32?
+    var result: String?
+    var failed = false
+    var running: Bool { result == nil }
+
+    init(host: ManagedHost) { self.host = host }
+}
+
+enum ConfigurationSaveResult: Equatable {
+    case saved
+    case savedPendingSync(String)
+    case failed(String)
+}
+
+struct LocalMigrationResult {
+    var importedKeys = 0
+    var skippedKeys = 0
+    var importedHosts = 0
+    var skippedHosts = 0
+    var failedKeys: [DiscoveredLocalKey] = []
+    var failedHostAliases: Set<String> = []
+    var importedPaths: [String: UUID] = [:]
+    var retryHostList = false
+    var issues: [String] = []
+
+    var summary: String {
+        "密钥：迁入 \(importedKeys)，跳过 \(skippedKeys)，失败 \(failedKeys.count)；主机：迁入 \(importedHosts)，跳过 \(skippedHosts)，失败 \(failedHostAliases.count)"
     }
 }
 
@@ -80,6 +122,7 @@ public final class AppState {
     public var isUnlocked: Bool = false
     public var isAgentRunning: Bool = false
     public var isTakeoverEnabled: Bool = false
+    private(set) var configSyncError: String?
     /// Opt-in `Host * IdentityAgent` (see SSHConfigManager.syncManagedConfig). Persisted; off by default.
     public var isGlobalAgentEnabled: Bool = UserDefaults.standard.bool(forKey: AppState.globalAgentDefaultsKey)
     public var agentConflicts: [AgentConflict] = []
@@ -87,8 +130,10 @@ public final class AppState {
     private static let globalAgentDefaultsKey = "KeySentry.globalIdentityAgentEnabled"
 
     public var payload = VaultPayload()
-    public var scanReport: SecurityScanReport = SecurityScanReport(findings: [], localPrivateKeys: [])
-    public var remoteAuditReports: [String: RemoteSSHAuditReport] = [:]
+    public var scanReport: SecurityScanReport = SecurityScanReport(findings: [], localPrivateKeys: [], hasScanned: false)
+    public private(set) var lastBackupReport: BackupImportReport?
+    public var remoteAuditReports: [UUID: RemoteSSHAuditReport] = [:]
+    private(set) var hostChecks: [UUID: [HostCheckKind: HostCheck]] = [:]
 
     public var selectedSection: SidebarSection = .keys
     public var selectedKeyID: UUID?
@@ -103,20 +148,50 @@ public final class AppState {
     private var approvalQueue: [(request: SigningApprovalRequest, continuation: CheckedContinuation<SigningApprovalOutcome, Never>)] = []
     public var queuedApprovalCount: Int { approvalQueue.count }
 
-    public var statusBanner: String?
-    public var errorBanner: String?
+    public var gateError: String?
+    public var gateStatus: String?
+    private var workspaceStatus: String?
+    private var workspaceError: String?
+    @TaskLocal private static var actionSession: UInt64?
+    private var acceptsWorkspaceResult: Bool {
+        isUnlocked && !isLocking && (Self.actionSession == nil || Self.actionSession == vaultSessionGeneration)
+    }
+    public var statusBanner: String? {
+        get { workspaceStatus }
+        set { if acceptsWorkspaceResult { workspaceStatus = newValue } }
+    }
+    public var errorBanner: String? {
+        get { workspaceError }
+        set { if acceptsWorkspaceResult { workspaceError = newValue } }
+    }
+    private var isLocking = false
+    private var previousSelection: (key: UUID?, host: UUID?)?
+
+    func performWorkspaceTask(_ work: @escaping @MainActor () async -> Void) {
+        let session = vaultSessionGeneration
+        Task {
+            guard session == vaultSessionGeneration, isUnlocked, !isLocking else { return }
+            await Self.$actionSession.withValue(session) { await work() }
+        }
+    }
     private var busyCount: Int = 0
-    public var isBusy: Bool { busyCount > 0 }
+    private var busyEpoch: UInt64 = 0
+    public var isBusy: Bool { busyCount > 0 || isLocking }
 
     /// Monotonic token incremented on every unlock/lock boundary so an in-flight `store.update` that
     /// resolves after `lockVault()` can never write decrypted keys back into `self.payload`.
     private var vaultSessionGeneration: UInt64 = 0
     private var pendingAuditEntries: [SigningAuditEntry] = []
+    private var scanTask: Task<(SecurityScanReport, Bool), Never>?
+    private var scanGeneration: UInt64 = 0
+    private var isShuttingDown = false
+    private var auditWrite: Task<Bool, Never>?
     private var auditFlushTask: Task<Void, Never>?
 
     private var sleepObservers: [NSObjectProtocol] = []
 
-    public init() {
+    public init(startServices: Bool = true) {
+        guard startServices else { return }
         Task {
             await bootstrap()
         }
@@ -155,19 +230,23 @@ public final class AppState {
             try agentServer.start()
             isAgentRunning = agentServer.isRunning
         } catch {
-            errorBanner = "本地 SSH Agent 启动失败：\(error.localizedDescription)"
+            let message = "本地 SSH Agent 启动失败：\(error.localizedDescription)"
+            if isUnlocked { errorBanner = message } else { gateError = message }
         }
-        refreshScan()
+        await refreshScan()
     }
 
     private func withBusy<T>(_ work: () async throws -> T) async rethrows -> T {
+        let epoch = busyEpoch
         busyCount += 1
-        defer { busyCount = max(0, busyCount - 1) }
-        return try await work()
+        defer { if epoch == busyEpoch { busyCount -= 1 } }
+        let session = Self.actionSession ?? (isUnlocked ? vaultSessionGeneration : nil)
+        return try await Self.$actionSession.withValue(session) { try await work() }
     }
 
     /// Applies a mutation to the vault and updates `self.payload` only if the same unlock session is still active.
     private func updateVault(_ transform: @escaping @Sendable (inout VaultPayload) throws -> Void) async throws {
+        guard acceptsWorkspaceResult else { throw VaultError.locked }
         let gen = vaultSessionGeneration
         let updated = try await store.update(transform)
         guard isUnlocked, gen == vaultSessionGeneration else {
@@ -179,70 +258,98 @@ public final class AppState {
     // MARK: - Vault Lifecycle
 
     public func createVault(masterPassword: String) async {
-        clearBanners()
+        guard !isLocking else { return }
+        let started = vaultSessionGeneration
+        gateError = nil
+        gateStatus = nil
         guard masterPassword.count >= 8 else {
-            errorBanner = "主密码长度至少需要 8 位"
+            gateError = "主密码长度至少需要 8 位"
             return
         }
         await withBusy {
             do {
                 let created = try await store.createNew(masterPassword: masterPassword)
+                guard started == vaultSessionGeneration, !isLocking else { return }
                 vaultSessionGeneration &+= 1
+                let openedSession = vaultSessionGeneration
                 payload = created
                 isInitialized = true
                 isUnlocked = true
                 await syncAgentState()
-                refreshScan()
+                await refreshScan()
+                guard isUnlocked, openedSession == vaultSessionGeneration else { return }
                 statusBanner = "保险库已创建（Argon2id + AES-256-GCM），可以开始零明文迁移"
             } catch {
-                errorBanner = error.localizedDescription
+                if started == vaultSessionGeneration { gateError = error.localizedDescription }
             }
         }
     }
 
     public func unlockVault(masterPassword: String) async {
-        clearBanners()
+        guard !isLocking else { return }
+        let started = vaultSessionGeneration
+        gateError = nil
+        gateStatus = nil
         await withBusy {
             do {
                 let opened = try await store.unlock(masterPassword: masterPassword)
+                guard started == vaultSessionGeneration, !isLocking else { return }
                 vaultSessionGeneration &+= 1
+                let openedSession = vaultSessionGeneration
                 payload = opened
+                if let previousSelection {
+                    selectedKeyID = opened.keys.first(where: { $0.id == previousSelection.key })?.id
+                    selectedHostID = opened.hosts.first(where: { $0.id == previousSelection.host })?.id
+                } else {
+                    selectedKeyID = opened.keys.first?.id
+                    selectedHostID = opened.hosts.first?.id
+                }
+                self.previousSelection = nil
                 isUnlocked = true
+                await repairLegacyRotationAccounts()
                 await syncAgentState()
-                refreshScan()
-                if selectedKeyID == nil { selectedKeyID = payload.keys.first?.id }
-                if selectedHostID == nil { selectedHostID = payload.hosts.first?.id }
+                await refreshScan()
+                guard isUnlocked, openedSession == vaultSessionGeneration else { return }
                 statusBanner = "已解锁保险库，共托管 \(payload.keys.count) 把密钥"
             } catch {
-                errorBanner = error.localizedDescription
+                if started == vaultSessionGeneration { gateError = error.localizedDescription }
             }
         }
     }
 
-    public func restoreVault(from url: URL, exportPassword: String, newMasterPassword: String) async {
+    private nonisolated static func localHostsForBackup() async throws -> [ManagedHost] {
+        try await Task.detached {
+            try SSHConfigManager.readExistingHosts(from: KeySentryPaths.sshConfigURL, includeManaged: false).map {
+                ManagedHost(alias: $0.alias, hostName: $0.hostName, user: $0.user, port: $0.port)
+            }
+        }.value
+    }
+
+    public func restoreVault(from url: URL, exportPassword: String, newMasterPassword: String) async throws {
+        let started = vaultSessionGeneration
+        guard !isLocking else { throw VaultError.locked }
         clearBanners()
         guard newMasterPassword.count >= 8 else {
-            errorBanner = "新主密码长度至少需要 8 位"
-            return
+            throw VaultError.ioFailed("新主密码长度至少需要 8 位")
         }
-        await withBusy {
-            do {
-                let (restored, skippedHosts) = try await store.restoreNewVault(
-                    from: url,
-                    exportPassword: exportPassword,
-                    newMasterPassword: newMasterPassword
-                )
-                vaultSessionGeneration &+= 1
-                payload = restored
-                isInitialized = true
-                isUnlocked = true
-                await syncAgentState()
-                refreshScan()
-                statusBanner = "已从加密迁移包恢复 \(restored.keys.count) 把密钥和 \(restored.hosts.count) 个主机配置"
-                    + Self.skippedHostsNote(skippedHosts)
-            } catch {
-                errorBanner = error.localizedDescription
-            }
+        try await withBusy {
+            let localHosts = try await Self.localHostsForBackup()
+            let (restored, report) = try await store.restoreNewVaultWithReport(
+                from: url,
+                exportPassword: exportPassword,
+                newMasterPassword: newMasterPassword,
+                localSSHHosts: localHosts
+            )
+            guard !isLocking, started == vaultSessionGeneration else { throw VaultError.locked }
+            vaultSessionGeneration &+= 1
+            let restoredSession = vaultSessionGeneration
+            payload = restored
+            isInitialized = true
+            isUnlocked = true
+            await repairLegacyRotationAccounts()
+            await syncAgentState()
+            await refreshScan()
+            if isUnlocked, restoredSession == vaultSessionGeneration { presentBackupResult(report, action: "恢复") }
         }
     }
 
@@ -266,6 +373,11 @@ public final class AppState {
     }
 
     public func lockVault(reason: String? = nil) async {
+        guard !isLocking else { return }
+        isLocking = true
+        busyEpoch &+= 1
+        busyCount = 0
+        if isUnlocked { previousSelection = (selectedKeyID, selectedHostID) }
         await flushPendingAuditNow()
         vaultSessionGeneration &+= 1
         pendingAuditEntries.removeAll()
@@ -274,44 +386,67 @@ public final class AppState {
         denyAllPendingApprovals()
         await store.lock()
         await agentServer.coordinator.updateKeys([], unlocked: false)
+        workspaceStatus = nil
+        workspaceError = nil
+        gateError = nil
+        gateStatus = reason
+        configSyncError = nil
+        remoteAuditReports.removeAll()
+        hostChecks.removeAll()
+        lastBackupReport = nil
         payload = VaultPayload()
         isUnlocked = false
         selectedKeyID = nil
         selectedHostID = nil
-        if let reason { statusBanner = reason }
+        isLocking = false
+        await refreshScan()
     }
 
-    /// Called on app termination (Cmd+Q, Dock Quit, or menu bar Quit) to clean up socket and pending prompts.
-    public func shutdown() {
-        auditFlushTask?.cancel()
-        auditFlushTask = nil
+    public func shutdown() async -> Bool {
+        isShuttingDown = true
         denyAllPendingApprovals()
-        agentServer.stop()
-    }
+        await agentServer.stopAndDrain()
+        isAgentRunning = false
+        if await flushPendingAuditNow() { return true }
 
-    private func syncAgentState() async {
-        await agentServer.coordinator.updateKeys(
-            payload.keys,
-            unlocked: isUnlocked,
-            gitRoutes: payload.gitRoutes
-        )
-        if isUnlocked && isTakeoverEnabled {
-            do {
-                try writeManagedSSHConfig()
-            } catch {
-                errorBanner = "同步 SSH 配置失败：\(error.localizedDescription)"
-            }
+        // Keep the batch and restore normal operation if persistence fails. The user can retry quitting.
+        isShuttingDown = false
+        do {
+            try agentServer.start()
+            isAgentRunning = true
+        } catch {
+            errorBanner = "审计保存及 Agent 重启失败：\(error.localizedDescription)"
         }
+        return false
     }
 
-    private static func skippedHostsNote(_ count: Int) -> String {
-        count > 0 ? "；已丢弃 \(count) 个含不安全配置（可执行命令/注入）的主机" : ""
+    @discardableResult
+    private func syncAgentState() async -> ConfigurationSaveResult {
+        let session = vaultSessionGeneration
+        await agentServer.coordinator.updateKeys(payload.keys, unlocked: isUnlocked, gitRoutes: payload.gitRoutes)
+        guard acceptsWorkspaceResult, session == vaultSessionGeneration else { return .failed(VaultError.locked.localizedDescription) }
+        if isTakeoverEnabled || configSyncError != nil {
+            if !retryConfigSync(), let configSyncError { return .savedPendingSync(configSyncError) }
+        }
+        return .saved
+    }
+
+    private func presentBackupResult(_ report: BackupImportReport, action: String) {
+        lastBackupReport = report
+        let summary = "\(action)结果 · \(report.summary)"
+        if report.failedKeys.isEmpty && report.failedHosts.isEmpty && report.notes.isEmpty {
+            statusBanner = summary
+        } else {
+            errorBanner = summary + "。请在备份页核对明细。"
+        }
+        if !report.details.isEmpty { selectedSection = .backup }
     }
 
     // MARK: - Signing Approval & Audit
 
     private func requestUserApproval(_ req: SigningApprovalRequest) async -> SigningApprovalOutcome {
-        await withCheckedContinuation { continuation in
+        guard !isShuttingDown, isUnlocked else { return .deny }
+        return await withCheckedContinuation { continuation in
             approvalQueue.append((req, continuation))
             if approvalQueue.count == 1 {
                 showHeadOfApprovalQueue()
@@ -346,11 +481,8 @@ public final class AppState {
 
     func configuredHost(for request: SigningApprovalRequest) -> ParsedSSHHostEntry? {
         let alias = request.caller.originalHost
-        guard !request.caller.isForwarded, !alias.isEmpty else { return nil }
-        if isTakeoverEnabled, let host = payload.hosts.first(where: { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }) {
-            return ParsedSSHHostEntry(alias: host.alias, hostName: host.hostName, user: host.user, port: host.port)
-        }
-        return SSHConfigManager.parseExistingHosts().first { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }
+        guard !request.caller.isForwarded, request.caller.usesDefaultDestinationConfig, !alias.isEmpty else { return nil }
+        return SSHConfigManager.approvalHost(for: alias)
     }
 
     private func recordAudit(_ entry: SigningAuditEntry) async {
@@ -366,7 +498,7 @@ public final class AppState {
             payload.keys[idx].lastUsedAt = entry.timestamp
         }
         pendingAuditEntries.append(entry)
-        auditFlushTask?.cancel()
+        guard auditFlushTask == nil, !isShuttingDown else { return }
         auditFlushTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1500))
             guard !Task.isCancelled else { return }
@@ -374,10 +506,23 @@ public final class AppState {
         }
     }
 
-    private func flushPendingAuditNow() async {
+    @discardableResult
+    private func flushPendingAuditNow() async -> Bool {
         auditFlushTask?.cancel()
         auditFlushTask = nil
-        guard isUnlocked, !pendingAuditEntries.isEmpty else { return }
+        while let write = auditWrite {
+            guard await write.value else { return false }
+        }
+        guard isUnlocked, !pendingAuditEntries.isEmpty else { return true }
+        let write = Task {
+            defer { auditWrite = nil }
+            return await writePendingAudit()
+        }
+        auditWrite = write
+        return await write.value
+    }
+
+    private func writePendingAudit() async -> Bool {
         let batch = pendingAuditEntries
         pendingAuditEntries.removeAll()
         let gen = vaultSessionGeneration
@@ -391,6 +536,7 @@ public final class AppState {
                         p.keys[idx].lastUsedAt = entry.timestamp
                     }
                 }
+                Self.reconcileRotationAccounts(in: &p, newEntries: batch)
                 if p.auditLog.count > 300 {
                     p.auditLog = Array(p.auditLog.prefix(300))
                 }
@@ -398,8 +544,13 @@ public final class AppState {
             if isUnlocked, gen == vaultSessionGeneration {
                 payload = updated
             }
+            return true
         } catch {
-            // Non-fatal
+            if isUnlocked, gen == vaultSessionGeneration {
+                pendingAuditEntries.insert(contentsOf: batch, at: 0)
+                errorBanner = "签名审计保存失败：\(error.localizedDescription)"
+            }
+            return false
         }
     }
 
@@ -438,7 +589,7 @@ public final class AppState {
                 try await updateVault { $0.keys.insert(key, at: 0) }
                 selectedKeyID = key.id
                 await syncAgentState()
-                refreshScan()
+                await refreshScan()
                 statusBanner = "已生成 \(key.algorithm.displayName) 密钥「\(key.name)」并加密存入保险库"
             } catch {
                 errorBanner = error.localizedDescription
@@ -451,10 +602,13 @@ public final class AppState {
         passphrase: String?,
         name: String,
         category: KeyCategory,
-        policy: ApprovalPolicy
-    ) async throws -> ManagedSSHKey {
-        let data = try Data(contentsOf: url)
-        let material = try await Self.offMainActor { try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase) }
+        policy: ApprovalPolicy,
+        refreshAfterImport: Bool = true
+    ) async throws -> (key: ManagedSSHKey, source: KeyFileSnapshot) {
+        let (material, source) = try await Self.offMainActor {
+            let (data, snapshot) = try KeyFileSnapshot.read(at: url)
+            return (try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase), snapshot)
+        }
 
         var certInfo: CertificateInfo?
         let companionCert = URL(fileURLWithPath: url.path + "-cert.pub")
@@ -466,7 +620,7 @@ public final class AppState {
         }
 
         if let existing = payload.keys.first(where: { $0.fingerprintSHA256 == material.fingerprintSHA256 }) {
-            return existing
+            return (existing, source)
         }
 
         let key = ManagedSSHKey(
@@ -491,8 +645,8 @@ public final class AppState {
         let stored = payload.keys.first { $0.fingerprintSHA256 == key.fingerprintSHA256 } ?? key
         selectedKeyID = stored.id
         await syncAgentState()
-        refreshScan()
-        return stored
+        if refreshAfterImport { await refreshScan() }
+        return (stored, source)
     }
 
     /// Runs CPU-heavy key crypto (bcrypt_pbkdf with many rounds, PBKDF2, RSA-4096 generation) off the main actor so
@@ -516,34 +670,56 @@ public final class AppState {
                 }
             }
             await syncAgentState()
-            refreshScan()
+            await refreshScan()
             statusBanner = "已关联 OpenSSH CA 证书（Key ID：\(parsed.info.keyID)）"
         } catch {
             errorBanner = error.localizedDescription
         }
     }
 
-    public func updateKey(_ updated: ManagedSSHKey) async {
+    @discardableResult
+    func editKey(_ id: UUID, changes: @escaping @Sendable (inout ManagedSSHKey) -> Void) async -> Bool {
         clearBanners()
         do {
             try await updateVault { p in
-                if let idx = p.keys.firstIndex(where: { $0.id == updated.id }) {
-                    var copy = updated
-                    copy.updatedAt = Date()
-                    p.keys[idx] = copy
-                }
+                guard let index = p.keys.firstIndex(where: { $0.id == id }) else { throw VaultError.ioFailed("密钥已被删除") }
+                changes(&p.keys[index])
+                p.keys[index].updatedAt = Date()
             }
             await syncAgentState()
-            refreshScan()
+            await refreshScan()
+            return true
         } catch {
             errorBanner = error.localizedDescription
+            return false
         }
     }
 
-    public func deleteKey(_ keyID: UUID) async {
+    func deletionSummary(for id: UUID) -> String {
+        let hosts = boundHosts(for: id).map { "\($0.alias)（\($0.user)@\($0.hostName):\($0.port)）" }
+        let plans = payload.rotationPlans.filter { $0.oldKeyID == id || $0.newKeyID == id }.map { plan in
+            let old = payload.keys.first { $0.id == plan.oldKeyID }?.name ?? "旧密钥"
+            let new = payload.keys.first { $0.id == plan.newKeyID }?.name ?? "新密钥"
+            return "\(old) → \(new)"
+        }
+        var lines = ["将永久删除保险库中的这把密钥。"]
+        if !hosts.isEmpty { lines.append("将解除绑定（\(hosts.count)）：\n" + hosts.joined(separator: "\n")) }
+        let routes = gitRoutes(for: id).map(\.displayPattern)
+        if !routes.isEmpty { lines.append("将删除 Git 路由规则（\(routes.count)）：\n" + routes.joined(separator: "\n")) }
+        if !plans.isEmpty { lines.append("将清除轮换计划（\(plans.count)）：\n" + plans.joined(separator: "\n")) }
+        return lines.joined(separator: "\n\n")
+    }
+
+    public func deleteKey(_ keyID: UUID, retiringFrom planID: UUID? = nil) async {
         clearBanners()
         do {
             try await updateVault { p in
+                if let planID {
+                    guard let plan = p.rotationPlans.first(where: { $0.id == planID && $0.oldKeyID == keyID }),
+                          plan.retirementNotes(hosts: p.hosts, gitRoutes: p.gitRoutes).isEmpty else {
+                        throw VaultError.ioFailed("轮换状态已变化，请先核对主机绑定和新密钥验证结果")
+                    }
+                }
                 p.keys.removeAll { $0.id == keyID }
                 for i in p.hosts.indices where p.hosts[i].keyID == keyID {
                     p.hosts[i].keyID = nil
@@ -553,7 +729,7 @@ public final class AppState {
             }
             if selectedKeyID == keyID { selectedKeyID = payload.keys.first?.id }
             await syncAgentState()
-            refreshScan()
+            await refreshScan()
             statusBanner = "已从保险库删除密钥"
         } catch {
             errorBanner = error.localizedDescription
@@ -596,7 +772,7 @@ public final class AppState {
             }
             selectedKeyID = newKey.id
             await syncAgentState()
-            refreshScan()
+            await refreshScan()
             statusBanner = "已生成 ECDSA P-384 替代密钥「\(newKey.name)」并创建轮换进度清单（\(plan.progressText)）"
         } catch {
             errorBanner = error.localizedDescription
@@ -711,7 +887,7 @@ public final class AppState {
               var host = payload.hosts.first(where: { $0.id == hostID }) else { return }
         host.keyID = plan.newKeyID
         let saved = await upsertHost(host)
-        if saved {
+        if saved == .saved {
             statusBanner = "已将主机「\(host.alias)」切换为新密钥，并更新轮换进度"
         }
     }
@@ -720,32 +896,51 @@ public final class AppState {
         clearBanners()
         guard let plan = payload.rotationPlans.first(where: { $0.id == planID }),
               let target = plan.targets.first(where: { $0.id == targetID }),
-              let newKey = payload.keys.first(where: { $0.id == plan.newKeyID }),
-              let rawHost = target.testHost else { return nil }
+              let newKey = payload.keys.first(where: { $0.id == plan.newKeyID }) else { return nil }
+        let linked = target.hostID.flatMap { id in payload.hosts.first { $0.id == id } }
+        guard let rawHost = linked?.hostName ?? target.testHost else { return nil }
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        let user = (target.testUser?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? target.testUser!.trimmingCharacters(in: .whitespacesAndNewlines)
-            : (target.kind == .gitService ? "git" : "root")
+        let port = linked?.port ?? target.testPort
+        let login = (linked?.user ?? target.testUser ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = login.isEmpty ? (target.kind == .gitService ? "git" : "root") : login
         do {
-            try ManagedHost(alias: "verify", hostName: host, user: user, port: target.testPort).validate()
+            try ManagedHost(alias: "verify", hostName: host, user: user, port: port).validate()
+            if target.verifiedWithNewKey {
+                try await updateVault { p in
+                    guard let pi = p.rotationPlans.firstIndex(where: { $0.id == planID }),
+                          let ti = p.rotationPlans[pi].targets.firstIndex(of: target) else { throw VaultError.ioFailed("轮换目标已变化") }
+                    p.rotationPlans[pi].targets[ti].verifiedWithNewKey = false
+                }
+            }
+            var pending = target
+            pending.verifiedWithNewKey = false
+            let expectedTarget = pending
             let result = try await RemoteSSHTools.testKeyAuthentication(
                 key: newKey,
                 user: user,
                 host: host,
-                port: target.testPort,
-                isGitService: target.kind == .gitService
+                port: port,
+                isGitService: target.kind == .gitService || Self.isGitServiceHost(host, user: user)
             )
-            if result.succeeded {
-                let now = Date()
-                try await updateVault { p in
-                    guard let pi = p.rotationPlans.firstIndex(where: { $0.id == planID }),
-                          let ti = p.rotationPlans[pi].targets.firstIndex(where: { $0.id == targetID }) else { return }
-                    p.rotationPlans[pi].targets[ti].isCompleted = true
-                    p.rotationPlans[pi].targets[ti].verifiedWithNewKey = true
-                    p.rotationPlans[pi].targets[ti].completedAt = now
-                    p.rotationPlans[pi].completedAt = p.rotationPlans[pi].isAllCompleted ? now : nil
+            let now = Date()
+            try await updateVault { p in
+                guard let pi = p.rotationPlans.firstIndex(where: { $0.id == planID && $0.newKeyID == newKey.id }),
+                      let ti = p.rotationPlans[pi].targets.firstIndex(where: { $0.id == targetID }),
+                      p.rotationPlans[pi].targets[ti] == expectedTarget else {
+                    throw VaultError.ioFailed("轮换目标已变化，请重新验证")
                 }
-                statusBanner = "新密钥验证「\(target.label)」通过，已自动标记为已完成"
+                p.rotationPlans[pi].targets[ti].testHost = host
+                p.rotationPlans[pi].targets[ti].testUser = user
+                p.rotationPlans[pi].targets[ti].testPort = port
+                p.rotationPlans[pi].targets[ti].verifiedWithNewKey = result.succeeded
+                if result.succeeded {
+                    p.rotationPlans[pi].targets[ti].isCompleted = true
+                    p.rotationPlans[pi].targets[ti].completedAt = now
+                }
+                p.rotationPlans[pi].completedAt = p.rotationPlans[pi].isAllCompleted ? now : nil
+            }
+            if result.succeeded {
+                statusBanner = "新密钥已通过 \(user)@\(host):\(port) 的公钥认证"
             } else {
                 errorBanner = "新密钥验证「\(target.label)」未通过：\(result.summary)"
             }
@@ -770,11 +965,11 @@ public final class AppState {
 
     public func buildInitialRotationTargets(oldKey: ManagedSSHKey, newKey: ManagedSSHKey) -> [RotationTarget] {
         var targets: [RotationTarget] = []
-        var seenHostPort = Set<String>()
+        var seenAccounts = Set<String>()
         let now = Date()
 
-        func recordKey(host: String, port: Int) -> String {
-            "\(host.lowercased()):\(port)"
+        func recordKey(user: String, host: String, port: Int) -> String {
+            "\(user)@\(host.lowercased()):\(port)"
         }
 
         // 1. Managed hosts bound to oldKey (pending) or already switched to newKey (completed).
@@ -794,16 +989,16 @@ public final class AppState {
                 isCompleted: alreadySwitched,
                 completedAt: alreadySwitched ? now : nil
             ))
-            seenHostPort.insert(recordKey(host: host.hostName, port: host.port))
+            seenAccounts.insert(recordKey(user: host.user, host: host.hostName, port: host.port))
         }
 
         // 2. Smart Git hosting inference from key name / comment / tags (e.g. `gh_tianguzhe` -> github.com).
         let hintText = "\(oldKey.name) \(oldKey.comment) \(oldKey.tags.joined(separator: " ")) \(oldKey.notes)"
         var addedGit = false
         for preset in GitHostCatalog.inferredPresets(matching: hintText) {
-            let dedup = recordKey(host: preset.host, port: 22)
-            guard !seenHostPort.contains(dedup) else { continue }
-            seenHostPort.insert(dedup)
+            let dedup = recordKey(user: "git", host: preset.host, port: 22)
+            guard !seenAccounts.contains(dedup) else { continue }
+            seenAccounts.insert(dedup)
             targets.append(RotationTarget(
                 label: preset.label,
                 kind: .gitService,
@@ -820,9 +1015,9 @@ public final class AppState {
                 .filter(\.isGitService)
                 .prefix(3)
             for item in discoveredGit {
-                let dedup = recordKey(host: item.host, port: item.port)
-                guard !seenHostPort.contains(dedup) else { continue }
-                seenHostPort.insert(dedup)
+                let dedup = recordKey(user: item.user, host: item.host, port: item.port)
+                guard !seenAccounts.contains(dedup) else { continue }
+                seenAccounts.insert(dedup)
                 targets.append(RotationTarget(
                     label: item.port == 22 ? item.host : "\(item.host):\(item.port)",
                     kind: .gitService,
@@ -834,17 +1029,11 @@ public final class AppState {
         }
 
         // 3. External SSH / Git destinations actually accessed with oldKey in signing audit log.
-        for svc in recentExternalServices(for: oldKey.id) {
-            let dedup = recordKey(host: svc.host, port: svc.port)
-            guard !seenHostPort.contains(dedup) else { continue }
-            seenHostPort.insert(dedup)
-            targets.append(RotationTarget(
-                label: svc.displayAddress,
-                kind: svc.isGitService ? .gitService : .server,
-                testHost: svc.host,
-                testUser: svc.user,
-                testPort: svc.port
-            ))
+        for svc in recentExternalServices(for: oldKey.id, includingDismissed: true) {
+            let dedup = recordKey(user: svc.user, host: svc.host, port: svc.port)
+            guard !seenAccounts.contains(dedup) else { continue }
+            seenAccounts.insert(dedup)
+            targets.append(svc.rotationTarget)
         }
 
         return targets
@@ -878,90 +1067,63 @@ public final class AppState {
         return lhs.normalizedPathPrefix < rhs.normalizedPathPrefix
     }
 
-    @discardableResult
-    public func upsertGitRoute(_ rawRoute: GitIdentityRoute) async -> Bool {
+    func upsertGitRoute(_ route: GitIdentityRoute, editing: Bool) async -> ConfigurationSaveResult {
         clearBanners()
         do {
-            var route = rawRoute
-            route.host = GitIdentityRoute.normalizeHost(route.host)
-            route.pathPrefix = GitIdentityRoute.normalizePathPrefix(route.pathPrefix)
-            try route.validate()
-            guard payload.keys.contains(where: { $0.id == route.keyID }) else {
-                errorBanner = "所选密钥不存在，请重新选择"
-                return false
+            try await updateVault { try $0.saveGitRoute(route, editing: editing) }
+            let result = await syncAgentState()
+            switch result {
+            case .saved:
+                statusBanner = isTakeoverEnabled ? "规则「\(route.displayPattern)」已同步到 SSH 配置" : "规则已保存，开启 SSH 接管后生效"
+            case .savedPendingSync:
+                statusBanner = "规则「\(route.displayPattern)」已保存到保险库，等待同步"
+            case .failed: break
             }
-            let normalizedRoute = route
-            let targetRouteKey = normalizedRoute.routeKey
-            try await updateVault { p in
-                if p.gitRoutes.contains(where: { $0.id == normalizedRoute.id }) {
-                    // Remove any other duplicate rule with the same (host, pathPrefix).
-                    p.gitRoutes.removeAll { $0.id != normalizedRoute.id && $0.routeKey == targetRouteKey }
-                    if let currentIdx = p.gitRoutes.firstIndex(where: { $0.id == normalizedRoute.id }) {
-                        p.gitRoutes[currentIdx] = normalizedRoute
-                    } else {
-                        p.gitRoutes.append(normalizedRoute)
-                    }
-                } else if let dupIdx = p.gitRoutes.firstIndex(where: { $0.routeKey == targetRouteKey }) {
-                    var updated = normalizedRoute
-                    updated.id = p.gitRoutes[dupIdx].id
-                    p.gitRoutes[dupIdx] = updated
-                } else {
-                    p.gitRoutes.append(normalizedRoute)
-                }
-            }
-            await syncAgentState()
-            guard errorBanner == nil else { return false }
-            statusBanner = isTakeoverEnabled
-                ? "已保存 Git 路由「\(route.displayPattern)」并同步至 SSH 配置"
-                : "已保存 Git 路由「\(route.displayPattern)」（开启 SSH 接管后立即对本机 git 生效）"
-            return true
-        } catch {
-            errorBanner = error.localizedDescription
-            return false
-        }
+            return result
+        } catch { return .failed(error.localizedDescription) }
     }
 
     public func deleteGitRoute(_ routeID: UUID) async {
         clearBanners()
         do {
-            try await updateVault { p in
-                p.gitRoutes.removeAll { $0.id == routeID }
+            try await updateVault { $0.gitRoutes.removeAll { $0.id == routeID } }
+            switch await syncAgentState() {
+            case .saved: statusBanner = "已删除 Git 路由规则"
+            case .savedPendingSync: statusBanner = "已从保险库删除规则，等待同步"
+            case .failed: break
             }
-            await syncAgentState()
-            statusBanner = "已删除 Git 路径路由规则"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
+        } catch { errorBanner = error.localizedDescription }
     }
 
     /// Aggregates remote SSH / Git targets actually signed with `keyID` from the audit log, excluding hosts
     /// already explicitly bound to this key (or dismissed by the user) and deduplicating host aliases against IPs.
-    public func recentExternalServices(for keyID: UUID) -> [KeyObservedService] {
-        let bound = boundHosts(for: keyID)
-        let routedHosts = gitRoutes(for: keyID).map(\.normalizedHost)
-        let boundTokens = Set(bound.flatMap { [$0.alias.lowercased(), $0.hostName.lowercased()] } + routedHosts)
-        let dismissed = Set(payload.keys.first(where: { $0.id == keyID })?.dismissedObservedServices ?? [])
+    public func recentExternalServices(for keyID: UUID, includingDismissed: Bool = false) -> [KeyObservedService] {
+        let dismissed = includingDismissed ? [] : payload.keys.first(where: { $0.id == keyID })?.dismissedObservedServices ?? []
+        return Self.observedServices(for: keyID, hosts: payload.hosts, routes: payload.gitRoutes, entries: payload.auditLog, dismissed: Set(dismissed))
+    }
+
+    private nonisolated static func observedServices(for keyID: UUID, hosts: [ManagedHost], routes: [GitIdentityRoute], entries: [SigningAuditEntry],
+                                                     dismissed: Set<String> = []) -> [KeyObservedService] {
+        let routedHosts = Set(routes.filter { $0.keyID == keyID }.map(\.normalizedHost))
+        let boundAccounts = Set(hosts.filter { $0.keyID == keyID }.map { "\($0.user)@\($0.hostName.lowercased()):\($0.port)" })
         let hostByAlias = Dictionary(
-            payload.hosts.map { ($0.alias.lowercased(), $0) },
+            hosts.map { ($0.alias.lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }
         )
 
         var grouped: [String: KeyObservedService] = [:]
-        for entry in payload.auditLog where entry.keyID == keyID {
+        for entry in entries where entry.keyID == keyID {
             guard entry.decision == .approvedOnce || entry.decision == .approvedCached || entry.decision == .approvedAuto else {
                 continue
             }
             guard let raw = entry.resolvedTargetHost,
-                  var parsed = Self.parseObservedTarget(raw) else { continue }
-            if let matchedManaged = hostByAlias[parsed.host.lowercased()] {
-                parsed.host = matchedManaged.hostName
-                parsed.port = matchedManaged.port
-                if parsed.user.isEmpty { parsed.user = matchedManaged.user }
-            }
-            if boundTokens.contains(parsed.host.lowercased()) { continue }
-
-            let key = "\(parsed.user)@\(parsed.host.lowercased()):\(parsed.port)"
-            if dismissed.contains(key) { continue }
+                  let parsed = Self.parseObservedTarget(raw) else { continue }
+            let managed = hostByAlias[parsed.host.lowercased()]
+            let host = managed?.hostName ?? parsed.host
+            let port = parsed.port ?? managed?.port ?? 22
+            let user = parsed.user ?? managed?.user ?? ""
+            let key = "\(user)@\(host.lowercased()):\(port)"
+            if (user == "git" && port == 22 && routedHosts.contains(host.lowercased())) || boundAccounts.contains(key) || dismissed.contains(key) { continue }
             if var existing = grouped[key] {
                 existing.useCount += 1
                 if entry.timestamp > existing.lastUsedAt {
@@ -971,10 +1133,10 @@ public final class AppState {
             } else {
                 grouped[key] = KeyObservedService(
                     rawTarget: raw,
-                    user: parsed.user,
-                    host: parsed.host,
-                    port: parsed.port,
-                    isGitService: Self.isGitServiceHost(parsed.host, user: parsed.user),
+                    user: user,
+                    host: host,
+                    port: port,
+                    isGitService: Self.isGitServiceHost(host, user: user),
                     useCount: 1,
                     lastUsedAt: entry.timestamp
                 )
@@ -983,6 +1145,31 @@ public final class AppState {
         return grouped.values.sorted {
             if $0.lastUsedAt != $1.lastUsedAt { return $0.lastUsedAt > $1.lastUsedAt }
             return $0.useCount > $1.useCount
+        }
+    }
+
+    private func repairLegacyRotationAccounts() async {
+        guard payload.rotationPlans.contains(where: { $0.accountsReconciled != true }) else { return }
+        do { try await updateVault { Self.reconcileRotationAccounts(in: &$0, newEntries: []) } }
+        catch { errorBanner = error.localizedDescription }
+    }
+
+    private nonisolated static func reconcileRotationAccounts(in payload: inout VaultPayload, newEntries: [SigningAuditEntry]) {
+        for index in payload.rotationPlans.indices {
+            let plan = payload.rotationPlans[index]
+            let entries = plan.accountsReconciled == true ? newEntries : payload.auditLog
+            let services = observedServices(for: plan.oldKeyID, hosts: payload.hosts, routes: payload.gitRoutes, entries: entries)
+            for service in services {
+                let listed = plan.targets.contains { target in
+                    target.testHost?.lowercased() == service.host.lowercased()
+                        && target.testUser == service.user && target.testPort == service.port
+                }
+                if !listed {
+                    payload.rotationPlans[index].targets.append(service.rotationTarget)
+                    payload.rotationPlans[index].completedAt = nil
+                }
+            }
+            payload.rotationPlans[index].accountsReconciled = true
         }
     }
 
@@ -1020,7 +1207,7 @@ public final class AppState {
         guard var host = payload.hosts.first(where: { $0.id == hostID }) else { return }
         host.keyID = keyID
         let saved = await upsertHost(host)
-        if saved, let key = payload.keys.first(where: { $0.id == keyID }) {
+        if saved == .saved, let key = payload.keys.first(where: { $0.id == keyID }) {
             statusBanner = "已将主机「\(host.alias)」绑定到密钥「\(key.name)」"
         }
     }
@@ -1029,16 +1216,16 @@ public final class AppState {
         guard var host = payload.hosts.first(where: { $0.id == hostID }) else { return }
         host.keyID = nil
         let saved = await upsertHost(host)
-        if saved {
+        if saved == .saved {
             statusBanner = "已解除主机「\(host.alias)」的密钥绑定"
         }
     }
 
-    public static func isGitServiceHost(_ host: String, user: String = "") -> Bool {
+    public nonisolated static func isGitServiceHost(_ host: String, user: String = "") -> Bool {
         GitHostCatalog.isGitService(host: host, user: user)
     }
 
-    private static func parseObservedTarget(_ raw: String) -> (user: String, host: String, port: Int)? {
+    private nonisolated static func parseObservedTarget(_ raw: String) -> (user: String?, host: String, port: Int?)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("<") else { return nil }
         let user: String
@@ -1047,19 +1234,19 @@ public final class AppState {
             user = String(trimmed[..<atIdx])
             hostPort = String(trimmed[trimmed.index(after: atIdx)...])
         } else {
-            user = "root"
+            user = ""
             hostPort = trimmed
         }
         guard !hostPort.isEmpty else { return nil }
         let host: String
-        let port: Int
+        let port: Int?
         if hostPort.hasPrefix("["), let closeBracket = hostPort.firstIndex(of: "]") {
             host = String(hostPort[hostPort.index(after: hostPort.startIndex)..<closeBracket])
             let rest = hostPort[hostPort.index(after: closeBracket)...]
             if rest.hasPrefix(":"), let p = Int(rest.dropFirst()), (1...65535).contains(p) {
                 port = p
             } else {
-                port = 22
+                port = nil
             }
         } else if let colon = hostPort.lastIndex(of: ":"),
                   hostPort.firstIndex(of: ":") == colon,
@@ -1069,62 +1256,55 @@ public final class AppState {
             port = p
         } else {
             host = hostPort
-            port = 22
+            port = nil
         }
         guard !host.isEmpty else { return nil }
-        return (user.isEmpty ? "root" : user, host, port)
+        return (user.isEmpty ? nil : user, host, port)
     }
 
     // MARK: - Host & SSH Config Takeover
 
     @discardableResult
-    public func upsertHost(_ host: ManagedHost, enableTakeover: Bool = false) async -> Bool {
+    func upsertHost(_ host: ManagedHost, enableTakeover: Bool = false) async -> ConfigurationSaveResult {
         clearBanners()
         do {
-            try host.validate()
-            let now = Date()
-            try await updateVault { p in
-                if let idx = p.hosts.firstIndex(where: { $0.id == host.id }) {
-                    p.hosts[idx] = host
-                } else {
-                    p.hosts.append(host)
-                }
-                // Auto-sync any active rotation plan whose managedHost target was switched to the new key.
-                for pi in p.rotationPlans.indices {
-                    let plan = p.rotationPlans[pi]
-                    for ti in p.rotationPlans[pi].targets.indices {
-                        let t = p.rotationPlans[pi].targets[ti]
-                        let matchesHost = t.hostID == host.id
-                            || (t.kind == .managedHost && t.testHost?.lowercased() == host.hostName.lowercased() && t.testPort == host.port)
-                        guard matchesHost else { continue }
-                        if host.keyID == plan.newKeyID {
-                            p.rotationPlans[pi].targets[ti].isCompleted = true
-                            if p.rotationPlans[pi].targets[ti].completedAt == nil {
-                                p.rotationPlans[pi].targets[ti].completedAt = now
-                            }
-                        } else if host.keyID == plan.oldKeyID {
-                            p.rotationPlans[pi].targets[ti].isCompleted = false
-                            p.rotationPlans[pi].targets[ti].completedAt = nil
-                            p.rotationPlans[pi].targets[ti].verifiedWithNewKey = false
-                        }
-                    }
-                    p.rotationPlans[pi].completedAt = p.rotationPlans[pi].isAllCompleted ? now : nil
-                }
-            }
+            let changed = payload.hosts.first { $0.id == host.id } != host
+            try await updateVault { try $0.saveHost(host) }
+            if changed { hostChecks[host.id] = nil; remoteAuditReports[host.id] = nil }
             selectedHostID = host.id
-            await syncAgentState()
-            if enableTakeover && !isTakeoverEnabled {
-                toggleTakeover(true)
+            if enableTakeover || isTakeoverEnabled || configSyncError != nil {
+                if !retryConfigSync(), let configSyncError {
+                    statusBanner = "主机「\(host.alias)」已保存到保险库"
+                    return .savedPendingSync(configSyncError)
+                }
             }
-            guard errorBanner == nil else { return false }
-            statusBanner = enableTakeover
-                ? "已启用「\(host.alias)」的 SSH 接管"
-                : "已保存主机「\(host.alias)」配置"
-            return true
+            statusBanner = enableTakeover ? "已启用「\(host.alias)」的 SSH 接管" : "已保存主机「\(host.alias)」配置"
+            return .saved
         } catch {
             errorBanner = error.localizedDescription
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func retryConfigSync() -> Bool {
+        guard acceptsWorkspaceResult else { return false }
+        do {
+            try writeManagedSSHConfig()
+            isTakeoverEnabled = true
+            configSyncError = nil
+            return true
+        } catch {
+            configSyncError = "SSH 配置同步失败：\(error.localizedDescription)"
             return false
         }
+    }
+
+    func moveHost(_ id: UUID, relativeTo anchor: UUID, after: Bool, visibleIDs: Set<UUID>) async {
+        guard id != anchor else { return }
+        do {
+            try await updateVault { $0.moveHost(id, relativeTo: anchor, after: after, visibleIDs: visibleIDs) }
+        } catch { errorBanner = "保存主机顺序失败：\(error.localizedDescription)" }
     }
 
     public func deleteHost(_ hostID: UUID) async {
@@ -1138,6 +1318,8 @@ public final class AppState {
                     }
                 }
             }
+            hostChecks[hostID] = nil
+            remoteAuditReports[hostID] = nil
             if selectedHostID == hostID { selectedHostID = payload.hosts.first?.id }
             await syncAgentState()
         } catch {
@@ -1151,10 +1333,12 @@ public final class AppState {
             if enable {
                 try writeManagedSSHConfig()
                 isTakeoverEnabled = true
+                configSyncError = nil
                 statusBanner = "已启用无侵入 SSH 接管（~/.ssh/config.d/keysentry.conf），所有私钥仅存于保险库"
             } else {
                 try SSHConfigManager.disableTakeover()
                 isTakeoverEnabled = false
+                configSyncError = nil
                 // Also clear global Host * takeover so re-enabling takeover later requires explicit opt-in again.
                 if isGlobalAgentEnabled {
                     isGlobalAgentEnabled = false
@@ -1221,9 +1405,27 @@ public final class AppState {
 
     // MARK: - Risk Scanner & Remediation
 
-    public func refreshScan() {
-        scanReport = RiskScanner.scan(vaultPayload: isUnlocked ? payload : nil)
-        isTakeoverEnabled = SSHConfigManager.isTakeoverEnabled()
+    public func refreshScan() async {
+        scanTask?.cancel()
+        scanGeneration &+= 1
+        let request = scanGeneration
+        let session = vaultSessionGeneration
+        // Background scans need only public metadata; a worker may still be unwinding after lock.
+        let metadata = isUnlocked ? VaultPayload(keys: payload.keys.map { key in
+            var copy = key
+            copy.privateKeyOpenSSH = Data()
+            return copy
+        }, hosts: payload.hosts) : nil
+        let previousTakeover = isTakeoverEnabled
+        let task = Task.detached(priority: .utility) {
+            (RiskScanner.scan(vaultPayload: metadata), SSHConfigManager.isTakeoverEnabled())
+        }
+        scanTask = task
+        let (result, takeover) = await task.value
+        guard request == scanGeneration, session == vaultSessionGeneration else { return }
+        scanTask = nil
+        scanReport = result
+        if isTakeoverEnabled == previousTakeover { isTakeoverEnabled = takeover }
     }
 
     public func remediate(_ finding: RiskFinding) async {
@@ -1232,25 +1434,18 @@ public final class AppState {
             switch finding.action {
             case .fixPermissions(let path, let mode):
                 try RiskScanner.fixPermissions(path: path, mode: mode)
-                refreshScan()
+                await refreshScan()
                 statusBanner = "已将 \(URL(fileURLWithPath: path).lastPathComponent) 权限修复为 \(String(format: "%04o", mode))"
             case .migrateToVault:
                 selectedSection = .migration
-            case .shredPlaintextFile(let path):
-                try OpenSSHKeyCodec.secureDeleteFile(at: URL(fileURLWithPath: path))
-                refreshScan()
-                statusBanner = "已删除本地明文私钥：\(URL(fileURLWithPath: path).lastPathComponent)"
-            case .deleteOrphanedPublicKey(let path):
-                try FileManager.default.removeItem(at: URL(fileURLWithPath: path))
-                refreshScan()
-                statusBanner = "已清理残余本地公钥：\(URL(fileURLWithPath: path).lastPathComponent)"
+            case .shredPlaintextFile(let item):
+                await shredMigratedLocalFiles([item])
             case .rotateWeakKey(let keyID):
                 await rotateWeakKeyToP384(keyID)
                 selectedSection = .keys
             case .tightenApprovalPolicy(let keyID):
-                if var key = payload.keys.first(where: { $0.id == keyID }) {
-                    key.approvalPolicy = .alwaysAsk
-                    await updateKey(key)
+                if let key = payload.keys.first(where: { $0.id == keyID }),
+                   await editKey(keyID, changes: { $0.approvalPolicy = .alwaysAsk }) {
                     statusBanner = "已将「\(key.name)」收紧为「每次弹窗确认」"
                 }
             case .none:
@@ -1263,88 +1458,118 @@ public final class AppState {
 
     // MARK: - Zero-Plaintext Migration Wizard Actions
 
-    public func migrateLocalSelection(
+    private static func identityPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    func migrationKeyID(for entry: ParsedSSHHostEntry, importedPaths: [String: UUID] = [:]) -> UUID? {
+        for identity in entry.identityFiles {
+            let path = Self.identityPath(identity)
+            if let id = importedPaths[path] { return id }
+            if let key = payload.keys.first(where: { $0.sourcePath.map(Self.identityPath) == path }) { return key.id }
+        }
+        return nil
+    }
+
+    func migrateLocalSelection(
         keys: [DiscoveredLocalKey],
         customNames: [String: String] = [:],
         passphrases: [String: String],
-        importHosts: Bool
-    ) async -> (migrated: Int, failed: [String]) {
+        importHosts: Bool,
+        onlyHostAliases: Set<String>? = nil,
+        previousPaths: [String: UUID] = [:]
+    ) async -> LocalMigrationResult {
         clearBanners()
-        var migratedCount = 0
-        var failures: [String] = []
-        var pathToKeyID: [String: UUID] = [:]
-
-        for item in keys {
-            do {
-                let pass = passphrases[item.fileURL.path]
-                let customName = (customNames[item.fileURL.path] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let finalName = customName.isEmpty ? item.fileName : customName
-                let lower = "\(finalName) \(item.metadata.comment)".lowercased()
-                let cat: KeyCategory = lower.contains("git") ? .git : (lower.contains("work") || lower.contains("prod") ? .work : .vps)
-                let policy: ApprovalPolicy = cat.isHighValue ? .alwaysAsk : .approveForMinutes(5)
-                let imported = try await importPrivateKeyFile(
-                    url: item.fileURL,
-                    passphrase: (pass?.isEmpty == false) ? pass : nil,
-                    name: finalName,
-                    category: cat,
-                    policy: policy
-                )
-                pathToKeyID[item.fileURL.path] = imported.id
-                migratedCount += 1
-            } catch {
-                failures.append("\(item.fileName)：\(error.localizedDescription)")
+        let session = vaultSessionGeneration
+        return await withBusy {
+            var result = LocalMigrationResult()
+            result.importedPaths = previousPaths.filter { id in payload.keys.contains { $0.id == id.value } }
+            for item in keys {
+                guard isUnlocked, session == vaultSessionGeneration else { break }
+                let path = item.fileURL.path
+                do {
+                    let existingIDs = Set(payload.keys.map(\.id))
+                    let name = (customNames[path] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let finalName = name.isEmpty ? item.fileName : name
+                    let lower = "\(finalName) \(item.metadata.comment)".lowercased()
+                    let cat: KeyCategory = lower.contains("git") ? .git : (lower.contains("work") || lower.contains("prod") ? .work : .vps)
+                    let pass = passphrases[path]
+                    let imported = try await importPrivateKeyFile(
+                        url: item.fileURL, passphrase: pass?.isEmpty == false ? pass : nil, name: finalName,
+                        category: cat, policy: cat.isHighValue ? .alwaysAsk : .approveForMinutes(5), refreshAfterImport: false
+                    )
+                    result.importedPaths[Self.identityPath(path)] = imported.key.id
+                    if existingIDs.contains(imported.key.id) { result.skippedKeys += 1 }
+                    else { result.importedKeys += 1 }
+                } catch {
+                    result.failedKeys.append(item)
+                    result.issues.append("\(item.fileName)：\(error.localizedDescription)")
+                }
             }
-        }
-
-        if importHosts {
-            let parsedHosts = SSHConfigManager.parseExistingHosts()
-            for parsed in parsedHosts {
-                if payload.hosts.contains(where: { $0.alias == parsed.alias }) { continue }
-                let boundKeyID = parsed.identityFile.flatMap { pathToKeyID[$0] }
-                    ?? payload.keys.first(where: { $0.sourcePath == parsed.identityFile })?.id
-                let newHost = ManagedHost(
-                    alias: parsed.alias,
-                    hostName: parsed.hostName,
-                    user: parsed.user,
-                    port: parsed.port,
-                    keyID: boundKeyID,
-                    serverAliveInterval: parsed.serverAliveInterval,
-                    serverAliveCountMax: parsed.serverAliveCountMax
-                )
-                await upsertHost(newHost)
+            if importHosts, isUnlocked, session == vaultSessionGeneration {
+                do {
+                    let entries = try SSHConfigManager.readExistingHosts(from: KeySentryPaths.sshConfigURL, includeManaged: false)
+                    var seen = Set<String>()
+                    let failedPaths = Set(result.failedKeys.map { Self.identityPath($0.fileURL.path) })
+                    for entry in entries {
+                        let alias = entry.alias.lowercased()
+                        guard onlyHostAliases?.contains(alias) ?? true else { continue }
+                        seen.insert(alias)
+                        if payload.hosts.contains(where: { $0.alias.lowercased() == alias }) {
+                            result.skippedHosts += 1
+                            continue
+                        }
+                        do {
+                            guard isUnlocked, session == vaultSessionGeneration else { throw VaultError.locked }
+                            let keyID = migrationKeyID(for: entry, importedPaths: result.importedPaths)
+                            if keyID == nil && entry.identityFiles.contains(where: { failedPaths.contains(Self.identityPath($0)) }) {
+                                throw VaultError.ioFailed("关联私钥尚未迁入")
+                            }
+                            var host = ManagedHost(alias: entry.alias, hostName: entry.hostName, user: entry.user,
+                                                   port: entry.port, keyID: keyID, serverAliveInterval: entry.serverAliveInterval,
+                                                   serverAliveCountMax: entry.serverAliveCountMax)
+                            host.inheritsSSHConfig = true
+                            try await updateVault { [host] payload in try payload.saveHost(host) }
+                            result.importedHosts += 1
+                        } catch {
+                            result.failedHostAliases.insert(alias)
+                            result.issues.append("主机 \(entry.alias)：\(error.localizedDescription)")
+                        }
+                    }
+                    result.skippedHosts += onlyHostAliases?.subtracting(seen).count ?? 0
+                } catch {
+                    result.retryHostList = true
+                    result.failedHostAliases = onlyHostAliases ?? []
+                    result.issues.append("读取 SSH 配置失败：\(error.localizedDescription)")
+                }
             }
+            guard isUnlocked, session == vaultSessionGeneration else {
+                result.issues.append(VaultError.locked.localizedDescription)
+                return result
+            }
+            do { try writeManagedSSHConfig() }
+            catch { result.issues.append("SSH 配置接管：\(error.localizedDescription)") }
+            await refreshScan()
+            return result
         }
-
-        // Automatically enable non-intrusive config.d takeover
-        do {
-            try writeManagedSSHConfig()
-        } catch {
-            failures.append("SSH 配置接管：\(error.localizedDescription)")
-        }
-        isTakeoverEnabled = SSHConfigManager.isTakeoverEnabled()
-        refreshScan()
-
-        if failures.isEmpty {
-            statusBanner = "已迁入 \(migratedCount) 把私钥并启用 Agent 接管，请先验证连通再销毁本地明文"
-        } else {
-            errorBanner = "部分私钥迁移失败：" + failures.joined(separator: "；")
-        }
-        return (migratedCount, failures)
     }
 
-    public func shredMigratedLocalFiles(_ keys: [DiscoveredLocalKey]) {
+    public func shredMigratedLocalFiles(_ keys: [DiscoveredLocalKey]) async {
         clearBanners()
         var deleted = 0
         var errors: [String] = []
         for item in keys where item.alreadyInVault {
             do {
-                try OpenSSHKeyCodec.secureDeleteFile(at: item.fileURL)
+                guard let snapshot = item.snapshot, let fingerprint = item.metadata.fingerprintSHA256 else {
+                    throw VaultError.ioFailed("缺少原文件校验信息，请重新扫描")
+                }
+                try await store.removeMigratedFile(at: item.fileURL, snapshot: snapshot, fingerprint: fingerprint)
                 deleted += 1
             } catch {
                 errors.append("\(item.fileName)：\(error.localizedDescription)")
             }
         }
-        refreshScan()
+        await refreshScan()
         if errors.isEmpty {
             statusBanner = "已删除 \(deleted) 个本地明文私钥文件，当前 ~/.ssh/ 残余私钥：\(scanReport.localPrivateKeys.count)"
         } else {
@@ -1383,15 +1608,45 @@ public final class AppState {
         }
     }
 
-    public func verifyHost(_ host: ManagedHost) async {
-        clearBanners()
-        await withBusy {
-            do {
-                let remoteHostname = try await RemoteSSHTools.verifyHostConnectivity(alias: host.alias)
-                statusBanner = "验证通过：通过 KeySentry Agent 成功连接 \(host.alias)（远端主机名：\(remoteHostname)）"
-            } catch {
-                errorBanner = "连通验证失败：\(error.localizedDescription)"
+    func hostCheckLabel(_ check: HostCheck, kind: HostCheckKind) -> String {
+        if let result = check.result { return result }
+        if let pid = check.pid, approvalQueue.contains(where: { $0.request.caller.pid == pid }) { return "等待签名批准…" }
+        return kind == .audit ? "正在巡检 sshd…" : "正在连接…"
+    }
+
+    private func runHostCheck(_ host: ManagedHost, kind: HostCheckKind,
+                              work: (@escaping @Sendable (Int32) -> Void) async throws -> String) async {
+        guard acceptsWorkspaceResult, hostChecks[host.id]?[kind]?.running != true else { return }
+        let check = HostCheck(host: host)
+        hostChecks[host.id, default: [:]][kind] = check
+        do {
+            let result = try await work { pid in
+                Task { @MainActor in if check.running { check.pid = pid } }
             }
+            check.result = result
+        } catch {
+            check.failed = true
+            check.result = error.localizedDescription
+        }
+    }
+
+    public func verifyHost(_ host: ManagedHost) async {
+        guard let keyID = host.keyID else { await testConfiguredLogin(host); return }
+        await runHostCheck(host, kind: .key) { launched in
+            guard let key = payload.keys.first(where: { $0.id == keyID }) else {
+                throw VaultError.ioFailed("原绑定密钥已不存在，请重新选择密钥")
+            }
+            let result = try await RemoteSSHTools.testKeyAuthentication(key: key, user: host.user, host: host.hostName,
+                port: host.port, isGitService: Self.isGitServiceHost(host.hostName, user: host.user), onLaunch: launched)
+            guard result.succeeded else { throw RemoteSSHError.commandFailed(result.summary + " " + result.rawOutput) }
+            return "「\(key.name)」 · \(result.target) · \(result.summary)"
+        }
+    }
+
+    public func testConfiguredLogin(_ host: ManagedHost) async {
+        await runHostCheck(host, kind: .login) { launched in
+            let remote = try await RemoteSSHTools.verifyHostConnectivity(alias: host.alias, onLaunch: launched)
+            return "SSH 登录成功 · \(host.alias)（\(remote)）"
         }
     }
 
@@ -1424,7 +1679,7 @@ public final class AppState {
                     )
                 }
                 if result.succeeded {
-                    statusBanner = result.summary
+                    statusBanner = result.matchedKeyID == nil ? result.summary : "密钥「\(result.keyName)」已通过 \(result.target) 的公钥认证"
                 } else {
                     errorBanner = "\(result.summary)：\(result.rawOutput)"
                 }
@@ -1444,15 +1699,14 @@ public final class AppState {
     }
 
     public func auditRemoteHost(_ host: ManagedHost) async {
-        clearBanners()
-        await withBusy {
-            do {
-                let report = try await RemoteSSHTools.auditRemoteSSHD(hostAlias: host.alias)
-                remoteAuditReports[host.alias] = report
-                statusBanner = "已完成 \(host.alias) 远端 sshd 巡检，发现 \(report.findings.count) 项建议"
-            } catch {
-                errorBanner = error.localizedDescription
+        await runHostCheck(host, kind: .audit) { launched in
+            let session = vaultSessionGeneration
+            let check = hostChecks[host.id]?[.audit]
+            let report = try await RemoteSSHTools.auditRemoteSSHD(hostAlias: host.alias, onLaunch: launched)
+            if acceptsWorkspaceResult, session == vaultSessionGeneration, hostChecks[host.id]?[.audit] === check {
+                remoteAuditReports[host.id] = report
             }
+            return "巡检完成 · \(report.findings.count) 项建议"
         }
     }
 
@@ -1475,22 +1729,18 @@ public final class AppState {
         }
     }
 
-    public func importEncryptedVault(from url: URL, password: String) async {
+    public func importEncryptedVault(from url: URL, password: String) async throws {
         clearBanners()
-        await withBusy {
+        try await withBusy {
             let gen = vaultSessionGeneration
-            do {
-                let res = try await store.importEncryptedBundle(from: url, exportPassword: password)
-                let latest = try await store.currentPayload()
-                guard isUnlocked, gen == vaultSessionGeneration else { return }
-                payload = latest
-                await syncAgentState()
-                refreshScan()
-                statusBanner = "已合并导入 \(res.addedKeys) 把新密钥与 \(res.addedHosts) 个新主机"
-                    + Self.skippedHostsNote(res.skippedHosts)
-            } catch {
-                errorBanner = error.localizedDescription
-            }
+            let localHosts = try await Self.localHostsForBackup()
+            let res = try await store.importEncryptedBundleWithReport(from: url, exportPassword: password, localSSHHosts: localHosts)
+            let latest = try await store.currentPayload()
+            guard isUnlocked, gen == vaultSessionGeneration else { throw VaultError.locked }
+            payload = latest
+            await syncAgentState()
+            await refreshScan()
+            if isUnlocked, gen == vaultSessionGeneration { presentBackupResult(res, action: "合并") }
         }
     }
 
@@ -1498,6 +1748,7 @@ public final class AppState {
         clearBanners()
         await withBusy {
             do {
+                try store.validateExportDestination(url)
                 let privateKey = key.privateKeyOpenSSH
                 let encrypted = try await Self.offMainActor {
                     try OpenSSHKeyCodec.exportHighStrengthOpenSSHPrivateKey(
@@ -1513,6 +1764,7 @@ public final class AppState {
                     throw VaultError.ioFailed("无法写入导出文件（请检查目标目录写入权限或磁盘空间）")
                 }
                 do {
+                    try store.validateExportDestination(url)
                     _ = try fm.replaceItemAt(url, withItemAt: tmp)
                     try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
                 } catch {

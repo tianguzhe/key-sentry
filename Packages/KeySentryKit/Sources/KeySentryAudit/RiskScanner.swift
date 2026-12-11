@@ -2,10 +2,13 @@ import Foundation
 import KeySentryCore
 
 public enum FindingCategory: String, Codable, Sendable {
+    case publicIdentity
+    case uncheckedFile
     case weakAlgorithm
     case plaintextOnDisk
     case noPassphrase
     case loosePermissions
+    case pendingCertificate
     case expiredCertificate
     case expiringCertificate
     case keyReuseOrPolicy
@@ -15,10 +18,13 @@ public enum FindingCategory: String, Codable, Sendable {
 
     public var label: String {
         switch self {
+        case .publicIdentity: return "公钥引用"
+        case .uncheckedFile: return "未检查"
         case .weakAlgorithm: return "弱加密算法"
         case .plaintextOnDisk: return "磁盘残余私钥"
         case .noPassphrase: return "无口令明文私钥"
         case .loosePermissions: return "文件权限过宽"
+        case .pendingCertificate: return "证书尚未生效"
         case .expiredCertificate: return "证书已过期"
         case .expiringCertificate: return "证书即将过期"
         case .keyReuseOrPolicy: return "策略 / 复用风险"
@@ -33,8 +39,7 @@ public enum FindingAction: Sendable, Equatable {
     case none
     case fixPermissions(path: String, targetMode: Int)
     case migrateToVault(path: String)
-    case shredPlaintextFile(path: String)
-    case deleteOrphanedPublicKey(path: String)
+    case shredPlaintextFile(DiscoveredLocalKey)
     case rotateWeakKey(keyID: UUID)
     case tightenApprovalPolicy(keyID: UUID)
 }
@@ -82,6 +87,7 @@ public struct DiscoveredLocalKey: Sendable, Identifiable, Equatable {
     public var companionPublicKeyURL: URL?
     public var companionCertURL: URL?
     public var alreadyInVault: Bool
+    public var snapshot: KeyFileSnapshot?
 
     public init(
         fileURL: URL,
@@ -90,7 +96,8 @@ public struct DiscoveredLocalKey: Sendable, Identifiable, Equatable {
         posixPermissions: Int,
         companionPublicKeyURL: URL?,
         companionCertURL: URL?,
-        alreadyInVault: Bool
+        alreadyInVault: Bool,
+        snapshot: KeyFileSnapshot? = nil
     ) {
         self.fileURL = fileURL
         self.fileName = fileName
@@ -98,6 +105,7 @@ public struct DiscoveredLocalKey: Sendable, Identifiable, Equatable {
         self.posixPermissions = posixPermissions
         self.companionPublicKeyURL = companionPublicKeyURL
         self.companionCertURL = companionCertURL
+        self.snapshot = snapshot
         self.alreadyInVault = alreadyInVault
     }
 }
@@ -106,21 +114,23 @@ public struct SecurityScanReport: Sendable, Equatable {
     public var scannedAt: Date
     public var findings: [RiskFinding]
     public var localPrivateKeys: [DiscoveredLocalKey]
-    public var score: Int
+    public var score: Int?
+    public var uncheckedCount: Int { findings.count { $0.category == .uncheckedFile } }
 
     public var criticalCount: Int { findings.filter { $0.severity == .critical }.count }
     public var warningCount: Int { findings.filter { $0.severity == .warning }.count }
     public var infoCount: Int { findings.filter { $0.severity == .info }.count }
 
     public var isZeroPlaintextAchieved: Bool {
-        localPrivateKeys.isEmpty
+        score != nil && localPrivateKeys.isEmpty
     }
 
-    public init(scannedAt: Date = Date(), findings: [RiskFinding], localPrivateKeys: [DiscoveredLocalKey]) {
+    public init(scannedAt: Date = Date(), findings: [RiskFinding], localPrivateKeys: [DiscoveredLocalKey], hasScanned: Bool = true) {
         self.scannedAt = scannedAt
         self.findings = findings.sorted { $0.severity > $1.severity }
         self.localPrivateKeys = localPrivateKeys
         let penalty = findings.reduce(0) { sum, f in
+            if f.category == .publicIdentity { return sum }
             switch f.severity {
             case .critical: return sum + 25
             case .warning: return sum + 10
@@ -128,7 +138,7 @@ public struct SecurityScanReport: Sendable, Equatable {
             case .safe: return sum
             }
         }
-        self.score = max(0, 100 - penalty)
+        self.score = hasScanned && !findings.contains(where: { $0.category == .uncheckedFile }) ? max(0, 100 - penalty) : nil
     }
 }
 
@@ -147,6 +157,8 @@ public enum RiskScanner {
         let fm = FileManager.default
         let vaultFingerprints = Set(vaultPayload?.keys.map(\.fingerprintSHA256) ?? [])
 
+        let identityReferences = SSHConfigManager.publicIdentityReferences(from: sshDirectory.appendingPathComponent("config"))
+
         // 1. Scan ~/.ssh directory permissions & contents
         if fm.fileExists(atPath: sshDirectory.path) {
             if let dirMode = posixPermissions(of: sshDirectory), (dirMode & 0o077) != 0 {
@@ -163,35 +175,36 @@ public enum RiskScanner {
 
             let resolvedSSHRoot = sshDirectory.resolvingSymlinksInPath().path
             var candidateURLs: [URL] = []
-            if let enumerator = fm.enumerator(
-                at: sshDirectory,
-                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey],
-                options: [.skipsPackageDescendants]
-            ) {
-                for case let url as URL in enumerator {
-                    let name = url.lastPathComponent
-                    if ignoredFilenames.contains(name) { continue }
-                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
-                    if values?.isDirectory == true {
-                        // Skip config.d (holds SSH config fragments, e.g. keysentry.conf) and nested .git directories.
-                        if name == "config.d" || name == ".git" {
-                            enumerator.skipDescendants()
-                        }
-                        continue
-                    }
-                    // Inspect both regular files and symlinks pointing to regular files so hidden or linked keys aren't missed.
-                    if values?.isRegularFile == true {
-                        candidateURLs.append(url)
-                    } else if values?.isSymbolicLink == true {
-                        var isDir: ObjCBool = false
-                        if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
-                            candidateURLs.append(url)
-                        }
-                    }
+            var pendingDirectories = [sshDirectory]
+            while let directory = pendingDirectories.popLast(), !Task.isCancelled {
+                let urls: [URL]
+                do {
+                    urls = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+                } catch {
+                    findings.append(unchecked(directory, reason: error.localizedDescription))
+                    continue
+                }
+                for url in urls where !ignoredFilenames.contains(url.lastPathComponent) {
+                    do {
+                        let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey])
+                        if values.isSymbolicLink == true {
+                            var isDir: ObjCBool = false
+                            if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue { candidateURLs.append(url) }
+                        } else if values.isDirectory == true {
+                            if !["config.d", ".git"].contains(url.lastPathComponent), values.isPackage != true { pendingDirectories.append(url) }
+                        } else if values.isRegularFile == true { candidateURLs.append(url) }
+                    } catch { findings.append(unchecked(url, reason: error.localizedDescription)) }
                 }
             }
 
             for url in candidateURLs.sorted(by: { $0.path < $1.path }) {
+                if Task.isCancelled { break }
+                let file: (data: Data, snapshot: KeyFileSnapshot)
+                do { file = try KeyFileSnapshot.read(at: url, limit: 256_000) }
+                catch {
+                    findings.append(unchecked(url, reason: error.localizedDescription))
+                    continue
+                }
                 let resolvedPath = url.resolvingSymlinksInPath().path
                 let relativeName: String
                 if url.deletingLastPathComponent().resolvingSymlinksInPath().path == resolvedSSHRoot {
@@ -205,8 +218,8 @@ public enum RiskScanner {
 
                 // Check OpenSSH CA cert files (*.pub with -cert)
                 if name.hasSuffix(".pub") {
-                    if let text = try? String(contentsOf: url, encoding: .utf8),
-                       text.contains("-cert-v01@openssh.com"),
+                    guard let text = String(data: file.data, encoding: .utf8) else { continue }
+                    if text.contains("-cert-v01@openssh.com"),
                        let parsed = try? OpenSSHKeyCodec.parseCertificateLine(text) {
                         if parsed.info.isExpired(at: now) {
                             findings.append(RiskFinding(
@@ -217,6 +230,11 @@ public enum RiskScanner {
                                 recommendation: "请向 CA 重新签发证书并移除过期文件。",
                                 targetPath: url.path
                             ))
+                        } else if parsed.info.isNotYetValid(at: now) {
+                            findings.append(RiskFinding(severity: .warning, category: .pendingCertificate,
+                                title: "证书尚未生效：\(name)",
+                                detail: "本地生效时间：\(parsed.info.validAfter.formatted())",
+                                recommendation: "生效后再使用此证书登录。", targetPath: url.path))
                         } else if parsed.info.isExpiringSoon(withinDays: 7, at: now) {
                             findings.append(RiskFinding(
                                 severity: .warning,
@@ -227,39 +245,28 @@ public enum RiskScanner {
                                 targetPath: url.path
                             ))
                         }
-                    } else if let text = try? String(contentsOf: url, encoding: .utf8),
-                              let parsedPub = try? OpenSSHKeyCodec.parsePublicKeyLine(text),
-                              parsedPub.algorithm.securityLevel >= .warning {
-                        let is256 = parsedPub.algorithm.isLegacy256BitCurve
-                        let companionPrivPath = String(url.path.dropLast(4)) // strip ".pub"
-                        let isOrphaned = !fm.fileExists(atPath: companionPrivPath)
-                        let pubFP = SSHFingerprint.sha256(of: parsedPub.blob)
-                        let inVault = vaultFingerprints.contains(pubFP)
-                        findings.append(RiskFinding(
-                            severity: parsedPub.algorithm.securityLevel,
-                            category: .weakAlgorithm,
-                            title: isOrphaned
-                                ? "残余旧公钥文件：\(name)（\(parsedPub.algorithm.displayName)）"
-                                : (is256
-                                    ? "建议升级 256 位曲线公钥：\(name)（\(parsedPub.algorithm.displayName)）"
-                                    : "弱算法公钥：\(name)（\(parsedPub.algorithm.displayName)）"),
-                            detail: isOrphaned
-                                ? "对应私钥已不在 ~/.ssh/ 中\(inVault ? "（由保险库托管）" : "，且保险库已无此密钥")。KeySentry 实际使用 ~/.keysentry/pub/，此旧 .pub 文件已无用处。\(parsedPub.algorithm.securityReason)"
-                                : parsedPub.algorithm.securityReason,
-                            recommendation: isOrphaned
-                                ? "点击「清理残余公钥」直接删除这个无用的本地 .pub 文件。"
-                                : "建议替换为 ECDSA P-384（或 RSA-4096）密钥并同步更新远端 authorized_keys。",
-                            targetPath: url.path,
-                            action: isOrphaned ? .deleteOrphanedPublicKey(path: url.path) : .none
-                        ))
+                    } else if let parsed = try? OpenSSHKeyCodec.parsePublicKeyLine(text) {
+                        let scopes = identityReferences[url.resolvingSymlinksInPath().path] ?? []
+                        if !scopes.isEmpty || parsed.algorithm.securityLevel >= .warning {
+                            let weak = parsed.algorithm.securityLevel >= .warning
+                            findings.append(RiskFinding(
+                                severity: weak ? parsed.algorithm.securityLevel : .info,
+                                category: weak ? .weakAlgorithm : .publicIdentity,
+                                title: "\(weak ? "公钥算法提示" : "SSH 配置引用的公钥")：\(name)",
+                                detail: scopes.isEmpty ? parsed.algorithm.securityReason : "引用此文件的 SSH 配置：\(scopes.sorted().joined(separator: "、"))",
+                                recommendation: weak ? parsed.algorithm.securityReason : "此公钥可用于选择 Agent 中的身份。",
+                                targetPath: url.path
+                            ))
+                        }
                     }
                     continue
                 }
 
                 // Inspect potential private keys
-                guard let fileData = try? Data(contentsOf: url),
-                      fileData.count <= 256_000,
-                      let meta = try? OpenSSHKeyCodec.inspectPrivateKeyData(fileData) else {
+                guard let meta = try? OpenSSHKeyCodec.inspectPrivateKeyData(file.data) else {
+                    if String(decoding: file.data.prefix(256), as: UTF8.self).contains("PRIVATE KEY-----") {
+                        findings.append(unchecked(url, reason: "文件含私钥标记，但无法识别格式"))
+                    }
                     continue
                 }
 
@@ -268,15 +275,17 @@ public enum RiskScanner {
                 let certURL = URL(fileURLWithPath: url.path + "-cert.pub")
                 let inVault = meta.fingerprintSHA256.map { vaultFingerprints.contains($0) } ?? false
 
-                discoveredKeys.append(DiscoveredLocalKey(
+                let discovered = DiscoveredLocalKey(
                     fileURL: url,
                     fileName: name,
                     metadata: meta,
                     posixPermissions: perms,
                     companionPublicKeyURL: fm.fileExists(atPath: pubURL.path) ? pubURL : nil,
                     companionCertURL: fm.fileExists(atPath: certURL.path) ? certURL : nil,
-                    alreadyInVault: inVault
-                ))
+                    alreadyInVault: inVault,
+                    snapshot: file.snapshot
+                )
+                discoveredKeys.append(discovered)
 
                 // Finding: loose permissions (e.g. 0644)
                 if (perms & 0o077) != 0 {
@@ -291,19 +300,14 @@ public enum RiskScanner {
                     ))
                 }
 
-                // Finding: weak or legacy 256-bit curve algorithm (RSA < 2048, DSA, RSA 2048, Ed25519, P-256)
+                // Report algorithm risks independently of the preferred generation default.
                 if meta.algorithm.securityLevel >= .warning {
-                    let is256 = meta.algorithm.isLegacy256BitCurve
                     findings.append(RiskFinding(
                         severity: meta.algorithm.securityLevel,
                         category: .weakAlgorithm,
-                        title: is256
-                            ? "建议升级本地 256 位曲线私钥：\(name)（\(meta.algorithm.displayName)）"
-                            : "本地弱算法私钥：\(name)（\(meta.algorithm.displayName)）",
+                        title: "本地弱算法私钥：\(name)（\(meta.algorithm.displayName)）",
                         detail: meta.algorithm.securityReason,
-                        recommendation: is256
-                            ? "建议在 KeySentry 生成新的 ECDSA P-384 密钥逐步替换，并销毁本地明文文件。"
-                            : "立即在 KeySentry 生成新的 ECDSA P-384 密钥替换该旧密钥，并销毁本地文件。",
+                        recommendation: "立即在 KeySentry 生成新的 ECDSA P-384 密钥替换该旧密钥，并销毁本地文件。",
                         targetPath: url.path
                     ))
                 }
@@ -319,7 +323,7 @@ public enum RiskScanner {
                             ? "该密钥已在 KeySentry 保险库托管，验证连通后请立即安全销毁本地明文文件。"
                             : "请使用「零明文迁移向导」将其迁入 KeySentry 加密保险库，验证后销毁原文件。",
                         targetPath: url.path,
-                        action: inVault ? .shredPlaintextFile(path: url.path) : .migrateToVault(path: url.path)
+                        action: inVault ? .shredPlaintextFile(discovered) : .migrateToVault(path: url.path)
                     ))
                 } else {
                     findings.append(RiskFinding(
@@ -331,41 +335,14 @@ public enum RiskScanner {
                             ? "已在保险库中托管，建议验证后安全清理磁盘副本。"
                             : "建议迁入 KeySentry 统一托管以实现本地零私钥落盘。",
                         targetPath: url.path,
-                        action: inVault ? .shredPlaintextFile(path: url.path) : .migrateToVault(path: url.path)
+                        action: inVault ? .shredPlaintextFile(discovered) : .migrateToVault(path: url.path)
                     ))
                 }
             }
 
-            // Scan ~/.ssh/config and ~/.ssh/config.d/*.conf (ignoring comment lines) for weak SHA-1 / ssh-dss algorithms
-            var configFilesToScan: [URL] = [sshDirectory.appendingPathComponent("config")]
-            let configDURL = sshDirectory.appendingPathComponent("config.d", isDirectory: true)
-            if let fragments = try? fm.contentsOfDirectory(at: configDURL, includingPropertiesForKeys: nil) {
-                configFilesToScan.append(contentsOf: fragments.filter {
-                    $0.lastPathComponent != "keysentry.conf" && $0.pathExtension == "conf"
-                }.sorted(by: { $0.path < $1.path }))
-            }
-            for configURL in configFilesToScan {
-                guard let cfgText = try? String(contentsOf: configURL, encoding: .utf8) else { continue }
-                let hasWeakDirective = cfgText.components(separatedBy: .newlines).contains { rawLine in
-                    let line = rawLine.trimmingCharacters(in: .whitespaces)
-                    guard !line.isEmpty, !line.hasPrefix("#") else { return false }
-                    let lower = line.lowercased()
-                    return lower.contains("ssh-dss") || lower.contains("+ssh-rsa") || lower.contains("diffie-hellman-group1-sha1")
-                }
-                if hasWeakDirective {
-                    let displayName = configURL.lastPathComponent == "config"
-                        ? "~/.ssh/config"
-                        : "~/.ssh/config.d/\(configURL.lastPathComponent)"
-                    findings.append(RiskFinding(
-                        severity: .critical,
-                        category: .weakSSHConfig,
-                        title: "\(displayName) 启用了不安全的传统算法",
-                        detail: "检测到 ssh-dss、+ssh-rsa（SHA-1）或 diffie-hellman-group1-sha1，存在降级与碰撞攻击风险。",
-                        recommendation: "请尽快升级目标主机 OpenSSH 并移除传统 SHA-1 / DSA 兼容项。",
-                        targetPath: configURL.path
-                    ))
-                }
-            }
+            let config = sshDirectory.appendingPathComponent("config")
+            do { findings += try SSHConfigManager.weakAlgorithmFindings(from: config) }
+            catch { findings.append(unchecked(config, reason: error.localizedDescription)) }
         }
 
         // 2. Scan Vault Keys & Policies
@@ -377,13 +354,10 @@ public enum RiskScanner {
 
             for key in vaultPayload.keys {
                 if key.algorithm.securityLevel >= .warning {
-                    let is256 = key.algorithm.isLegacy256BitCurve
                     findings.append(RiskFinding(
                         severity: key.algorithm.securityLevel,
                         category: .weakAlgorithm,
-                        title: is256
-                            ? "建议升级 256 位曲线密钥：\(key.name)（\(key.algorithm.displayName)）"
-                            : "保险库弱算法密钥：\(key.name)（\(key.algorithm.displayName)）",
+                        title: "保险库弱算法密钥：\(key.name)（\(key.algorithm.displayName)）",
                         detail: key.algorithm.securityReason,
                         recommendation: "点击「轮换为 P-384」生成新密钥并部署到关联服务器后再清理旧密钥。",
                         keyID: key.id,
@@ -401,6 +375,11 @@ public enum RiskScanner {
                             recommendation: "请更新 CA 证书或移除过期证书。",
                             keyID: key.id
                         ))
+                    } else if cert.isNotYetValid(at: now) {
+                        findings.append(RiskFinding(severity: .warning, category: .pendingCertificate,
+                            title: "证书尚未生效：\(key.name)",
+                            detail: "本地生效时间：\(cert.validAfter.formatted())",
+                            recommendation: "生效后再使用此证书登录。", keyID: key.id))
                     } else if cert.isExpiringSoon(withinDays: 7, at: now) {
                         findings.append(RiskFinding(
                             severity: .warning,
@@ -451,6 +430,11 @@ public enum RiskScanner {
         }
 
         return SecurityScanReport(scannedAt: now, findings: findings, localPrivateKeys: discoveredKeys)
+    }
+
+    private static func unchecked(_ url: URL, reason: String) -> RiskFinding {
+        RiskFinding(severity: .info, category: .uncheckedFile, title: "未检查 · " + url.lastPathComponent,
+                    detail: "\(url.path) · \(reason)", recommendation: "核对文件和读取权限后重新扫描。", targetPath: url.path)
     }
 
     public static func fixPermissions(path: String, mode: Int) throws {

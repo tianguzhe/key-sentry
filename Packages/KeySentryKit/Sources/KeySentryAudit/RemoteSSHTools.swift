@@ -10,6 +10,8 @@ public struct RemoteSSHAuditReport: Sendable, Equatable {
     public var maxAuthTries: String
     public var findings: [RiskFinding]
     public var hardeningSnippet: String
+    public var fromConfigFile = false
+    public var incomplete = false
 
     public init(
         hostAlias: String,
@@ -47,7 +49,8 @@ public enum RemoteSSHError: Error, LocalizedError, Sendable {
 }
 
 public struct KnownHostTarget: Sendable, Equatable, Identifiable {
-    public var id: String { "\(user)@\(host):\(port)" }
+    public var id: String { "\(alias ?? "")|\(user)@\(host):\(port)" }
+    public var alias: String?
     public var address: String { port == 22 ? host : "[\(host)]:\(port)" }
     public var host: String
     public var port: Int
@@ -55,7 +58,8 @@ public struct KnownHostTarget: Sendable, Equatable, Identifiable {
     public var isGitService: Bool
     public var sourceLabel: String
 
-    public init(host: String, port: Int = 22, user: String = "root", isGitService: Bool = false, sourceLabel: String = "known_hosts") {
+    public init(host: String, port: Int = 22, user: String = "root", isGitService: Bool = false, sourceLabel: String = "known_hosts", alias: String? = nil) {
+        self.alias = alias
         self.host = host
         self.port = port
         self.user = user
@@ -96,35 +100,17 @@ public enum RemoteSSHTools {
         includeConfigOnlyTargets: Bool = true
     ) -> [KnownHostTarget] {
         let configHosts = SSHConfigManager.parseExistingHosts(from: sshDirectory.appendingPathComponent("config"))
-        var userHintByHost: [String: String] = [:]
-        for h in configHosts {
-            userHintByHost[h.hostName.lowercased()] = h.user
-            userHintByHost[h.alias.lowercased()] = h.user
-        }
-
+        let byHost = Dictionary(grouping: configHosts) { $0.hostName.lowercased() }
         var targets: [KnownHostTarget] = []
         var seen: Set<String> = []
 
-        func addTarget(host: String, port: Int, source: String) {
-            let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanHost.isEmpty,
-                  !cleanHost.hasPrefix("|"),
-                  !cleanHost.hasPrefix("!"),
-                  !cleanHost.contains("*"),
-                  !cleanHost.contains("?") else { return }
-            let lower = cleanHost.lowercased()
-            let isGit = GitHostCatalog.isGitService(host: cleanHost)
-            let user = isGit ? "git" : (userHintByHost[lower] ?? "root")
-            let dedupKey = "\(lower):\(port)"
-            guard !seen.contains(dedupKey) else { return }
-            seen.insert(dedupKey)
-            targets.append(KnownHostTarget(
-                host: cleanHost,
-                port: port,
-                user: user,
-                isGitService: isGit,
-                sourceLabel: source
-            ))
+        func addTarget(host: String, port: Int, source: String, entry: ParsedSSHHostEntry? = nil) {
+            guard !host.isEmpty, !host.hasPrefix("|"), !host.hasPrefix("!"), !host.contains("*"), !host.contains("?") else { return }
+            let login = entry?.user ?? (GitHostCatalog.isGitService(host: host) ? "git" : "root")
+            let target = KnownHostTarget(host: host.lowercased(), port: port, user: login,
+                                         isGitService: GitHostCatalog.isGitService(host: host, user: login),
+                                         sourceLabel: source, alias: entry?.alias)
+            if seen.insert(target.id).inserted { targets.append(target) }
         }
 
         // First include known_hosts entries
@@ -134,7 +120,11 @@ public enum RemoteSSHTools {
                 guard let hostField = knownHostField(in: rawLine) else { continue }
                 for token in rawLine[hostField].split(separator: ",") {
                     if let entry = parseKnownHost(token) {
-                        addTarget(host: entry.host, port: entry.port, source: "known_hosts")
+                        let accounts = byHost[entry.host.lowercased()]?.filter { $0.port == entry.port } ?? []
+                        if accounts.isEmpty { addTarget(host: entry.host, port: entry.port, source: "known_hosts") }
+                        for account in accounts {
+                            addTarget(host: entry.host, port: entry.port, source: "known_hosts", entry: account)
+                        }
                     }
                 }
             }
@@ -142,14 +132,14 @@ public enum RemoteSSHTools {
 
         if includeConfigOnlyTargets {
             for h in configHosts {
-                addTarget(host: h.hostName, port: h.port, source: "config")
+                addTarget(host: h.hostName, port: h.port, source: "config", entry: h)
             }
         }
 
         // Put Git hosting targets first, then hosts sorted alphabetically
         return targets.sorted { a, b in
             if a.isGitService != b.isGitService { return a.isGitService }
-            return a.host < b.host
+            return (a.host, a.port, a.user, a.alias ?? "") < (b.host, b.port, b.user, b.alias ?? "")
         }
     }
 
@@ -260,6 +250,7 @@ public enum RemoteSSHTools {
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=10",
                 "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "PreferredAuthentications=publickey",
                 "-o", "IdentitiesOnly=yes",
                 "-o", "IdentityAgent=\(agentSocketURL.path)",
                 "-p", "\(port)",
@@ -277,28 +268,34 @@ public enum RemoteSSHTools {
             }
 
             let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL)
-            let acceptedFP = extractAcceptedKeyFingerprint(from: res.stderr)
+            let acceptedFP = authenticatedKeyFingerprint(from: res.stderr)
             let matchedKey = acceptedFP.flatMap { fp in batch.first(where: { $0.fingerprintSHA256 == fp }) }
             let cleanBanner = stripSSHDebugLines(from: [res.stdout, res.stderr].filter { !$0.isEmpty }.joined(separator: "\n"))
 
             let eval = evaluateConnectivityOutput(
                 target: "\(user)@\(host):\(port)",
-                keyName: matchedKey?.name ?? (batch.count == 1 ? batch[0].name : "自动匹配"),
-                matchedKeyID: matchedKey?.id ?? (batch.count == 1 ? batch[0].id : nil),
+                keyName: matchedKey?.name ?? "自动匹配",
+                matchedKeyID: matchedKey?.id,
                 exitCode: res.exitCode,
                 stdout: res.stdout,
-                stderr: cleanBanner,
+                stderr: stripSSHDebugLines(from: res.stderr),
                 rawVerboseStderr: res.stderr,
                 isGitService: isGitService
             )
             if eval.succeeded {
-                var enriched = eval
                 if let matchedKey {
-                    enriched.matchedKeyID = matchedKey.id
-                    enriched.keyName = matchedKey.name
+                    var enriched = eval
                     enriched.summary = "已自动命中密钥「\(matchedKey.name)」· \(eval.summary)"
+                    return enriched
                 }
-                return enriched
+                // Some clients omit the fingerprint or authenticate with a certificate. Isolate each identity
+                // before offering to bind a host to a specific key.
+                for key in batch {
+                    let result = try await testKeyAuthentication(key: key, user: user, host: host, port: port,
+                                                                 isGitService: isGitService, pubDirectory: pubDirectory,
+                                                                 agentSocketURL: agentSocketURL)
+                    if result.succeeded { return result }
+                }
             }
             lastErrorOutput = cleanBanner.isEmpty ? res.stderr : cleanBanner
             // Abort early if network/DNS itself is unreachable
@@ -331,6 +328,28 @@ public enum RemoteSSHTools {
         return nil
     }
 
+    private static func isCompletedPublicKeyAuth(_ line: Substring) -> Bool {
+        let text = line.hasPrefix("debug1: ") ? line.dropFirst(8) : line
+        return (text.hasPrefix("Authenticated to ") && text.hasSuffix(" using \"publickey\"."))
+            || text == "Authentication succeeded (publickey)."
+    }
+
+    /// Only associate the current offer with the local client's completed authentication event.
+    public static func authenticatedKeyFingerprint(from stderr: String) -> String? {
+        var candidate: String?
+        for line in stderr.split(whereSeparator: \.isNewline) {
+            if isCompletedPublicKeyAuth(line) { return candidate }
+            if line.hasPrefix("Authenticated to ") || line.hasPrefix("debug1: Authenticated to ") { return nil }
+            if line.hasPrefix("debug1: Server accepts key:") {
+                candidate = extractAcceptedKeyFingerprint(from: String(line))
+            } else if line.hasPrefix("debug1: Offering public key:") || line.hasPrefix("sign_and_send_pubkey:")
+                        || line.hasPrefix("debug1: Authentications that can continue:") {
+                candidate = nil
+            }
+        }
+        return nil
+    }
+
     private static func stripSSHDebugLines(from text: String) -> String {
         text.components(separatedBy: .newlines)
             .filter { line in
@@ -356,7 +375,8 @@ public enum RemoteSSHTools {
         port: Int = 22,
         isGitService: Bool = true,
         pubDirectory: URL = KeySentryPaths.publicKeysDirectory,
-        agentSocketURL: URL = KeySentryPaths.agentSocketURL
+        agentSocketURL: URL = KeySentryPaths.agentSocketURL,
+        onLaunch: (@Sendable (Int32) -> Void)? = nil
     ) async throws -> SSHConnectivityResult {
         let fm = FileManager.default
         try fm.createDirectory(at: pubDirectory, withIntermediateDirectories: true)
@@ -370,6 +390,7 @@ public enum RemoteSSHTools {
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "PreferredAuthentications=publickey",
             "-o", "IdentitiesOnly=yes",
             "-o", "IdentityAgent=\(agentSocketURL.path)",
             "-i", pubURL.path,
@@ -381,16 +402,30 @@ public enum RemoteSSHTools {
             args.append("hostname")
         }
 
-        let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL)
-        let cleanBanner = stripSSHDebugLines(from: [res.stdout, res.stderr].filter { !$0.isEmpty }.joined(separator: "\n"))
+        let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL, onLaunch: onLaunch)
+        return evaluateBoundKeyAuthentication(key: key, target: "\(user)@\(host):\(port)", exitCode: res.exitCode,
+                                              stdout: res.stdout, stderr: res.stderr, isGitService: isGitService)
+    }
+
+    static func evaluateBoundKeyAuthentication(key: ManagedSSHKey, target: String, exitCode: Int32,
+                                               stdout: String, stderr: String, isGitService: Bool) -> SSHConnectivityResult {
+        let cleanBanner = stripSSHDebugLines(from: [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n"))
+        guard stderr.split(whereSeparator: \.isNewline).contains(where: isCompletedPublicKeyAuth) else {
+            return SSHConnectivityResult(succeeded: false, target: target, keyName: key.name,
+                                         summary: "未能确认指定密钥完成公钥认证", rawOutput: cleanBanner)
+        }
+        if let authenticated = authenticatedKeyFingerprint(from: stderr), authenticated != key.fingerprintSHA256 {
+            return SSHConnectivityResult(succeeded: false, target: target, keyName: key.name,
+                                         summary: "实际认证指纹与绑定密钥不一致", rawOutput: cleanBanner)
+        }
         return evaluateConnectivityOutput(
-            target: "\(user)@\(host):\(port)",
+            target: target,
             keyName: key.name,
             matchedKeyID: key.id,
-            exitCode: res.exitCode,
-            stdout: res.stdout,
-            stderr: cleanBanner,
-            rawVerboseStderr: res.stderr,
+            exitCode: exitCode,
+            stdout: stdout,
+            stderr: stripSSHDebugLines(from: stderr),
+            rawVerboseStderr: stderr,
             isGitService: isGitService
         )
     }
@@ -407,11 +442,9 @@ public enum RemoteSSHTools {
     ) -> SSHConnectivityResult {
         let combined = [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n")
         let lower = combined.lowercased()
-        let verboseLower = rawVerboseStderr.lowercased()
 
         // Canonical OpenSSH proof that publickey authentication succeeded at SSH transport layer
-        let openSSHPublicKeyAuthenticated = verboseLower.contains("authenticated to ")
-            && (verboseLower.contains("using \"publickey\"") || verboseLower.contains("with partial success"))
+        let openSSHPublicKeyAuthenticated = rawVerboseStderr.split(whereSeparator: \.isNewline).contains(where: isCompletedPublicKeyAuth)
 
         let gitSuccessMarkers = [
             "successfully authenticated",
@@ -432,15 +465,17 @@ public enum RemoteSSHTools {
             || lower.contains("connection timed out")
             || lower.contains("connection reset")
 
-        if openSSHPublicKeyAuthenticated && !hasAuthFailure {
-            let firstLine = combined.components(separatedBy: .newlines).first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+        if openSSHPublicKeyAuthenticated {
+            let output = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             let summary: String
-            if let firstLine, hasGitSuccess {
-                summary = "公钥认证通过：\(firstLine)"
-            } else if let firstLine {
-                summary = "SSH 公钥认证已通过（服务端未开放 Shell，回显：\(firstLine)）"
+            if isGitService {
+                summary = "Git 公钥认证通过"
+            } else if exitCode != 0 {
+                summary = "公钥认证通过；远端命令 hostname 未成功（退出码 \(exitCode)）"
+            } else if !output.isEmpty {
+                summary = "公钥认证通过 · 远端主机名 \(output)"
             } else {
-                summary = "SSH 公钥认证已通过"
+                summary = "公钥认证通过 · 远端命令未返回主机名"
             }
             return SSHConnectivityResult(
                 succeeded: true,
@@ -508,8 +543,7 @@ public enum RemoteSSHTools {
         let safeHost = OpenSSHKeyCodec.sanitizePublicKeyComment(host)
         let quotedPub = shellSingleQuote(safePub)
         let remoteCmd = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -Fqx \(quotedPub) ~/.ssh/authorized_keys || printf '%s\\n' \(quotedPub) >> ~/.ssh/authorized_keys)"
-        let safePort = (1...65_535).contains(port) ? port : 22
-        let portFlag = safePort == 22 ? "" : "-p \(safePort) "
+        let portFlag = port == 22 ? "" : "-p \(port) "
         // Both destination and remote command are POSIX single-quoted so arbitrary characters (including quotes
         // in a key comment) can never break out into the local shell.
         let destination = shellSingleQuote("\(safeUser)@\(safeHost)")
@@ -554,7 +588,8 @@ public enum RemoteSSHTools {
     /// Verifies that the KeySentry SSH Agent can authenticate against a managed host alias.
     public static func verifyHostConnectivity(
         alias: String,
-        agentSocketURL: URL = KeySentryPaths.agentSocketURL
+        agentSocketURL: URL = KeySentryPaths.agentSocketURL,
+        onLaunch: (@Sendable (Int32) -> Void)? = nil
     ) async throws -> String {
         let args = [
             "-o", "BatchMode=yes",
@@ -563,7 +598,7 @@ public enum RemoteSSHTools {
             alias,
             "hostname",
         ]
-        let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL)
+        let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL, onLaunch: onLaunch)
         guard res.exitCode == 0 else {
             throw RemoteSSHError.commandFailed(res.stderr.isEmpty ? "连接失败（退出码 \(res.exitCode)）" : res.stderr)
         }
@@ -573,9 +608,17 @@ public enum RemoteSSHTools {
     /// Runs a read-only `sshd -T` audit against a managed host to detect password auth, weak KEX/ciphers, and root login risks.
     public static func auditRemoteSSHD(
         hostAlias: String,
-        agentSocketURL: URL = KeySentryPaths.agentSocketURL
+        agentSocketURL: URL = KeySentryPaths.agentSocketURL,
+        onLaunch: (@Sendable (Int32) -> Void)? = nil
     ) async throws -> RemoteSSHAuditReport {
-        let remoteCmd = "(sshd -T 2>/dev/null || grep -hEv '^#|^$' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) | head -n 200"
+        let remoteCmd = """
+        if settings=$(sshd -T 2>/dev/null); then
+            printf '%s\\n' KEYSENTRY_EFFECTIVE "$settings"
+        else
+            printf '%s\\n' KEYSENTRY_FILE
+            cat /etc/ssh/sshd_config 2>/dev/null
+        fi
+        """
         let args = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=8",
@@ -583,30 +626,35 @@ public enum RemoteSSHTools {
             hostAlias,
             remoteCmd,
         ]
-        let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL)
+        let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL, onLaunch: onLaunch)
         guard res.exitCode == 0, !res.stdout.isEmpty else {
             throw RemoteSSHError.commandFailed(res.stderr.isEmpty ? "无法读取远端 sshd 配置" : res.stderr)
         }
-        return parseSSHDOutput(hostAlias: hostAlias, output: res.stdout)
+        let lines = res.stdout.split(separator: "\n", maxSplits: 1)
+        guard lines.count == 2, ["KEYSENTRY_EFFECTIVE", "KEYSENTRY_FILE"].contains(String(lines[0])) else {
+            throw RemoteSSHError.commandFailed("未能取得 sshd 设置")
+        }
+        return parseSSHDOutput(hostAlias: hostAlias, output: String(lines[1]), fromConfigFile: lines[0] == "KEYSENTRY_FILE")
     }
 
-    public static func parseSSHDOutput(hostAlias: String, output: String) -> RemoteSSHAuditReport {
+    public static func parseSSHDOutput(hostAlias: String, output: String, fromConfigFile: Bool = false) -> RemoteSSHAuditReport {
         var settings: [String: String] = [:]
         for line in output.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+            let trimmed = line.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
             let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
             guard parts.count == 2 else { continue }
             let key = parts[0].lowercased()
+            if fromConfigFile && key == "match" { break }
             if settings[key] == nil {
                 settings[key] = String(parts[1]).lowercased()
             }
         }
 
-        let pwdAuth = settings["passwordauthentication"] ?? "unknown"
-        let rootLogin = settings["permitrootlogin"] ?? "unknown"
-        let pubkeyAuth = settings["pubkeyauthentication"] ?? "yes"
-        let maxTries = settings["maxauthtries"] ?? "6"
+        let pwdAuth = settings["passwordauthentication"] ?? "未能确认"
+        let rootLogin = settings["permitrootlogin"] ?? "未能确认"
+        let pubkeyAuth = settings["pubkeyauthentication"] ?? "未能确认"
+        let maxTries = settings["maxauthtries"] ?? "未能确认"
         let kex = settings["kexalgorithms"] ?? ""
         let ciphers = settings["ciphers"] ?? ""
         let hostKeyAlgs = settings["hostkeyalgorithms"] ?? ""
@@ -670,7 +718,7 @@ public enum RemoteSSHTools {
         sudo sshd -t && (sudo systemctl reload ssh || sudo systemctl reload sshd)
         """
 
-        return RemoteSSHAuditReport(
+        var report = RemoteSSHAuditReport(
             hostAlias: hostAlias,
             passwordAuthentication: pwdAuth,
             permitRootLogin: rootLogin,
@@ -679,11 +727,16 @@ public enum RemoteSSHTools {
             findings: findings,
             hardeningSnippet: hardeningSnippet
         )
+        report.fromConfigFile = fromConfigFile
+        report.incomplete = fromConfigFile || [pwdAuth, rootLogin, pubkeyAuth, maxTries].contains("未能确认")
+            || kex.isEmpty || ciphers.isEmpty || hostKeyAlgs.isEmpty
+        return report
     }
 
     private static func runSSH(
         arguments: [String],
-        agentSocketURL: URL
+        agentSocketURL: URL,
+        onLaunch: (@Sendable (Int32) -> Void)? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         var env = ProcessInfo.processInfo.environment
         if FileManager.default.fileExists(atPath: agentSocketURL.path) {
@@ -695,7 +748,7 @@ public enum RemoteSSHTools {
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     // ConnectTimeout only bounds the TCP connect; this bounds auth prompts and remote commands.
-                    let out = try ProcessRunner.run("/usr/bin/ssh", arguments: arguments, environment: environment, timeout: 60)
+                    let out = try ProcessRunner.run("/usr/bin/ssh", arguments: arguments, environment: environment, timeout: 60, onLaunch: onLaunch)
                     continuation.resume(returning: (
                         out.exitCode,
                         out.stdout.trimmingCharacters(in: .whitespacesAndNewlines),

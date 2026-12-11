@@ -11,6 +11,7 @@ public struct AgentCallerInfo: Sendable, Equatable {
     public var processName: String
     public var executablePath: String
     public var parentChain: [String]
+    public var sourceApplication: String?
     public var commandLine: String
     public var intentSummary: String
     public var targetHost: String
@@ -24,6 +25,7 @@ public struct AgentCallerInfo: Sendable, Equatable {
     public var hasExplicitIdentityFlag = false
     /// Human-readable matched Git route pattern (e.g. "github.com/acme"), populated by the agent coordinator.
     public var matchedGitRoute: String?
+    public var usesDefaultDestinationConfig = true
     public var requestedPort: Int?
     public var signingUser: String?
     /// SHA-256 fingerprint of the destination host key proven via session-bind; empty if the client did not bind.
@@ -78,11 +80,13 @@ public enum ProcessInspector {
         let name = path.isEmpty ? processNameFallback(for: pid) : URL(fileURLWithPath: path).lastPathComponent
         let argv = processArguments(for: pid)
 
+        var sourceApplication = applicationName(from: path)
         var chain: [String] = [name]
         var cursor = parentPID(of: pid)
         var hops = 0
         while cursor > 1 && hops < 4 {
             let pPath = executablePath(for: cursor)
+            if sourceApplication == nil { sourceApplication = applicationName(from: pPath) }
             let pName = pPath.isEmpty ? processNameFallback(for: cursor) : URL(fileURLWithPath: pPath).lastPathComponent
             if !pName.isEmpty {
                 chain.append(pName)
@@ -104,12 +108,19 @@ public enum ProcessInspector {
             targetHost: parsed.targetHost,
             targetDetail: parsed.targetDetail
         )
+        caller.sourceApplication = sourceApplication
         caller.requestKind = parsed.kind
         caller.originalHost = parsed.originalHost
         caller.gitRepoPath = parsed.gitRepoPath
         caller.hasExplicitIdentityFlag = parsed.hasExplicitIdentityFlag
+        caller.usesDefaultDestinationConfig = parsed.usesDefaultConfig
         caller.requestedPort = parsed.port
         return caller
+    }
+
+    private static func applicationName(from executablePath: String) -> String? {
+        guard let bundle = executablePath.split(separator: "/").first(where: { $0.hasSuffix(".app") }) else { return nil }
+        return String(bundle.dropLast(4))
     }
 
     /// Parses ssh argv & parent chain into human-readable intent (git push / git pull / VPS login / SCP / test).
@@ -139,6 +150,7 @@ public enum ProcessInspector {
         caller.originalHost = parsed.originalHost
         caller.gitRepoPath = parsed.gitRepoPath
         caller.hasExplicitIdentityFlag = parsed.hasExplicitIdentityFlag
+        caller.usesDefaultDestinationConfig = parsed.usesDefaultConfig
         caller.requestedPort = parsed.port
         return caller
     }
@@ -152,6 +164,7 @@ public enum ProcessInspector {
         var gitRepoPath: String
         var hasExplicitIdentityFlag: Bool
         var port: Int?
+        var usesDefaultConfig: Bool
     }
 
     private static func parseRequest(
@@ -166,7 +179,7 @@ public enum ProcessInspector {
                 originalHost: "",
                 gitRepoPath: "",
                 hasExplicitIdentityFlag: false,
-                port: nil
+                port: nil, usesDefaultConfig: false
             )
         }
 
@@ -181,6 +194,7 @@ public enum ProcessInspector {
         var hasNoTTYFlag = false
         var hasExplicitIdentityFlag = false
         var positional: [String] = []
+        var usesDefaultConfig = true
 
         var i = 1
         while i < argv.count {
@@ -210,6 +224,13 @@ public enum ProcessInspector {
                             consumedNextArg = true
                         } else {
                             optVal = nil
+                        }
+                        if ch == "F" || ch == "P" { usesDefaultConfig = false }
+                        if ch == "o", let value = optVal {
+                            let keyword = value.trimmingCharacters(in: .whitespaces).prefix { !$0.isWhitespace && $0 != "=" }.lowercased()
+                            if ["hostname", "port", "user", "canonicalizehostname", "canonicaldomains", "tag"].contains(keyword) {
+                                usesDefaultConfig = false
+                            }
                         }
                         if ch == "l", let optVal { loginUserFromFlag = optVal }
                         if ch == "p", let optVal { portFromFlag = optVal }
@@ -244,7 +265,7 @@ public enum ProcessInspector {
         if let u = loginUserFromFlag, !targetHost.isEmpty, !targetHost.contains("@") {
             targetHost = "\(u)@\(targetHost)"
         }
-        if let p = portFromFlag, p != "22", !targetHost.isEmpty {
+        if let p = portFromFlag, !targetHost.isEmpty {
             targetHost += ":\(p)"
         }
 
@@ -260,7 +281,7 @@ public enum ProcessInspector {
                 originalHost: originalHost,
                 gitRepoPath: GitIdentityRoute.normalizeRepoPath(gitRepoPath),
                 hasExplicitIdentityFlag: hasExplicitIdentityFlag,
-                port: port
+                port: port, usesDefaultConfig: usesDefaultConfig
             )
         }
 

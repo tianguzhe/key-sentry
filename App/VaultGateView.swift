@@ -8,8 +8,6 @@ struct VaultGateView: View {
     @State private var confirmPassword = ""
     @State private var showRestoreSheet = false
     @State private var restoreBundleURL: URL?
-    @State private var restoreExportPassword = ""
-    @State private var restoreNewMasterPassword = ""
     @FocusState private var passwordFocused: Bool
 
     var body: some View {
@@ -20,11 +18,12 @@ struct VaultGateView: View {
         // Same full-bleed layout as the workspace: the cabinet panel runs under the hidden title bar.
         .ignoresSafeArea(edges: .top)
         .onAppear { passwordFocused = true }
-        .sheet(isPresented: $showRestoreSheet, onDismiss: {
-            restoreExportPassword = ""
-            restoreNewMasterPassword = ""
-        }) {
-            restoreSheet
+        .sheet(isPresented: $showRestoreSheet) {
+            if let url = restoreBundleURL {
+                BackupPasswordSheet(file: url, restoring: true) { password, master in
+                    try await appState.restoreVault(from: url, exportPassword: password, newMasterPassword: master)
+                }
+            }
         }
     }
 
@@ -92,10 +91,10 @@ struct VaultGateView: View {
                             }
                         }
 
-                        if let error = appState.errorBanner {
-                            BannerBar(text: error, isError: true) { appState.errorBanner = nil }
-                        } else if let status = appState.statusBanner {
-                            BannerBar(text: status, isError: false) { appState.statusBanner = nil }
+                        if let error = appState.gateError {
+                            BannerBar(text: error, isError: true) { appState.gateError = nil }
+                        } else if let status = appState.gateStatus {
+                            BannerBar(text: status, isError: false) { appState.gateStatus = nil }
                         }
 
                         Button(action: submit) {
@@ -134,40 +133,6 @@ struct VaultGateView: View {
         .background(Color.ksCanvas)
     }
 
-    private var restoreSheet: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            WorkspaceSheetHeader(title: "恢复保险库", icon: "arrow.clockwise", detail: restoreBundleURL?.lastPathComponent)
-            WorkspaceFieldGroup(title: "备份解密密码") {
-                SecureField("输入导出备份时设置的密码", text: $restoreExportPassword)
-                    .workspaceTextInput()
-            }
-            WorkspaceFieldGroup(title: "本机新主密码") {
-                SecureField("至少 8 位", text: $restoreNewMasterPassword)
-                    .workspaceTextInput()
-            }
-            WorkspaceSheetFooter {
-                Spacer()
-                Button("取消") { showRestoreSheet = false }
-                    .buttonStyle(WorkspaceButtonStyle())
-                    .keyboardShortcut(.cancelAction)
-                Button("恢复并解锁") {
-                    guard let url = restoreBundleURL else { return }
-                    let exportPassword = restoreExportPassword
-                    let newMaster = restoreNewMasterPassword
-                    showRestoreSheet = false
-                    Task {
-                        await appState.restoreVault(from: url, exportPassword: exportPassword, newMasterPassword: newMaster)
-                    }
-                }
-                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                .disabled(restoreExportPassword.isEmpty || restoreNewMasterPassword.count < 8)
-            }
-        }
-        .padding(24)
-        .frame(width: 425)
-        .background(Color.ksSurface)
-    }
-
     private var canSubmit: Bool {
         guard !appState.isBusy else { return false }
         return appState.isInitialized ? !password.isEmpty : password.count >= 8 && password == confirmPassword
@@ -198,5 +163,70 @@ struct VaultGateView: View {
             restoreBundleURL = url
             showRestoreSheet = true
         }
+    }
+}
+
+struct BackupPasswordSheet: View {
+    let file: URL
+    let restoring: Bool
+    let submit: (String, String) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var passwordFocused: Bool
+    @State private var password = ""
+    @State private var newMaster = ""
+    @State private var working = false
+    @State private var errorText: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            WorkspaceSheetHeader(title: restoring ? "恢复保险库" : "合并加密备份",
+                                 icon: restoring ? "arrow.clockwise" : "arrow.triangle.merge", detail: file.lastPathComponent)
+            WorkspaceFieldGroup(title: "备份解密密码") {
+                SecureField("输入导出备份时设置的密码", text: $password)
+                    .workspaceTextInput()
+                    .focused($passwordFocused)
+            }
+            if restoring {
+                WorkspaceFieldGroup(title: "本机新主密码") {
+                    SecureField("至少 8 位", text: $newMaster).workspaceTextInput()
+                }
+            }
+            if let errorText {
+                Text(errorText).font(.ksDetail).foregroundStyle(Color.ksDanger)
+            }
+            WorkspaceSheetFooter {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                if working { ProgressView().controlSize(.small) }
+                Button(restoring ? "恢复并解锁" : "合并备份") {
+                    guard !working else { return }
+                    working = true
+                    errorText = nil
+                    Task {
+                        do {
+                            try await submit(password, newMaster)
+                            dismiss()
+                        } catch {
+                            errorText = error.localizedDescription
+                            password = ""
+                            working = false
+                            passwordFocused = true
+                        }
+                    }
+                }
+                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
+                .disabled(password.isEmpty || (restoring && newMaster.count < 8))
+            }
+        }
+        .disabled(working)
+        .interactiveDismissDisabled(working)
+        .onAppear { passwordFocused = true }
+        .padding(24)
+        .frame(width: 450)
+        .background(Color.ksSurface)
     }
 }

@@ -246,9 +246,8 @@ public actor SSHAgentCoordinator {
             }
         }
 
-        let destination = enrichedCaller.boundHostKeyFingerprint.isEmpty
-            ? enrichedCaller.targetHost
-            : enrichedCaller.boundHostKeyFingerprint
+        // A display placeholder with an auth username does not identify a destination.
+        let destination = bindings.last?.hostKeyFingerprint ?? (caller.targetHost.isEmpty ? "" : enrichedCaller.targetHost)
         let cacheKey = CacheKey(
             keyID: matched.id,
             callerPath: enrichedCaller.executablePath.isEmpty ? enrichedCaller.processName : enrichedCaller.executablePath,
@@ -447,8 +446,11 @@ public final class SSHAgentServer: @unchecked Sendable {
     public let coordinator: SSHAgentCoordinator
 
     private let lock = NSLock()
+    private var socketLease: ExclusiveFileLease?
+    private var ownedSocket: stat?
     private var serverFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
+    private let clients = DispatchGroup()
     private var activeClientFDs: Set<Int32> = []
     private let queue = DispatchQueue(label: "app.keysentry.ssh-agent", qos: .userInitiated, attributes: .concurrent)
 
@@ -463,11 +465,8 @@ public final class SSHAgentServer: @unchecked Sendable {
 
     public func start() throws {
         lock.lock()
-        if serverFD >= 0 {
-            lock.unlock()
-            return
-        }
-        lock.unlock()
+        defer { lock.unlock() }
+        if serverFD >= 0 { return }
 
         let dir = socketURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -482,8 +481,7 @@ public final class SSHAgentServer: @unchecked Sendable {
             throw SSHAgentError.socketPathTooLong
         }
 
-        // Remove any stale socket file
-        unlink(path)
+        let lease = try ExclusiveFileLease(for: socketURL)
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw SSHAgentError.socketCreateFailed(errno) }
@@ -493,6 +491,29 @@ public final class SSHAgentServer: @unchecked Sendable {
                 rawBuf[i] = b
             }
             rawBuf[pathBytes.count] = 0
+        }
+
+        // Older agents may not participate in the sidecar lock. Only reclaim a refused socket of the same owner.
+        var existing = stat()
+        if lstat(path, &existing) == 0 {
+            guard existing.st_mode & S_IFMT == S_IFSOCK, existing.st_uid == geteuid() else {
+                close(fd)
+                throw SSHAgentError.socketBindFailed(EADDRINUSE)
+            }
+            let probe = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard probe >= 0 else { let code = errno; close(fd); throw SSHAgentError.socketCreateFailed(code) }
+            _ = fcntl(probe, F_SETFL, O_NONBLOCK)
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            }
+            let code = errno
+            close(probe)
+            var current = stat()
+            guard rc < 0, code == ECONNREFUSED, lstat(path, &current) == 0,
+                  current.st_dev == existing.st_dev, current.st_ino == existing.st_ino, unlink(path) == 0 else {
+                close(fd)
+                throw VaultError.inUse
+            }
         }
 
         let bindResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
@@ -534,27 +555,39 @@ public final class SSHAgentServer: @unchecked Sendable {
             close(fd)
         }
 
-        lock.withLock {
-            self.serverFD = fd
-            self.acceptSource = source
-        }
+        var bound = stat()
+        if lstat(path, &bound) == 0 { ownedSocket = bound }
+        socketLease = lease
+        serverFD = fd
+        acceptSource = source
         source.resume()
     }
 
     public func stop() {
-        let (sourceToCancel, clientsToShutdown): (DispatchSourceRead?, [Int32]) = lock.withLock {
-            let s = acceptSource
+        let sourceToCancel = lock.withLock {
+            let source = acceptSource
             acceptSource = nil
             serverFD = -1
-            let clients = Array(activeClientFDs)
-            return (s, clients)
+            // A descriptor cannot be unregistered, closed and reused during shutdown.
+            for fd in activeClientFDs { _ = Darwin.shutdown(fd, SHUT_RDWR) }
+            var current = stat()
+            if let ownedSocket, lstat(socketURL.path, &current) == 0,
+               current.st_dev == ownedSocket.st_dev, current.st_ino == ownedSocket.st_ino {
+                unlink(socketURL.path)
+            }
+            ownedSocket = nil
+            socketLease = nil
+            return source
         }
         sourceToCancel?.cancel()
-        for fd in clientsToShutdown {
-            // Wake client threads blocked in read(); their own defer blocks handle close(fd).
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
+    }
+
+    /// Called after pending prompts have been denied; all sign/audit callbacks finish before returning.
+    public func stopAndDrain() async {
+        stop()
+        await withCheckedContinuation { continuation in
+            clients.notify(queue: queue) { continuation.resume() }
         }
-        unlink(socketURL.path)
     }
 
     deinit {
@@ -593,9 +626,10 @@ public final class SSHAgentServer: @unchecked Sendable {
             }
 
             let admitted: Bool = lock.withLock {
-                guard self.serverFD >= 0, activeClientFDs.count < Self.maxConcurrentClients else {
+                guard self.serverFD == serverFD, activeClientFDs.count < Self.maxConcurrentClients else {
                     return false
                 }
+                clients.enter()
                 activeClientFDs.insert(clientFD)
                 return true
             }
@@ -610,10 +644,11 @@ public final class SSHAgentServer: @unchecked Sendable {
             // connected indefinitely (ControlMaster, ForwardAgent, idle sockets). Running this on the Swift
             // cooperative pool (only ~CPU-count threads) would let a handful of idle clients starve every
             // actor in the process, including this coordinator, and freeze all signing.
-            let thread = Thread { [weak self] in
+            let thread = Thread { [weak self, clients] in
                 defer {
                     self?.unregisterClient(fd: clientFD)
                     close(clientFD)
+                    clients.leave()
                 }
                 Self.serveClient(fd: clientFD, caller: caller, coordinator: coord)
             }
