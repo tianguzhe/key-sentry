@@ -5,6 +5,7 @@ struct MainWorkspaceView: View {
     @Bindable var appState: AppState
     @State private var confirmGlobalAgent = false
     @State private var showAgentSettings = false
+    @State private var showAgentDiagnostics = false
     /// The window's real scheme; the cabinet bar forces `.dark`, so popovers anchored in it restore this one.
     @Environment(\.colorScheme) private var colorScheme
 
@@ -19,6 +20,9 @@ struct MainWorkspaceView: View {
         }
         // The cabinet bar replaces the hidden title bar, so the layout starts at the window's top edge.
         .ignoresSafeArea(edges: .top)
+        .sheet(isPresented: $showAgentDiagnostics) {
+            AgentDiagnosticsView(appState: appState)
+        }
         .alert("启用全局接管？", isPresented: $confirmGlobalAgent) {
             Button("取消", role: .cancel) {}
             Button("启用全局接管", role: .destructive) { appState.setGlobalAgent(true) }
@@ -183,6 +187,11 @@ struct MainWorkspaceView: View {
                        get: { appState.launchAtLoginStatus == .enabled || appState.launchAtLoginStatus == .requiresApproval },
                        set: { appState.setLaunchAtLogin($0) }
                    ))
+            Button("SSH Agent 自检…", systemImage: "stethoscope") {
+                showAgentSettings = false
+                showAgentDiagnostics = true
+            }
+            .buttonStyle(WorkspaceButtonStyle())
         }
         .toggleStyle(.switch)
         .font(.ksBody)

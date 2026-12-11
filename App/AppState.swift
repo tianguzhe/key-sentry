@@ -445,11 +445,17 @@ public final class AppState {
     // MARK: - Signing Approval & Audit
 
     private func requestUserApproval(_ req: SigningApprovalRequest) async -> SigningApprovalOutcome {
-        guard !isShuttingDown, isUnlocked else { return .deny }
-        return await withCheckedContinuation { continuation in
-            approvalQueue.append((req, continuation))
-            if approvalQueue.count == 1 {
-                showHeadOfApprovalQueue()
+        await withTaskCancellationHandler {
+            guard !Task.isCancelled, !isShuttingDown, isUnlocked else { return .deny }
+            return await withCheckedContinuation { continuation in
+                approvalQueue.append((req, continuation))
+                if approvalQueue.count == 1 {
+                    showHeadOfApprovalQueue()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.completeApproval(req.id, with: .deny)
             }
         }
     }
@@ -459,9 +465,16 @@ public final class AppState {
     ///   already replaced) is ignored instead of answering the next queued request.
     public func resolvePendingApproval(_ outcome: SigningApprovalOutcome, requestID: UUID) {
         guard let head = approvalQueue.first, head.request.id == requestID else { return }
-        approvalQueue.removeFirst()
-        showHeadOfApprovalQueue()
-        head.continuation.resume(returning: outcome)
+        completeApproval(requestID, with: outcome)
+    }
+
+    private func completeApproval(_ id: UUID, with outcome: SigningApprovalOutcome) {
+        guard let index = approvalQueue.firstIndex(where: { $0.request.id == id }) else { return }
+        let item = approvalQueue.remove(at: index)
+        if index == 0 {
+            showHeadOfApprovalQueue()
+        }
+        item.continuation.resume(returning: outcome)
     }
 
     private func denyAllPendingApprovals() {
@@ -481,7 +494,8 @@ public final class AppState {
 
     func configuredHost(for request: SigningApprovalRequest) -> ParsedSSHHostEntry? {
         let alias = request.caller.originalHost
-        guard !request.caller.isForwarded, request.caller.usesDefaultDestinationConfig, !alias.isEmpty else { return nil }
+        guard request.caller.signingPurpose == .sshLogin, !request.caller.isForwarded,
+              request.caller.usesDefaultDestinationConfig, !alias.isEmpty else { return nil }
         return SSHConfigManager.approvalHost(for: alias)
     }
 
@@ -1643,10 +1657,11 @@ public final class AppState {
         }
     }
 
-    public func testConfiguredLogin(_ host: ManagedHost) async {
+    public func testConfiguredLogin(_ host: ManagedHost, diagnosePublicKey: Bool = false) async {
         await runHostCheck(host, kind: .login) { launched in
-            let remote = try await RemoteSSHTools.verifyHostConnectivity(alias: host.alias, onLaunch: launched)
-            return "SSH 登录成功 · \(host.alias)（\(remote)）"
+            let remote = try await RemoteSSHTools.verifyHostConnectivity(alias: host.alias, diagnosePublicKey: diagnosePublicKey, onLaunch: launched)
+            let result = diagnosePublicKey ? "公钥认证成功" : "SSH 登录成功"
+            return "\(result) · \(host.alias)（\(remote)）"
         }
     }
 
@@ -1711,6 +1726,12 @@ public final class AppState {
     }
 
     // MARK: - Dual-Mode High-Strength Export & Import
+
+    func exportSigningAudit(_ entries: [SigningAuditEntry], as format: SigningAuditExport, to url: URL) throws {
+        guard isUnlocked else { throw VaultError.locked }
+        try store.validateExportDestination(url)
+        try format.encode(entries).write(to: url, options: .atomic)
+    }
 
     public func exportEncryptedVault(to url: URL, password: String) async {
         clearBanners()

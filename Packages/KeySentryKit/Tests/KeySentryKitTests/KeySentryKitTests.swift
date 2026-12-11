@@ -209,6 +209,23 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(counter.count, 1)
         XCTAssertEqual(counter.lastCallerProcess, "ssh")
 
+        // Real ssh-keygen uses the agent when only the public key is available.
+        let signingPrompts = ApprovalRecorder()
+        await server.coordinator.setHandlers(approval: { request in
+            signingPrompts.record(request)
+            return .approveOnce
+        }, audit: nil)
+        let pub = dir.appendingPathComponent("identity.pub")
+        let document = dir.appendingPathComponent("document.txt")
+        try Data((managed.publicKeyLine + "\n").utf8).write(to: pub)
+        try Data("fixture".utf8).write(to: document)
+        let signed = try ProcessRunner.run("/usr/bin/ssh-keygen",
+            arguments: ["-Y", "sign", "-f", pub.path, "-n", "git", document.path],
+            environment: env, timeout: 10)
+        XCTAssertEqual(signed.exitCode, 0, signed.stderr)
+        XCTAssertEqual(signingPrompts.last?.caller.signingPurpose, .gitSignature)
+        XCTAssertNotNil(signingPrompts.last?.caller.verifiedIdentity)
+
         // Locking vault immediately clears advertised identities & rejects signing
         await server.coordinator.updateKeys([], unlocked: false)
         let emptyIdentities = await server.coordinator.advertisedIdentities()
@@ -1005,20 +1022,21 @@ final class KeySentryKitTests: XCTestCase {
         let hostA = try OpenSSHKeyCodec.generateEd25519()
         let hostB = try OpenSSHKeyCodec.generateECDSAP256()
 
-        // 1. Two parallel connections bound to host A: one prompt, the second request rides the 5-minute approval.
+        // 1. Only a verified caller can share the in-flight approval for host A.
         async let first = Self.signOverBoundConnection(sockURL, host: hostA, userKey: userKey)
         async let second = Self.signOverBoundConnection(sockURL, host: hostA, userKey: userKey)
         let (r1, r2) = try await (first, second)
         XCTAssertEqual(r1, 14)
         XCTAssertEqual(r2, 14)
-        XCTAssertEqual(prompts.count, 1)
+        let hostAPrompts = prompts.last?.caller.verifiedIdentity == nil ? 2 : 1
+        XCTAssertEqual(prompts.count, hostAPrompts)
         XCTAssertEqual(prompts.last?.caller.boundHostKeyFingerprint, hostA.fingerprintSHA256)
         XCTAssertFalse(prompts.last?.caller.isForwarded ?? true)
 
         // 2. The approval for host A must not cover host B.
         let reply1 = try await Self.signOverBoundConnection(sockURL, host: hostB, userKey: userKey)
         XCTAssertEqual(reply1, 14)
-        XCTAssertEqual(prompts.count, 2)
+        XCTAssertEqual(prompts.count, hostAPrompts + 1)
 
         // 3. Forwarded agent (bind hop1 forwarding, then hop2): always prompts, even with a cached approval
         //    and even under "auto while unlocked".
@@ -1026,7 +1044,7 @@ final class KeySentryKitTests: XCTestCase {
         await server.coordinator.updateKeys([managed], unlocked: true)
         let reply2 = try await Self.signOverBoundConnection(sockURL, host: hostA, userKey: userKey, forwardedVia: hostB)
         XCTAssertEqual(reply2, 14)
-        XCTAssertEqual(prompts.count, 3)
+        XCTAssertEqual(prompts.count, hostAPrompts + 2)
         XCTAssertTrue(prompts.last?.caller.isForwarded ?? false)
         XCTAssertEqual(prompts.last?.policy, .alwaysAsk, "forwarded requests must not offer a cached approval")
 
@@ -1039,7 +1057,194 @@ final class KeySentryKitTests: XCTestCase {
         // 6. A bind whose host-key signature does not verify is rejected.
         let reply5 = try await Self.signOverBoundConnection(sockURL, host: hostA, userKey: userKey, corruptBind: true)
         XCTAssertEqual(reply5, 5)
+        XCTAssertEqual(prompts.count, hostAPrompts + 2)
+    }
+
+    func testPendingApprovalCannotSurvivePolicyChange() async throws {
+        let key = try approvalTestKey(policy: .approveForMinutes(5))
+        let coordinator = SSHAgentCoordinator(approvalTimeout: .seconds(3))
+        let prompts = AsyncStream<SigningApprovalRequest>.makeStream()
+        let answers = AsyncStream<SigningApprovalOutcome>.makeStream()
+        await coordinator.setHandlers(approval: { request in
+            prompts.continuation.yield(request)
+            var iterator = answers.stream.makeAsyncIterator()
+            return await iterator.next() ?? .deny
+        }, audit: nil)
+        await coordinator.updateKeys([key], unlocked: true)
+        var caller = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "git@host.example"], parentChain: ["ssh"])
+        caller.verifiedIdentity = SigningCallerIdentity(identifier: "fixture.ssh", teamIdentifier: nil, codeHash: Data([1]))
+        let verified = caller
+        let auth = Self.userAuthPayload(key.publicKeyBlob)
+        async let signature = coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: verified)
+        var iterator = prompts.stream.makeAsyncIterator()
+        let firstPrompt = await iterator.next()
+        XCTAssertEqual(firstPrompt?.policy, .approveForMinutes(5))
+        var changed = key
+        changed.approvalPolicy = .alwaysAsk
+        await coordinator.updateKeys([changed], unlocked: true)
+        await coordinator.updateKeys([key], unlocked: true)
+        answers.continuation.yield(.approveForMinutes(5))
+        let result = await signature
+        XCTAssertNil(result)
+        answers.continuation.finish()
+        prompts.continuation.finish()
+    }
+
+    func testVerifiedApprovalsStayScopedToCodeAndHost() async throws {
+        let key = try approvalTestKey(policy: .approveForMinutes(5))
+        let coordinator = SSHAgentCoordinator()
+        let prompts = ApprovalRecorder()
+        await coordinator.setHandlers(approval: { request in
+            prompts.record(request)
+            return .approveForMinutes(5)
+        }, audit: nil)
+        await coordinator.updateKeys([key], unlocked: true)
+        let auth = Self.userAuthPayload(key.publicKeyBlob)
+        var caller = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "git@host.example"], parentChain: ["ssh"])
+        caller.verifiedIdentity = SigningCallerIdentity(identifier: "fixture.ssh", teamIdentifier: nil, codeHash: Data([1]))
+        for _ in 0..<2 {
+            let signed = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: caller)
+            XCTAssertNotNil(signed)
+        }
+        XCTAssertEqual(prompts.count, 1)
+        caller.targetHost = "git@other.example"
+        _ = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: caller)
+        XCTAssertEqual(prompts.count, 2)
+        caller.verifiedIdentity = SigningCallerIdentity(identifier: "fixture.ssh", teamIdentifier: nil, codeHash: Data([2]))
+        _ = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: caller)
         XCTAssertEqual(prompts.count, 3)
+        caller.verifiedIdentity = nil
+        _ = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: caller)
+        XCTAssertEqual(prompts.count, 4)
+        XCTAssertEqual(prompts.last?.policy, .alwaysAsk)
+    }
+
+    func testApprovalExpiresAndDisconnectCancelsPrompt() async throws {
+        let dir = try makeTempDir("approval")
+        let key = try approvalTestKey(policy: .alwaysAsk)
+        let coordinator = SSHAgentCoordinator(approvalTimeout: .seconds(2))
+        let server = SSHAgentServer(socketURL: dir.appendingPathComponent("a.sock"), coordinator: coordinator)
+        try server.start()
+        defer { server.stop() }
+        let started = expectation(description: "received signing prompt")
+        started.expectedFulfillmentCount = 2
+        let disconnected = expectation(description: "audited disconnection")
+        let expired = expectation(description: "audited timeout")
+        await coordinator.setHandlers(approval: { _ in
+            started.fulfill()
+            try? await Task.sleep(for: .seconds(10))
+            return .deny
+        }, audit: { entry in
+            if entry.decision == .clientDisconnected { disconnected.fulfill() }
+            if entry.decision == .timedOut { expired.fulfill() }
+        })
+        await coordinator.updateKeys([key], unlocked: true)
+
+        var request = SSHWireWriter()
+        request.writeByte(13)
+        request.writeData(key.publicKeyBlob)
+        request.writeData(Self.userAuthPayload(key.publicKeyBlob))
+        request.writeUInt32(0)
+        let fd = try Self.connectUnixSocket(server.socketURL.path)
+        defer { close(fd) }
+        var framed = SSHWireWriter()
+        framed.writeData(request.data)
+        let bytes = framed.data
+        XCTAssertEqual(bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }, bytes.count)
+
+        let localRequest = Task {
+            await coordinator.handleSignRequest(
+                keyBlob: key.publicKeyBlob, dataToSign: Data(), flags: 0,
+                caller: AgentCallerInfo(pid: 0, processName: "fixture", executablePath: "", parentChain: [])
+            )
+        }
+        await fulfillment(of: [started], timeout: 1)
+        XCTAssertEqual(shutdown(fd, SHUT_RDWR), 0)
+        await fulfillment(of: [disconnected, expired], timeout: 4)
+        let result = await localRequest.value
+        XCTAssertNil(result)
+    }
+
+    func testSSHSignaturePurposeAndAuditExport() async throws {
+        let key = try approvalTestKey(policy: .alwaysAsk)
+        let coordinator = SSHAgentCoordinator()
+        let prompts = ApprovalRecorder()
+        await coordinator.setHandlers(approval: { request in
+            prompts.record(request)
+            return .approveOnce
+        }, audit: nil)
+        await coordinator.updateKeys([key], unlocked: true)
+        let caller = AgentCallerInfo(pid: 0, processName: "fixture", executablePath: "", parentChain: [])
+        for (namespace, purpose): (String, SigningPurpose) in [("git", .gitSignature), ("file", .fileSignature)] {
+            var payload = SSHWireWriter()
+            payload.writeString(namespace)
+            payload.writeData(Data())
+            payload.writeString("sha512")
+            payload.writeData(Data(repeating: 1, count: 64))
+            let signed = await coordinator.handleSignRequest(
+                keyBlob: key.publicKeyBlob, dataToSign: Data("SSHSIG".utf8) + payload.data, flags: 0, caller: caller
+            )
+            XCTAssertNotNil(signed)
+            XCTAssertEqual(prompts.last?.caller.signingPurpose, purpose)
+        }
+        _ = await coordinator.handleSignRequest(
+            keyBlob: key.publicKeyBlob, dataToSign: Data("SSHSIG".utf8), flags: 0, caller: caller
+        )
+        XCTAssertEqual(prompts.last?.caller.signingPurpose, .other)
+
+        let entry = SigningAuditEntry(keyID: key.id, keyName: " =name", keyFingerprint: "fp", callerProcess: "ssh",
+                                      callerPath: "ssh \"host\"", callerChain: "ssh ← shell", callerPID: 1,
+                                      decision: .approvedOnce, purpose: .gitSignature)
+        let csv = String(decoding: try SigningAuditExport.csv.encode([entry]), as: UTF8.self)
+        XCTAssertTrue(csv.contains("\"' =name\""))
+        XCTAssertTrue(csv.contains("\"ssh \"\"host\"\"\""))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let exported = try decoder.decode([SigningAuditEntry].self, from: SigningAuditExport.json.encode([entry]))
+        XCTAssertEqual(exported.map(\.id), [entry.id])
+        XCTAssertEqual(exported.first?.purpose, .gitSignature)
+    }
+
+    func testAgentDiagnosticRespectsFirstMatchAndLabelsDynamicConfig() throws {
+        let dir = try makeTempDir("agent-diagnostic")
+        let config = dir.appendingPathComponent("config")
+        let configD = dir.appendingPathComponent("config.d")
+        let managed = configD.appendingPathComponent("keysentry.conf")
+        let socket = dir.appendingPathComponent("a.sock")
+        try FileManager.default.createDirectory(at: configD, withIntermediateDirectories: true)
+        try Data("Host target\n IdentityAgent \(socket.path)\n IdentityFile ~/.ssh/key.pub\n".utf8).write(to: managed)
+        try Data("Include config.d/keysentry.conf\nHost *\n IdentityAgent none\n".utf8).write(to: config)
+        let target = try SSHConfigManager.agentConfiguration(for: "target", configURL: config, systemConfig: nil, socketURL: socket)
+        XCTAssertEqual(target.selection, .keySentry)
+        XCTAssertTrue(target.includesManagedConfig)
+        XCTAssertTrue(target.identityFiles.first?.hasSuffix("/.ssh/key.pub") ?? false)
+        let other = try SSHConfigManager.agentConfiguration(for: "other", configURL: config, systemConfig: nil, socketURL: socket)
+        XCTAssertEqual(other.selection, .disabled)
+
+        try Data("Match exec false\n IdentityAgent /tmp/other.sock\nHost *\n IdentityAgent SSH_AUTH_SOCK\n".utf8).write(to: config)
+        let dynamic = try SSHConfigManager.agentConfiguration(for: "target", configURL: config, systemConfig: nil, socketURL: socket)
+        XCTAssertEqual(dynamic.selection, .dynamic)
+        XCTAssertFalse(dynamic.includesManagedConfig)
+    }
+
+    private func approvalTestKey(policy: ApprovalPolicy) throws -> ManagedSSHKey {
+        let key = try OpenSSHKeyCodec.generateEd25519()
+        return ManagedSSHKey(name: "fixture", algorithm: key.algorithm, fingerprintSHA256: key.fingerprintSHA256,
+                             publicKeyLine: key.publicKeyLine, publicKeyBlob: key.publicKeyBlob,
+                             privateKeyOpenSSH: key.normalizedOpenSSHPEM, approvalPolicy: policy)
+    }
+
+    private static func userAuthPayload(_ keyBlob: Data) -> Data {
+        var request = SSHWireWriter()
+        request.writeData(Data("session".utf8))
+        request.writeByte(50)
+        request.writeString("git")
+        request.writeString("ssh-connection")
+        request.writeString("publickey")
+        request.writeByte(1)
+        request.writeString("ssh-ed25519")
+        request.writeData(keyBlob)
+        return request.data
     }
 
     /// End-to-end with the system OpenSSH: a throwaway non-root sshd on 127.0.0.1 proves that real

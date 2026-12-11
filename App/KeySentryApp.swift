@@ -582,6 +582,12 @@ struct MenuBarContentView: View {
                 }
             }
 
+            if appState.isUnlocked {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    certificateReminders(at: context.date)
+                }
+            }
+
             if appState.isUnlocked && !appState.payload.keys.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 3) {
@@ -644,5 +650,51 @@ struct MenuBarContentView: View {
         .frame(width: 332)
         .background(Color.ksSurface)
         .onAppear { copiedKeyID = nil }
+    }
+
+    @ViewBuilder
+    private func certificateReminders(at date: Date) -> some View {
+        let reminders = appState.payload.keys.compactMap { key -> (key: ManagedSSHKey, certificate: CertificateInfo)? in
+            guard let certificate = key.certificate else { return nil }
+            let validity = certificate.validity(at: date)
+            guard validity == .expiring || validity == .expired else { return nil }
+            return (key, certificate)
+        }.sorted { $0.certificate.validBefore < $1.certificate.validBefore }
+        if !reminders.isEmpty {
+            Divider()
+            DisclosureGroup {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(reminders, id: \.key.id) { reminder in
+                            let hosts = appState.payload.hosts.filter { $0.keyID == reminder.key.id }.map(\.alias)
+                            let routes = appState.payload.gitRoutes.filter { $0.keyID == reminder.key.id }.map(\.displayPattern)
+                            Button {
+                                appState.selectedKeyID = reminder.key.id
+                                appState.selectedSection = .keys
+                                dismissMenuBarPopover()
+                                onOpenMainWindow()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(verbatim: reminder.key.name).font(.ksLabel)
+                                    Text("\(reminder.certificate.validity(at: date).rawValue) · \(reminder.certificate.validBefore.formatted(date: .abbreviated, time: .shortened))")
+                                    if !(hosts + routes).isEmpty {
+                                        Text(verbatim: (hosts + routes).joined(separator: "、")).lineLimit(2)
+                                    }
+                                }
+                                .font(.ksDetail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 5)
+                            }
+                            .buttonStyle(WorkspaceSelectionStyle(selected: false))
+                        }
+                    }
+                }
+                .frame(maxHeight: 150)
+            } label: {
+                Label("证书到期提醒（\(reminders.count)）", systemImage: "clock.badge.exclamationmark")
+                    .font(.ksLabel)
+                    .foregroundStyle(Color.ksWarning)
+            }
+        }
     }
 }

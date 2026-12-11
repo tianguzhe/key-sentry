@@ -17,6 +17,7 @@
 		708C6EEB71F8A19D7F23CC7D /* KeySentryCore in Frameworks */ = {isa = PBXBuildFile; productRef = 549F90CB2676E5AE1E39858C /* KeySentryCore */; };
 		8B64F82A940E7A53D785FE3F /* KeySentryAudit in Frameworks */ = {isa = PBXBuildFile; productRef = 475A5630FE4E6541F9952832 /* KeySentryAudit */; };
 		97D1F6169D269559EDE596B7 /* KeySentryAgent in Frameworks */ = {isa = PBXBuildFile; productRef = 13233C9C9AF669E6A2BC7BCD /* KeySentryAgent */; };
+		CD84873B3AA102095A3E511D /* AgentDiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD5BBD92D8E604A29C9042D6 /* AgentDiagnosticsView.swift */; };
 		CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BA5514AD759D267933C8FC7 /* VaultGateView.swift */; };
 		D4E55B41731000B06DE59075 /* WorkspaceDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = 600B049C314D7AF526948A4E /* WorkspaceDesign.swift */; };
 /* End PBXBuildFile section */
@@ -33,6 +34,7 @@
 		B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeySentryApp.swift; sourceTree = "<group>"; };
 		C0322732D36F496B457CEDB1 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		CD036994D7803422D46D2F13 /* KeySentry.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KeySentry.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		DD5BBD92D8E604A29C9042D6 /* AgentDiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentDiagnosticsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -69,6 +71,7 @@
 		5EF88E59D79BF02CBEA6ABB6 /* App */ = {
 			isa = PBXGroup;
 			children = (
+				DD5BBD92D8E604A29C9042D6 /* AgentDiagnosticsView.swift */,
 				C0322732D36F496B457CEDB1 /* AppState.swift */,
 				2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */,
 				67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */,
@@ -167,6 +170,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CD84873B3AA102095A3E511D /* AgentDiagnosticsView.swift in Sources */,
 				3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */,
 				49C45E3C898A4224E819F1E0 /* KeySentryApp.swift in Sources */,
 				436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */,

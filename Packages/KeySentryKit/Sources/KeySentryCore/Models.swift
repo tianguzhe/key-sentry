@@ -688,11 +688,46 @@ public struct GitIdentityRoute: Codable, Sendable, Identifiable, Equatable, Hash
     }
 }
 
+public struct SigningCallerIdentity: Codable, Hashable, Sendable {
+    public let identifier: String
+    public let teamIdentifier: String?
+    public let codeHash: Data
+
+    public init(identifier: String, teamIdentifier: String?, codeHash: Data) {
+        self.identifier = identifier
+        self.teamIdentifier = teamIdentifier
+        self.codeHash = codeHash
+    }
+
+    public var label: String {
+        teamIdentifier.map { "\(identifier) · \($0)" } ?? identifier
+    }
+}
+
+public enum SigningPurpose: String, Codable, Sendable {
+    case sshLogin
+    case gitSignature
+    case fileSignature
+    case other
+
+    public var label: String {
+        switch self {
+        case .sshLogin: "SSH 登录"
+        case .gitSignature: "Git 提交或标签签名"
+        case .fileSignature: "SSH 文件签名"
+        case .other: "其他签名请求"
+        }
+    }
+}
+
 public enum SigningDecision: String, Codable, Sendable {
     case approvedOnce
     case approvedCached
     case approvedAuto
     case deniedByUser
+    case timedOut
+    case clientDisconnected
+    case deniedPolicyChanged
     case deniedLocked
     /// Refused by session-bind checks (forwarding-bound session or session-ID mismatch); never prompted.
     case deniedSessionBinding
@@ -704,6 +739,9 @@ public enum SigningDecision: String, Codable, Sendable {
         case .approvedCached: return "已放行（缓存期内）"
         case .approvedAuto: return "已自动放行"
         case .deniedByUser: return "已拒绝"
+        case .timedOut: return "已拒绝（审批超时）"
+        case .clientDisconnected: return "已取消（客户端断开）"
+        case .deniedPolicyChanged: return "已拦截（审批条件已变化）"
         case .deniedLocked: return "已拦截（保险库已锁定）"
         case .deniedSessionBinding: return "已拦截（会话绑定校验失败）"
         case .failed: return "签名失败"
@@ -716,6 +754,9 @@ public enum SigningDecision: String, Codable, Sendable {
         case .approvedCached: return "缓存放行"
         case .approvedAuto: return "自动放行"
         case .deniedByUser: return "已拒绝"
+        case .timedOut: return "审批超时"
+        case .clientDisconnected: return "客户端断开"
+        case .deniedPolicyChanged: return "审批条件变化"
         case .deniedLocked: return "锁定拦截"
         case .deniedSessionBinding: return "绑定拦截"
         case .failed: return "签名失败"
@@ -731,6 +772,9 @@ public enum SigningAuditActionKind: String, Sendable, Equatable {
     case login
     case remoteCommand
     case transfer
+    case gitSignature
+    case fileSignature
+    case otherSignature
     case forwarded
     case unknown
 
@@ -743,6 +787,9 @@ public enum SigningAuditActionKind: String, Sendable, Equatable {
         case .login: return "SSH 登录"
         case .remoteCommand: return "执行命令"
         case .transfer: return "文件传输"
+        case .gitSignature: return SigningPurpose.gitSignature.label
+        case .fileSignature: return SigningPurpose.fileSignature.label
+        case .otherSignature: return SigningPurpose.other.label
         case .forwarded: return "Agent 转发"
         case .unknown: return "SSH 签名"
         }
@@ -757,6 +804,9 @@ public enum SigningAuditActionKind: String, Sendable, Equatable {
         case .login: return "server.rack"
         case .remoteCommand: return "terminal"
         case .transfer: return "arrow.left.arrow.right"
+        case .gitSignature: return "signature"
+        case .fileSignature: return "doc.badge.checkmark"
+        case .otherSignature: return "key"
         case .forwarded: return "exclamationmark.shield"
         case .unknown: return "key"
         }
@@ -803,6 +853,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var decision: SigningDecision
     /// Structured remote destination recorded on newer entries (e.g. `git@github.com`, `root@198.84.116.41:22222`).
     public var targetHost: String?
+    public var purpose: SigningPurpose?
+    public var verifiedCaller: SigningCallerIdentity?
 
     public init(
         id: UUID = UUID(),
@@ -815,7 +867,9 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         callerChain: String,
         callerPID: Int32,
         decision: SigningDecision,
-        targetHost: String? = nil
+        targetHost: String? = nil,
+        purpose: SigningPurpose? = nil,
+        verifiedCaller: SigningCallerIdentity? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -828,11 +882,14 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         self.callerPID = callerPID
         self.decision = decision
         self.targetHost = targetHost
+        self.purpose = purpose
+        self.verifiedCaller = verifiedCaller
     }
 
     /// Returns `targetHost` if stored structurally, or falls back to extracting a `user@host[:port]` token from
     /// legacy `callerChain` entries persisted before `targetHost` was added.
     public var resolvedTargetHost: String? {
+        guard purpose == nil || purpose == .sshLogin else { return nil }
         if let raw = targetHost?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty,
            !raw.contains("<目标主机>") {
@@ -935,6 +992,22 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
                 actionKind = .git
             } else if parsedTargetHost != nil {
                 actionKind = .login
+            }
+        }
+
+        if let purpose {
+            switch purpose {
+            case .sshLogin:
+                if actionKind == .unknown { actionKind = .login }
+            case .gitSignature: actionKind = .gitSignature
+            case .fileSignature: actionKind = .fileSignature
+            case .other: actionKind = .otherSignature
+            }
+            if purpose != .sshLogin {
+                intentSummary = purpose.label
+                parsedTargetHost = nil
+                repository = nil
+                operationDetail = nil
             }
         }
 

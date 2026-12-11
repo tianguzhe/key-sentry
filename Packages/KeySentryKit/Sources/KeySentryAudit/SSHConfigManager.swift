@@ -46,12 +46,60 @@ public struct AgentConflict: Sendable, Equatable, Identifiable {
     }
 }
 
+public struct SSHAgentConfiguration: Sendable, Equatable {
+    public enum Selection: Sendable, Equatable {
+        case keySentry, environment, disabled, other(String), dynamic
+    }
+
+    public let selection: Selection
+    public let includesManagedConfig: Bool
+    public let identityFiles: [String]
+}
+
 /// Manages non-intrusive `~/.ssh/config.d/keysentry.conf` + single `Include` line + `.pub`-only exports.
 public enum SSHConfigManager {
     private static let managedHeader = "# Managed by KeySentry — 请勿手工修改本文件（卸载时直接删除即可）"
 
     public static func parseExistingHosts(from configURL: URL = KeySentryPaths.sshConfigURL) -> [ParsedSSHHostEntry] {
         (try? readExistingHosts(from: configURL)) ?? []
+    }
+
+    /// Inspects declarative options without evaluating Match exec or contacting a server.
+    public static func agentConfiguration(
+        for alias: String,
+        configURL: URL = KeySentryPaths.sshConfigURL,
+        systemConfig: URL? = URL(fileURLWithPath: "/etc/ssh/ssh_config"),
+        socketURL: URL = KeySentryPaths.agentSocketURL
+    ) throws -> SSHAgentConfiguration {
+        var records = try configRecords(from: configURL, includeManaged: true)
+        if let systemConfig { records += try configRecords(from: systemConfig, includeManaged: true) }
+        let managed = configURL.deletingLastPathComponent().appendingPathComponent("config.d/keysentry.conf").resolvingSymlinksInPath()
+        let includesManaged = records.contains { $0.file?.resolvingSymlinksInPath() == managed }
+        let active = records.filter { $0.applies(to: alias) }
+        let identities = active.filter { $0.keyword == "identityfile" }.compactMap(\.values.first).map(expandTilde)
+        let agent = active.first { $0.keyword == "identityagent" }?.values.first
+        let dynamic = records.contains { record in
+            let staticScopes = record.scopes.filter { !$0.isEmpty }
+            let possible = ConfigRecord(keyword: record.keyword, values: record.values, scopes: staticScopes)
+            guard possible.applies(to: alias) else { return false }
+            return (record.keyword == "identityagent" && record.scopes.contains([]))
+                || (record.keyword == "canonicalizehostname" && record.values.first?.lowercased() != "no")
+                || (record.keyword == "include" && record.values.contains { $0.contains("%") || $0.contains("$") })
+        }
+
+        let selection: SSHAgentConfiguration.Selection
+        if dynamic {
+            selection = .dynamic
+        } else if let agent, agent.lowercased() == "none" {
+            selection = .disabled
+        } else if let agent, URL(fileURLWithPath: expandTilde(agent)).standardizedFileURL.path == socketURL.standardizedFileURL.path {
+            selection = .keySentry
+        } else if let agent, agent != "SSH_AUTH_SOCK" {
+            selection = agent.contains("$") || agent.contains("%") ? .dynamic : .other(agent)
+        } else {
+            selection = .environment
+        }
+        return SSHAgentConfiguration(selection: selection, includesManagedConfig: includesManaged, identityFiles: identities)
     }
 
     public static func readExistingHosts(from configURL: URL = KeySentryPaths.sshConfigURL) throws -> [ParsedSSHHostEntry] {

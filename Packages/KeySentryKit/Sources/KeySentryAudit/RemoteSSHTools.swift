@@ -589,16 +589,32 @@ public enum RemoteSSHTools {
     public static func verifyHostConnectivity(
         alias: String,
         agentSocketURL: URL = KeySentryPaths.agentSocketURL,
+        diagnosePublicKey: Bool = false,
         onLaunch: (@Sendable (Int32) -> Void)? = nil
     ) async throws -> String {
-        let args = [
+        var args = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=8",
+        ]
+        if diagnosePublicKey {
+            args += ["-v", "-T", "-o", "PreferredAuthentications=publickey", "-o", "StrictHostKeyChecking=yes",
+                     "-o", "UpdateHostKeys=no", "-o", "CheckHostIP=no", "-o", "ControlPath=none",
+                     "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none"]
+        }
+        args += [
             "--", // see autoMatchKeyAuthentication
             alias,
             "hostname",
         ]
         let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL, onLaunch: onLaunch)
+        if diagnosePublicKey {
+            if let fingerprint = authenticatedKeyFingerprint(from: res.stderr) { return fingerprint }
+            if res.stderr.split(whereSeparator: \.isNewline).contains(where: isCompletedPublicKeyAuth) {
+                return "远端已接受公钥"
+            }
+            let error = stripSSHDebugLines(from: res.stderr)
+            throw RemoteSSHError.commandFailed(error.isEmpty ? "未能确认公钥认证成功" : error)
+        }
         guard res.exitCode == 0 else {
             throw RemoteSSHError.commandFailed(res.stderr.isEmpty ? "连接失败（退出码 \(res.exitCode)）" : res.stderr)
         }

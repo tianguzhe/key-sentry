@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import KeySentryCore
+import Security
 
 public enum SSHRequestKind: Sendable {
     case gitPush, gitFetch, gitTest, git, login, remoteCommand, transfer, unknown
@@ -33,6 +34,8 @@ public struct AgentCallerInfo: Sendable, Equatable {
     public var boundHostKeyFingerprint: String = ""
     /// True if the request arrived through a forwarded agent channel (i.e. was initiated by a remote host).
     public var isForwarded: Bool = false
+    public var verifiedIdentity: SigningCallerIdentity?
+    public var signingPurpose: SigningPurpose = .other
 
     public var chainDescription: String {
         parentChain.isEmpty ? processName : parentChain.joined(separator: " ← ")
@@ -62,6 +65,9 @@ public struct AgentCallerInfo: Sendable, Equatable {
 public enum ProcessInspector {
     public static func inspect(socketFD: Int32) -> AgentCallerInfo {
         var pid: pid_t = 0
+        var token = audit_token_t()
+        var tokenSize = socklen_t(MemoryLayout<audit_token_t>.size)
+        let hasToken = getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenSize) == 0
         var len = socklen_t(MemoryLayout<pid_t>.size)
         let rc = getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERPID, &pid, &len)
         guard rc == 0, pid > 0 else {
@@ -72,7 +78,37 @@ public enum ProcessInspector {
                 parentChain: ["未知进程"]
             )
         }
-        return inspect(pid: pid)
+        var caller = inspect(pid: pid)
+        if hasToken, tokenSize == MemoryLayout<audit_token_t>.size {
+            caller.verifiedIdentity = verifiedIdentity(for: &token)
+        }
+        return caller
+    }
+
+    private static func verifiedIdentity(for token: inout audit_token_t) -> SigningCallerIdentity? {
+        // Verify the connecting process, not an executable found at a path or an ancestor's signature.
+        let auditToken = withUnsafeBytes(of: &token) { Data($0) }
+        var code: SecCode?
+        var staticCode: SecStaticCode?
+        var requirement: SecRequirement?
+        var information: CFDictionary?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: auditToken] as CFDictionary, [], &code) == errSecSuccess,
+              let code,
+              SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
+              let requirement,
+              SecCodeCheckValidity(code, [], requirement) == errSecSuccess,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
+              let staticCode,
+              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
+              let details = information as? [String: Any],
+              let identifier = details[kSecCodeInfoIdentifier as String] as? String,
+              let codeHash = details[kSecCodeInfoUnique as String] as? Data,
+              !codeHash.isEmpty else { return nil }
+        return SigningCallerIdentity(
+            identifier: identifier,
+            teamIdentifier: details[kSecCodeInfoTeamIdentifier as String] as? String,
+            codeHash: codeHash
+        )
     }
 
     public static func inspect(pid: Int32) -> AgentCallerInfo {

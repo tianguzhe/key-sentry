@@ -37,6 +37,7 @@ public enum SigningApprovalOutcome: Sendable {
     case approveOnce
     case approveForMinutes(Int)
     case deny
+    case timedOut
 }
 
 public enum SSHAgentError: Error, LocalizedError, Sendable {
@@ -64,21 +65,25 @@ public actor SSHAgentCoordinator {
     private struct CacheKey: Hashable {
         let keyID: UUID
         let callerPath: String
+        let identity: SigningCallerIdentity
         let destination: String
     }
 
     private var keys: [ManagedSSHKey] = []
     private var gitRoutes: [GitIdentityRoute] = []
     private var isUnlocked: Bool = false
-    private var approvalCache: [CacheKey: Date] = [:]
-    /// Prompts currently on screen per cache key; parallel requests for the same scope wait for the first answer
-    /// instead of stacking duplicate dialogs (e.g. `git fetch --all`).
-    private var inflightApprovals: [CacheKey: Task<SigningApprovalOutcome?, Never>] = [:]
+    private var approvalCache: [CacheKey: ContinuousClock.Instant] = [:]
+    private var approvalRevisions: [UUID: UUID] = [:]
+    // An empty dictionary still represents a prompt in progress. Waiting connections can cancel independently.
+    private var inflightApprovals: [CacheKey: [UUID: AsyncStream<Void>.Continuation]] = [:]
 
+    private let approvalTimeout: Duration
     private var approvalHandler: (@Sendable (SigningApprovalRequest) async -> SigningApprovalOutcome)?
     private var auditHandler: (@Sendable (SigningAuditEntry) async -> Void)?
 
-    public init() {}
+    public init(approvalTimeout: Duration = .seconds(60)) {
+        self.approvalTimeout = approvalTimeout
+    }
 
     public func setHandlers(
         approval: (@Sendable (SigningApprovalRequest) async -> SigningApprovalOutcome)?,
@@ -93,16 +98,31 @@ public actor SSHAgentCoordinator {
         unlocked: Bool,
         gitRoutes: [GitIdentityRoute] = []
     ) {
+        let previousKeys = Dictionary(self.keys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         self.keys = unlocked ? keys : []
         self.gitRoutes = unlocked ? gitRoutes : []
         self.isUnlocked = unlocked
-        if !unlocked {
-            self.approvalCache.removeAll()
+        var revisions: [UUID: UUID] = [:]
+        for key in self.keys {
+            let before = previousKeys[key.id]
+            if before?.approvalPolicy == key.approvalPolicy,
+               before?.publicKeyBlob == key.publicKeyBlob,
+               before?.privateKeyOpenSSH == key.privateKeyOpenSSH,
+               before?.certificate == key.certificate {
+                revisions[key.id] = approvalRevisions[key.id] ?? UUID()
+            } else {
+                revisions[key.id] = UUID()
+            }
         }
+        approvalCache = approvalCache.filter {
+            revisions[$0.key.keyID] != nil && revisions[$0.key.keyID] == approvalRevisions[$0.key.keyID]
+        }
+        approvalRevisions = revisions
     }
 
     public func clearApprovalCache() {
-        self.approvalCache.removeAll()
+        approvalCache.removeAll()
+        approvalRevisions = approvalRevisions.mapValues { _ in UUID() }
     }
 
     /// Resolves the dynamic Git identity route matching `caller` (if any).
@@ -171,12 +191,16 @@ public actor SSHAgentCoordinator {
         caller: AgentCallerInfo,
         bindings: [SessionBinding] = []
     ) async -> Data? {
+        let auth = UserAuthPayload(dataToSign, expectedKeyBlob: keyBlob)
+        var enrichedCaller = caller
+        enrichedCaller.signingPurpose = auth != nil ? .sshLogin : Self.signaturePurpose(dataToSign)
+        enrichedCaller.isForwarded = bindings.contains(where: \.isForwarding)
         guard isUnlocked else {
             await emitAudit(
                 keyID: nil,
                 keyName: "（已锁定）",
                 fingerprint: SSHFingerprint.sha256(of: keyBlob),
-                caller: caller,
+                caller: enrichedCaller,
                 decision: .deniedLocked
             )
             return nil
@@ -184,9 +208,7 @@ public actor SSHAgentCoordinator {
 
         guard let matched = keys.first(where: {
             $0.publicKeyBlob == keyBlob || $0.certificate?.rawCertBlob == keyBlob
-        }) else {
-            return nil
-        }
+        }), let revision = approvalRevisions[matched.id] else { return nil }
 
         // Reject signing with an expired or not-yet-valid certificate even if a client asks for its blob directly.
         if let cert = matched.certificate, cert.rawCertBlob == keyBlob {
@@ -196,39 +218,31 @@ public actor SSHAgentCoordinator {
                     keyID: matched.id,
                     keyName: matched.name,
                     fingerprint: matched.fingerprintSHA256,
-                    caller: caller,
+                    caller: enrichedCaller,
                     decision: .failed
                 )
                 return nil
             }
         }
 
-        // Enrich caller info with RFC 4252 SSH login username if targetHost didn't already include user@
-        var enrichedCaller = caller
-        if let authUser = ProcessInspector.extractSSHAuthUsername(from: dataToSign),
-           !authUser.isEmpty {
-            enrichedCaller.signingUser = authUser
+        if let auth {
+            enrichedCaller.signingUser = auth.user
             if enrichedCaller.targetHost.isEmpty {
-                enrichedCaller.targetHost = "\(authUser)@<目标主机>"
+                enrichedCaller.targetHost = "\(auth.user)@<目标主机>"
             } else if !enrichedCaller.targetHost.contains("@") {
-                enrichedCaller.targetHost = "\(authUser)@\(enrichedCaller.targetHost)"
+                enrichedCaller.targetHost = "\(auth.user)@\(enrichedCaller.targetHost)"
             }
         }
 
         if let current = bindings.last {
             guard !current.isForwarding,
-                  Self.verifyBoundUserAuthPayload(
-                      dataToSign,
-                      expectedSessionID: current.sessionID,
-                      expectedKeyBlob: keyBlob,
-                      expectedHostKeyBlob: current.hostKeyBlob
-                  ) else {
+                  let auth, auth.sessionID == current.sessionID,
+                  auth.hostKey.map({ $0 == current.hostKeyBlob }) ?? true else {
                 await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedSessionBinding)
                 return nil
             }
             enrichedCaller.boundHostKeyFingerprint = current.hostKeyFingerprint
         }
-        enrichedCaller.isForwarded = bindings.contains(where: \.isForwarding)
 
         // Annotate matched Git route for approval UI & audit log, and enforce specific path routes
         // so a client cannot bypass advertised identity filtering to sign with a different org's key.
@@ -246,88 +260,59 @@ public actor SSHAgentCoordinator {
             }
         }
 
-        // A display placeholder with an auth username does not identify a destination.
+        // Only authenticated SSH payloads with an identified destination can redeem a remembered approval.
         let destination = bindings.last?.hostKeyFingerprint ?? (caller.targetHost.isEmpty ? "" : enrichedCaller.targetHost)
-        let cacheKey = CacheKey(
-            keyID: matched.id,
-            callerPath: enrichedCaller.executablePath.isEmpty ? enrichedCaller.processName : enrichedCaller.executablePath,
-            destination: destination
-        )
-        let cacheable: Bool
-        // Never cache when destination is unknown (empty): otherwise unrelated targets without session-bind
-        // or argv host would share one approval window.
-        if case .approveForMinutes = matched.approvalPolicy, !enrichedCaller.isForwarded, !destination.isEmpty {
-            cacheable = true
-        } else {
-            cacheable = false
+        let canApproveAutomatically = !enrichedCaller.isForwarded && caller.verifiedIdentity != nil
+        var cacheKey: CacheKey?
+        if case .approveForMinutes = matched.approvalPolicy, canApproveAutomatically,
+           auth != nil, !destination.isEmpty, let identity = caller.verifiedIdentity {
+            cacheKey = CacheKey(keyID: matched.id, callerPath: caller.executablePath, identity: identity, destination: destination)
         }
 
-        let decision: SigningDecision
-        if matched.approvalPolicy == .autoWhileUnlocked && !enrichedCaller.isForwarded {
-            decision = .approvedAuto
+        let approval: ApprovalResolution
+        if matched.approvalPolicy == .autoWhileUnlocked && canApproveAutomatically {
+            approval = ApprovalResolution(decision: .approvedAuto)
         } else {
-            if cacheable {
-                while let pending = inflightApprovals[cacheKey] {
-                    _ = await pending.value
-                }
-                // Re-check vault state after waiting so a lock during another prompt never opens a fresh dialog.
-                guard isUnlocked else {
-                    await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedLocked)
-                    return nil
-                }
-            }
-            if cacheable, let expiry = approvalCache[cacheKey], expiry > Date() {
-                decision = .approvedCached
-            } else {
-                // Only offer "approve for N minutes" when the policy allows caching for this request.
-                let offeredPolicy = cacheable ? matched.approvalPolicy : .alwaysAsk
-                // The prompt task is actor-isolated and settles the shared state itself (clears the in-flight entry,
-                // records the cache) before completing. If the requester did it after `await prompt.value`, waiters
-                // in the loop above would see a completed task, never suspend, and spin on the actor forever.
-                let prompt = Task { () -> SigningApprovalOutcome? in
-                    let outcome = await self.requestApproval(for: matched, caller: enrichedCaller, policy: offeredPolicy)
-                    if cacheable {
-                        self.inflightApprovals[cacheKey] = nil
-                        if case .approveForMinutes(let mins)? = outcome {
-                            self.approvalCache[cacheKey] = Date().addingTimeInterval(Double(max(1, mins)) * 60)
-                        }
-                    }
-                    return outcome
-                }
-                if cacheable { inflightApprovals[cacheKey] = prompt }
-                let outcome = await prompt.value
-
-                switch outcome {
-                case nil, .deny?:
-                    await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedByUser)
-                    return nil
-                case .approveOnce?:
-                    decision = .approvedOnce
-                case .approveForMinutes?:
-                    decision = .approvedOnce
-                }
+            approval = await decideApproval(for: matched, caller: enrichedCaller, cacheKey: cacheKey, revision: revision)
+        }
+        defer {
+            if approval.ownsPrompt, let cacheKey, let waiters = inflightApprovals.removeValue(forKey: cacheKey) {
+                for continuation in waiters.values { continuation.finish() }
             }
         }
-
-        // The vault may have been locked, the key deleted, or its Git path route changed while the prompt was open.
-        guard isUnlocked, let signingKey = keys.first(where: { $0.id == matched.id }) else {
-            await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedLocked)
-            return nil
+        let decision = approval.decision
+        let refusal: SigningDecision?
+        if Task.isCancelled {
+            refusal = .clientDisconnected
+        } else if !isUnlocked {
+            refusal = .deniedLocked
+        } else if approvalRevisions[matched.id] != revision {
+            refusal = .deniedPolicyChanged
+        } else if decision != .approvedOnce && decision != .approvedCached && decision != .approvedAuto {
+            refusal = decision
+        } else if let cert = matched.certificate, cert.rawCertBlob == keyBlob,
+                  cert.isExpired() || cert.isNotYetValid() {
+            refusal = .failed
+        } else if !enrichedCaller.isForwarded, let currentRoute = matchedGitRoute(for: enrichedCaller),
+                  !currentRoute.isHostDefault, currentRoute.keyID != matched.id {
+            refusal = .deniedPolicyChanged
+        } else {
+            refusal = nil
         }
-        if !enrichedCaller.isForwarded,
-           let postPromptRoute = matchedGitRoute(for: enrichedCaller),
-           !postPromptRoute.isHostDefault,
-           postPromptRoute.keyID != signingKey.id {
-            await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .failed)
+        if let refusal {
+            await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: refusal)
             return nil
         }
 
         do {
             let signatureBlob = try OpenSSHKeyCodec.signInMemory(
-                unencryptedOpenSSHPEM: signingKey.privateKeyOpenSSH,
+                unencryptedOpenSSHPEM: matched.privateKeyOpenSSH,
                 dataToSign: dataToSign,
                 flags: flags
             )
+            if let cacheKey, let duration = approval.rememberFor {
+                approvalCache[cacheKey] = .now.advanced(by: duration)
+            }
             await emitAudit(
                 keyID: matched.id,
                 keyName: matched.name,
@@ -348,54 +333,117 @@ public actor SSHAgentCoordinator {
         }
     }
 
-    /// Verifies that a sign request on a session-bound connection is an RFC 4252 `publickey` or OpenSSH
-    /// `publickey-hostbound-v00@openssh.com` userauth request bound to the expected session ID, key/certificate blob,
-    /// and (for hostbound auth) server host key blob.
-    private static func verifyBoundUserAuthPayload(
-        _ dataToSign: Data,
-        expectedSessionID: Data,
-        expectedKeyBlob: Data,
-        expectedHostKeyBlob: Data
-    ) -> Bool {
-        var r = SSHWireReader(dataToSign)
-        guard let sessionID = try? r.readData(), sessionID == expectedSessionID,
-              let msgType = try? r.readByte(), msgType == 50, // SSH_MSG_USERAUTH_REQUEST
-              (try? r.readString()) != nil, // username
-              let service = try? r.readString(), service == "ssh-connection",
-              let method = try? r.readString(),
-              let hasSignature = try? r.readByte(), hasSignature == 1,
-              (try? r.readString()) != nil, // public key algorithm name
-              let payloadKeyBlob = try? r.readData(), payloadKeyBlob == expectedKeyBlob else {
-            return false
-        }
-        switch method {
-        case "publickey":
-            return r.remaining == 0
-        case "publickey-hostbound-v00@openssh.com":
-            guard let hostKeyBlob = try? r.readData(), hostKeyBlob == expectedHostKeyBlob, r.remaining == 0 else {
-                return false
+    private struct UserAuthPayload {
+        let sessionID: Data
+        let user: String
+        let hostKey: Data?
+
+        init?(_ data: Data, expectedKeyBlob: Data) {
+            var reader = SSHWireReader(data)
+            guard let sessionID = try? reader.readData(), !sessionID.isEmpty,
+                  (try? reader.readByte()) == 50,
+                  let user = try? reader.readString(), !user.isEmpty,
+                  (try? reader.readString()) == "ssh-connection",
+                  let method = try? reader.readString(),
+                  (try? reader.readByte()) == 1,
+                  (try? reader.readString()) != nil,
+                  (try? reader.readData()) == expectedKeyBlob else { return nil }
+            switch method {
+            case "publickey":
+                hostKey = nil
+            case "publickey-hostbound-v00@openssh.com":
+                guard let key = try? reader.readData(), !key.isEmpty else { return nil }
+                hostKey = key
+            default:
+                return nil
             }
-            return true
-        default:
-            return false
+            guard reader.remaining == 0 else { return nil }
+            self.sessionID = sessionID
+            self.user = user
         }
     }
 
-    private func requestApproval(
-        for key: ManagedSSHKey,
-        caller: AgentCallerInfo,
-        policy: ApprovalPolicy
-    ) async -> SigningApprovalOutcome? {
-        guard let approvalHandler else { return .deny }
-        let req = SigningApprovalRequest(
+    private static func signaturePurpose(_ data: Data) -> SigningPurpose {
+        let magic = Data("SSHSIG".utf8)
+        guard data.starts(with: magic) else { return .other }
+        var reader = SSHWireReader(Data(data.dropFirst(magic.count)))
+        guard let namespace = try? reader.readString(), !namespace.isEmpty,
+              (try? reader.readData()) != nil,
+              let algorithm = try? reader.readString(),
+              let hash = try? reader.readData(),
+              reader.remaining == 0 else { return .other }
+        guard (algorithm == "sha256" && hash.count == 32) || (algorithm == "sha512" && hash.count == 64) else { return .other }
+        return namespace == "git" ? .gitSignature : .fileSignature
+    }
+
+    private struct ApprovalResolution {
+        let decision: SigningDecision
+        var ownsPrompt = false
+        var rememberFor: Duration?
+    }
+
+    private func decideApproval(
+        for key: ManagedSSHKey, caller: AgentCallerInfo, cacheKey: CacheKey?, revision: UUID
+    ) async -> ApprovalResolution {
+        if let cacheKey {
+            let waiterID = UUID()
+            while inflightApprovals[cacheKey] != nil {
+                guard !Task.isCancelled, approvalRevisions[key.id] == revision else { return ApprovalResolution(decision: .deniedPolicyChanged) }
+                let (stream, continuation) = AsyncStream<Void>.makeStream()
+                inflightApprovals[cacheKey]?[waiterID] = continuation
+                var iterator = stream.makeAsyncIterator()
+                _ = await iterator.next()
+                inflightApprovals[cacheKey]?.removeValue(forKey: waiterID)
+            }
+            guard !Task.isCancelled, approvalRevisions[key.id] == revision else { return ApprovalResolution(decision: .deniedPolicyChanged) }
+            if let expiry = approvalCache[cacheKey], expiry > .now { return ApprovalResolution(decision: .approvedCached) }
+            approvalCache.removeValue(forKey: cacheKey)
+            inflightApprovals[cacheKey] = [:]
+        }
+        let ownsPrompt = cacheKey != nil
+        guard !Task.isCancelled, let approvalHandler else {
+            return ApprovalResolution(decision: .deniedByUser, ownsPrompt: ownsPrompt)
+        }
+        let request = SigningApprovalRequest(
             keyID: key.id,
             keyName: key.name,
             keyAlgorithm: key.algorithm.displayName,
             keyFingerprint: key.fingerprintSHA256,
             caller: caller,
-            policy: policy
+            policy: cacheKey == nil ? .alwaysAsk : key.approvalPolicy
         )
-        return await approvalHandler(req)
+        let timeout = approvalTimeout
+        let outcome = await withTaskGroup(of: SigningApprovalOutcome.self) { group in
+            group.addTask { await approvalHandler(request) }
+            group.addTask {
+                do {
+                    try await ContinuousClock().sleep(for: timeout)
+                    return .timedOut
+                } catch {
+                    return .deny
+                }
+            }
+            let first = await group.next() ?? .deny
+            group.cancelAll()
+            return first
+        }
+        guard !Task.isCancelled, approvalRevisions[key.id] == revision else {
+            return ApprovalResolution(decision: .deniedPolicyChanged, ownsPrompt: ownsPrompt)
+        }
+        switch outcome {
+        case .deny:
+            return ApprovalResolution(decision: .deniedByUser, ownsPrompt: ownsPrompt)
+        case .timedOut:
+            return ApprovalResolution(decision: .timedOut, ownsPrompt: ownsPrompt)
+        case .approveOnce:
+            return ApprovalResolution(decision: .approvedOnce, ownsPrompt: ownsPrompt)
+        case .approveForMinutes(let requested):
+            var duration: Duration?
+            if ownsPrompt, case .approveForMinutes(let allowed) = key.approvalPolicy, requested > 0, allowed > 0 {
+                duration = .seconds(Double(min(requested, allowed)) * 60)
+            }
+            return ApprovalResolution(decision: .approvedOnce, ownsPrompt: ownsPrompt, rememberFor: duration)
+        }
     }
 
     private func emitAudit(
@@ -406,11 +454,12 @@ public actor SSHAgentCoordinator {
         decision: SigningDecision
     ) async {
         guard let auditHandler else { return }
+        let targetHost = caller.signingPurpose == .sshLogin && !caller.targetHost.isEmpty ? caller.targetHost : nil
         let detailChain = [
             caller.isForwarded ? "⚠️ 来自 Agent 转发" : nil,
-            caller.intentSummary,
-            caller.targetHost.isEmpty ? nil : caller.targetHost,
-            caller.targetDetail.isEmpty ? nil : caller.targetDetail,
+            caller.signingPurpose == .sshLogin ? caller.intentSummary : caller.signingPurpose.label,
+            targetHost,
+            caller.signingPurpose == .sshLogin && !caller.targetDetail.isEmpty ? caller.targetDetail : nil,
             caller.matchedGitRoute.map { "路由：\($0)" },
             caller.boundHostKeyFingerprint.isEmpty ? nil : "主机密钥 \(caller.boundHostKeyFingerprint)",
             caller.chainDescription,
@@ -425,7 +474,9 @@ public actor SSHAgentCoordinator {
             callerChain: detailChain,
             callerPID: caller.pid,
             decision: decision,
-            targetHost: caller.targetHost.isEmpty ? nil : caller.targetHost
+            targetHost: targetHost,
+            purpose: caller.signingPurpose,
+            verifiedCaller: caller.verifiedIdentity
         )
         await auditHandler(entry)
     }
@@ -696,9 +747,9 @@ public final class SSHAgentServer: @unchecked Sendable {
                 var r = SSHWireReader(payload)
                 if let keyBlob = try? r.readData(),
                    let dataToSign = try? r.readData(),
-                   let flags = try? r.readUInt32(),
+                   let flags = try? r.readUInt32(), r.remaining == 0,
                    case let currentBindings = bindings,
-                   let sigBlob = runBlocking({
+                   let sigBlob = runBlocking(watching: fd, {
                        await coordinator.handleSignRequest(
                            keyBlob: keyBlob,
                            dataToSign: dataToSign,
@@ -742,17 +793,47 @@ public final class SSHAgentServer: @unchecked Sendable {
 
     /// Bridges a client thread into the async coordinator. Blocking on the semaphore is safe only because
     /// callers run on the dedicated client threads created in `acceptIncoming`, never on the cooperative pool.
-    /// The wait is unbounded on purpose: a sign request may sit on a user approval prompt, which is always
-    /// resolved (approve/deny/close, or deny-on-lock).
-    private static func runBlocking<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> T {
+    private static func runBlocking<T: Sendable>(
+        watching fd: Int32? = nil, _ operation: @escaping @Sendable () async -> T
+    ) -> T {
+        let peerEvents = fd.map { watchPeer($0) } ?? -1
         let box = BlockingResultBox<T>()
         let done = DispatchSemaphore(value: 0)
-        Task {
+        let task = Task {
             box.set(await operation())
             done.signal()
         }
+        if peerEvents >= 0 {
+            defer { close(peerEvents) }
+            while done.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
+                var event = kevent()
+                var now = timespec()
+                let count = kevent(peerEvents, nil, 0, &event, 1, &now)
+                if (count == 1 && event.flags & UInt16(EV_EOF | EV_ERROR) != 0) || (count < 0 && errno != EINTR) {
+                    task.cancel()
+                    done.wait()
+                    break
+                }
+            }
+            return box.take()
+        }
         done.wait()
         return box.take()
+    }
+
+    /// Watch EOF without consuming a subsequent request from the connection's protocol stream.
+    private static func watchPeer(_ fd: Int32) -> Int32 {
+        let events = kqueue()
+        guard events >= 0 else { return -1 }
+        var change = kevent(
+            ident: UInt(fd), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD | EV_CLEAR),
+            fflags: 0, data: 0, udata: nil
+        )
+        guard kevent(events, &change, 1, nil, 0, nil) == 0 else {
+            close(events)
+            return -1
+        }
+        return events
     }
 
     private static func readExact(fd: Int32, count: Int) -> Data? {

@@ -3,6 +3,7 @@ import KeySentryAgent
 import KeySentryAudit
 import KeySentryCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Zero-Plaintext Migration Wizard
 
@@ -564,6 +565,7 @@ struct SigningAuditLogView: View {
     @State private var searchText = ""
     @State private var filter = OutcomeFilter.all
     @State private var expandedIDs: Set<UUID> = []
+    @State private var exportError: String?
     @FocusState private var focusedFilter: OutcomeFilter?
 
     private enum OutcomeFilter: String, CaseIterable, Identifiable {
@@ -615,6 +617,8 @@ struct SigningAuditLogView: View {
                 entry.callerChain,
                 entry.callerPath,
                 entry.callerProcess,
+                entry.purpose?.label ?? "",
+                entry.verifiedCaller?.label ?? "",
                 entry.resolvedTargetHost ?? "",
                 String(entry.callerPID),
             ].contains { $0.localizedCaseInsensitiveContains(query) }
@@ -672,6 +676,13 @@ struct SigningAuditLogView: View {
 
         VStack(spacing: 0) {
             WorkspacePageHeader(title: "签名记录", subtitle: headerSubtitle) {
+                Menu {
+                    Button("CSV…") { export(entries, as: .csv) }
+                    Button("JSON…") { export(entries, as: .json) }
+                } label: {
+                    Label("导出筛选结果", systemImage: "square.and.arrow.up")
+                }
+                .disabled(entries.isEmpty)
                 if !visibleExpanded.isEmpty {
                     Button {
                         withAnimation(.snappy(duration: 0.2)) {
@@ -750,6 +761,25 @@ struct SigningAuditLogView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .padding(.bottom, WorkspaceMetrics.pageBottomInset)
+        }
+        .alert("无法导出签名记录", isPresented: Binding(
+            get: { exportError != nil }, set: { if !$0 { exportError = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(exportError ?? "")
+        }
+    }
+
+    private func export(_ entries: [SigningAuditEntry], as format: SigningAuditExport) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [format == .csv ? .commaSeparatedText : .json]
+        panel.nameFieldStringValue = "KeySentry-签名记录.\(format.rawValue)"
+        guard panel.runModal() == .OK, let url = panel.url, appState.isUnlocked else { return }
+        do {
+            try appState.exportSigningAudit(entries, as: format, to: url)
+        } catch {
+            exportError = error.localizedDescription
         }
     }
 
@@ -835,6 +865,10 @@ private struct AuditLogEntryRow: View {
 
     private var detail: SigningAuditDetail { entry.parsedDetail }
 
+    private var actionTitle: String {
+        detail.actionKind.shortTitle
+    }
+
     private var statusColor: Color {
         entry.decision.wasAllowed ? .ksSuccess : .ksDanger
     }
@@ -883,7 +917,7 @@ private struct AuditLogEntryRow: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(detail.actionKind.shortTitle)
+                            Text(actionTitle)
                                 .font(.ksBody.weight(.semibold))
                                 .foregroundStyle(Color.ksInk)
                                 .fixedSize()
@@ -957,7 +991,7 @@ private struct AuditLogEntryRow: View {
             .buttonStyle(.plain)
             .background(rowBackground)
             .onHover { isHovered = $0 }
-            .accessibilityLabel("\(detail.actionKind.shortTitle)，\(detail.primaryTarget ?? "")，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(fullTimestampText)")
+            .accessibilityLabel("\(actionTitle)，\(detail.primaryTarget ?? "")，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(fullTimestampText)")
             .accessibilityHint(isExpanded ? "点击收起详细信息" : "点击展开详细信息")
 
             if isExpanded {
@@ -999,6 +1033,13 @@ private struct AuditLogEntryRow: View {
                     Text(fullTimestampText)
                         .font(.ksDetail.monospacedDigit())
                         .foregroundStyle(Color.ksMuted)
+                }
+            }
+
+            if let purpose = entry.purpose {
+                AuditDetailField(label: "签名用途") { Text(purpose.label).font(.ksBody) }
+                AuditDetailField(label: "调用方代码签名") {
+                    Text(entry.verifiedCaller?.label ?? "身份未验证").font(.ksDetail)
                 }
             }
 
@@ -1248,7 +1289,7 @@ extension SigningDecision {
     var wasAllowed: Bool {
         switch self {
         case .approvedOnce, .approvedCached, .approvedAuto: true
-        case .deniedByUser, .deniedLocked, .deniedSessionBinding, .failed: false
+        case .deniedByUser, .timedOut, .clientDisconnected, .deniedPolicyChanged, .deniedLocked, .deniedSessionBinding, .failed: false
         }
     }
 }
@@ -1810,6 +1851,12 @@ struct SigningApprovalModal: View {
 
     private var heading: (title: String, detail: String, icon: String) {
         if caller.isForwarded { return ("转发的 SSH 签名请求", "请求来自远端服务器", "exclamationmark.shield") }
+        switch caller.signingPurpose {
+        case .gitSignature: return (caller.signingPurpose.label, "Git · SSH 签名", "signature")
+        case .fileSignature: return (caller.signingPurpose.label, "SSH · 文件签名", "doc.badge.checkmark")
+        case .other: return (caller.signingPurpose.label, "使用下方密钥签名", "key")
+        case .sshLogin: break
+        }
         switch caller.requestKind {
         case .gitPush: return ("推送代码", "Git · git push", "arrow.up.right")
         case .gitFetch: return ("读取 Git 仓库", "Git · clone / pull / fetch", "arrow.down.left")
@@ -1818,7 +1865,7 @@ struct SigningApprovalModal: View {
         case .login: return ("登录 SSH 主机", "服务器登录", "server.rack")
         case .remoteCommand: return ("执行远端命令", "SSH · 服务器", "terminal")
         case .transfer: return ("传输文件", "SSH · SCP / SFTP / rsync", "arrow.left.arrow.right")
-        case .unknown: return ("SSH 签名请求", caller.intentSummary, "hand.raised")
+        case .unknown: return ("登录 SSH 主机", "SSH 公钥认证", "server.rack")
         }
     }
 
@@ -1892,12 +1939,20 @@ struct SigningApprovalModal: View {
 
     private var requestSummary: some View {
         VStack(alignment: .leading, spacing: 10) {
-            summaryField(caller.isForwarded ? "本机转发进程" : "来自", value: caller.sourceApplication ?? caller.processName)
+            summaryField("签名用途", value: caller.signingPurpose.label)
+            summaryField(caller.isForwarded ? "本机转发进程" : "调用进程", value: caller.processName)
+            if let identity = caller.verifiedIdentity {
+                summaryField("已验证代码签名", value: identity.label)
+            } else {
+                Label("调用方身份未验证 · 仅可批准本次", systemImage: "exclamationmark.shield")
+                    .font(.ksDetail.weight(.medium))
+                    .foregroundStyle(Color.ksWarning)
+            }
             if appState.queuedApprovalCount > 1 {
                 Text("另有 \(appState.queuedApprovalCount - 1) 个请求等待审批")
                     .font(.ksDetail).foregroundStyle(Color.ksMuted)
             }
-            switch caller.requestKind {
+            switch caller.signingPurpose == .sshLogin ? caller.requestKind : .unknown {
             case .gitPush, .gitFetch, .gitTest, .git:
                 if !caller.targetDetail.isEmpty {
                     let repo = caller.targetDetail.hasPrefix("仓库：") ? String(caller.targetDetail.dropFirst(3)) : caller.targetDetail
@@ -1920,7 +1975,7 @@ struct SigningApprovalModal: View {
                     summaryField("SSH 目标", value: caller.targetHost, note: "来自命令行")
                 }
             case .unknown:
-                if !caller.targetHost.isEmpty {
+                if caller.signingPurpose == .sshLogin, !caller.targetHost.isEmpty {
                     summaryField("SSH 目标", value: caller.targetHost, note: "来自命令行")
                 }
             }
@@ -1966,6 +2021,9 @@ struct SigningApprovalModal: View {
                 summaryField("操作详情", value: caller.targetDetail, limit: nil)
             }
             summaryField("发起进程链", value: caller.chainDescription, limit: nil)
+            if let source = caller.sourceApplication {
+                summaryField("来源应用线索", value: source, note: "来自进程链", limit: nil)
+            }
             if !caller.commandLine.isEmpty {
                 summaryField("完整命令", value: caller.commandLine, limit: nil)
             }
