@@ -382,7 +382,8 @@ final class KeySentryKitTests: XCTestCase {
         try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
 
         let mainConfig = sshDir.appendingPathComponent("config")
-        try Data("Host custom-manual\n    HostName 1.2.3.4\n".utf8).write(to: mainConfig)
+        let original = Data("Host custom-manual\n    HostName 1.2.3.4\n".utf8)
+        try original.write(to: mainConfig)
 
         let ed = try OpenSSHKeyCodec.generateEd25519(comment: "rn-key")
         let key = ManagedSSHKey(
@@ -403,10 +404,13 @@ final class KeySentryKitTests: XCTestCase {
             agentSocketURL: sockURL
         )
 
+        XCTAssertFalse(SSHConfigManager.isTakeoverEnabled(sshDirectory: sshDir))
+        XCTAssertTrue(SSHConfigManager.managedConfigStatus(sshDirectory: sshDir).available)
+        XCTAssertEqual(try Data(contentsOf: mainConfig), original)
+        let include = SSHConfigManager.managedIncludeDirective(sshDirectory: sshDir)
+        let userInstalled = Data((include + "\n").utf8) + original
+        try userInstalled.write(to: mainConfig)
         XCTAssertTrue(SSHConfigManager.isTakeoverEnabled(sshDirectory: sshDir))
-        let updatedMain = try String(contentsOf: mainConfig, encoding: .utf8)
-        XCTAssertTrue(updatedMain.contains("Include "))
-        XCTAssertTrue(updatedMain.contains("Host custom-manual"))
 
         let managedConf = try String(contentsOf: sshDir.appendingPathComponent("config.d/keysentry.conf"), encoding: .utf8)
         XCTAssertTrue(managedConf.contains("IdentityAgent "))
@@ -420,12 +424,10 @@ final class KeySentryKitTests: XCTestCase {
         let pubText = try String(contentsOf: pubFiles[0], encoding: .utf8)
         XCTAssertFalse(pubText.contains("PRIVATE KEY"))
 
-        // Clean disable restores original manual config
+        // Disabling removes only the managed file. The user owns the Include.
         try SSHConfigManager.disableTakeover(sshDirectory: sshDir)
         XCTAssertFalse(SSHConfigManager.isTakeoverEnabled(sshDirectory: sshDir))
-        let reverted = try String(contentsOf: mainConfig, encoding: .utf8)
-        XCTAssertTrue(reverted.contains("Host custom-manual"))
-        XCTAssertFalse(reverted.contains("keysentry.conf"))
+        XCTAssertEqual(try Data(contentsOf: mainConfig), userInstalled)
     }
 
     // MARK: - 6. Hardening Regressions
@@ -638,7 +640,8 @@ final class KeySentryKitTests: XCTestCase {
         try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: dotfiles, withIntermediateDirectories: true)
         let realConfig = dotfiles.appendingPathComponent("ssh_config")
-        try Data("Host nouser\n    HostName 1.2.3.4\n".utf8).write(to: realConfig)
+        let original = Data("Host nouser\n    HostName 1.2.3.4\n".utf8)
+        try original.write(to: realConfig)
         let linkURL = sshDir.appendingPathComponent("config")
         try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: realConfig)
 
@@ -648,11 +651,11 @@ final class KeySentryKitTests: XCTestCase {
         let args = (sshDirectory: sshDir, pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: dir.appendingPathComponent("a.sock"))
         try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: args.sshDirectory, pubDirectory: args.pubDirectory, agentSocketURL: args.agentSocketURL)
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: linkURL.path), realConfig.path, "symlink replaced by a regular file")
-        XCTAssertTrue(try String(contentsOf: realConfig, encoding: .utf8).contains("keysentry.conf"))
+        XCTAssertEqual(try Data(contentsOf: realConfig), original)
 
         try SSHConfigManager.disableTakeover(sshDirectory: sshDir)
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: linkURL.path), realConfig.path)
-        XCTAssertFalse(try String(contentsOf: realConfig, encoding: .utf8).contains("keysentry.conf"))
+        XCTAssertEqual(try Data(contentsOf: realConfig), original)
     }
 
     // MARK: - Native (zero-temp-file) private key formats, cross-checked against real ssh-keygen / openssl
@@ -850,11 +853,11 @@ final class KeySentryKitTests: XCTestCase {
             return try String(contentsOf: confURL, encoding: .utf8)
         }
         let byDefault = try sync(nil)
-        XCTAssertFalse(byDefault.contains("Host *"), "global takeover must be opt-in")
+        XCTAssertFalse(byDefault.contains("Match final"), "global takeover must be opt-in")
         XCTAssertTrue(byDefault.contains("Host rn"))
         XCTAssertTrue(byDefault.contains("IdentityAgent "), "managed hosts still use the KeySentry agent")
-        XCTAssertTrue(try sync(true).contains("Host *"))
-        XCTAssertFalse(try sync(false).contains("Host *"))
+        XCTAssertTrue(try sync(true).contains("Match final"))
+        XCTAssertFalse(try sync(false).contains("Match final"))
     }
 
     func testScopedTakeoverMatchesAliasAndAddressInOpenSSH() throws {
@@ -875,6 +878,8 @@ final class KeySentryKitTests: XCTestCase {
         ]
         try SSHConfigManager.syncManagedConfig(keys: [key], hosts: [managed] + shared, sshDirectory: sshDir,
                                               pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: socket)
+        let original = try Data(contentsOf: main)
+        try (Data((SSHConfigManager.managedIncludeDirective(sshDirectory: sshDir) + "\n").utf8) + original).write(to: main)
         func effectiveOptions(for host: String) throws -> String {
             let result = try ProcessRunner.run("/usr/bin/ssh", arguments: ["-G", "-F", main.path, "--", host], timeout: 5)
             XCTAssertEqual(result.exitCode, 0, result.stderr)
@@ -1211,11 +1216,13 @@ final class KeySentryKitTests: XCTestCase {
         let configD = dir.appendingPathComponent("config.d")
         let managed = configD.appendingPathComponent("keysentry.conf")
         let socket = dir.appendingPathComponent("a.sock")
-        try FileManager.default.createDirectory(at: configD, withIntermediateDirectories: true)
-        try Data("Host target\n IdentityAgent \(socket.path)\n IdentityFile ~/.ssh/key.pub\n".utf8).write(to: managed)
+        try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: dir, pubDirectory: dir.appendingPathComponent("pub"))
+        let header = try XCTUnwrap(String(contentsOf: managed, encoding: .utf8).split(whereSeparator: \.isNewline).first)
+        try Data("\(header)\nHost target\n IdentityAgent \(socket.path)\n IdentityFile ~/.ssh/key.pub\n".utf8).write(to: managed)
         try Data("Include config.d/keysentry.conf\nHost *\n IdentityAgent none\n".utf8).write(to: config)
         let target = try SSHConfigManager.agentConfiguration(for: "target", configURL: config, systemConfig: nil, socketURL: socket)
         XCTAssertEqual(target.selection, .keySentry)
+        XCTAssertTrue(target.managedConfigExists)
         XCTAssertTrue(target.includesManagedConfig)
         XCTAssertTrue(target.identityFiles.first?.hasSuffix("/.ssh/key.pub") ?? false)
         let other = try SSHConfigManager.agentConfiguration(for: "other", configURL: config, systemConfig: nil, socketURL: socket)
@@ -1224,7 +1231,103 @@ final class KeySentryKitTests: XCTestCase {
         try Data("Match exec false\n IdentityAgent /tmp/other.sock\nHost *\n IdentityAgent SSH_AUTH_SOCK\n".utf8).write(to: config)
         let dynamic = try SSHConfigManager.agentConfiguration(for: "target", configURL: config, systemConfig: nil, socketURL: socket)
         XCTAssertEqual(dynamic.selection, .dynamic)
+        XCTAssertTrue(dynamic.managedConfigExists)
         XCTAssertFalse(dynamic.includesManagedConfig)
+
+        try Data("\(header)\n".utf8).write(to: managed)
+        try Data("Include config.d/keysentry.conf\n".utf8).write(to: config)
+        let empty = try SSHConfigManager.agentConfiguration(for: "target", configURL: config, systemConfig: nil, socketURL: socket)
+        XCTAssertTrue(empty.managedConfigExists)
+        XCTAssertTrue(empty.includesManagedConfig)
+        try FileManager.default.removeItem(at: managed)
+        let missing = try SSHConfigManager.agentConfiguration(for: "target", configURL: config, systemConfig: nil, socketURL: socket)
+        XCTAssertFalse(missing.managedConfigExists)
+        XCTAssertFalse(missing.includesManagedConfig)
+    }
+
+    @MainActor
+    func testIdleLockReschedulesAndCancels() async throws {
+        let idleLock = VaultIdleLock()
+        var locks = [String]()
+        idleLock.schedule(after: .milliseconds(30)) { locks.append("stale") }
+        idleLock.schedule(after: .milliseconds(50)) { locks.append("cancelled") }
+        idleLock.cancel()
+        idleLock.schedule(after: .milliseconds(10)) { locks.append("active") }
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertEqual(locks, ["active"])
+        idleLock.schedule(after: nil) { locks.append("disabled") }
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(locks, ["active"])
+    }
+
+    func testAuditHostDraftUsesLoginEndpointAndRejectsOtherResults() throws {
+        let key = try approvalTestKey(policy: .alwaysAsk)
+        var payload = VaultPayload(keys: [key])
+        var entry = SigningAuditEntry(
+            keyID: key.id, keyName: key.name, keyFingerprint: key.fingerprintSHA256, callerProcess: "ssh",
+            callerPath: "", callerChain: "连接服务器 · git@[2001:db8::42]:2222 · ssh",
+            callerPID: 1, decision: .approvedOnce, targetHost: "git@[2001:db8::42]:2222", purpose: .sshLogin
+        )
+        let draft = try XCTUnwrap(payload.hostDraft(from: entry, defaultUser: "fixture"))
+        XCTAssertEqual(draft.originalHost, "2001:db8::42")
+        XCTAssertTrue(draft.hostName.isEmpty)
+        XCTAssertEqual(draft.user, "git")
+        XCTAssertEqual(draft.port, 2222)
+        XCTAssertEqual(draft.keyID, key.id)
+        payload.hosts = [ManagedHost(alias: draft.alias, hostName: draft.originalHost, user: draft.user, port: 2222, keyID: draft.keyID)]
+        XCTAssertNil(payload.hostDraft(from: entry, defaultUser: "fixture"))
+        payload.hosts = []
+        entry.targetHost = "git@example.invalid"
+        XCTAssertNil(try XCTUnwrap(payload.hostDraft(from: entry, defaultUser: "fixture")).port)
+        entry.decision = .deniedByUser
+        XCTAssertNil(payload.hostDraft(from: entry, defaultUser: "fixture"))
+        entry.decision = .approvedOnce
+        entry.callerChain = "⚠️ 来自 Agent 转发 · \(entry.callerChain)"
+        XCTAssertNil(payload.hostDraft(from: entry, defaultUser: "fixture"))
+        entry.callerChain = "ssh"
+        entry.targetHost = "ssh://git@[2001:db8::42]:65536"
+        XCTAssertNil(payload.hostDraft(from: entry, defaultUser: "fixture"))
+        entry.targetHost = "git@example.invalid"
+        entry.purpose = .gitSignature
+        XCTAssertNil(payload.hostDraft(from: entry, defaultUser: "fixture"))
+    }
+
+    func testAgentReordersVerifiedHistoryWithinItsScope() async throws {
+        let first = try approvalTestKey(policy: .alwaysAsk)
+        let preferred = try approvalTestKey(policy: .alwaysAsk)
+        let serverKeys = try OpenSSHKeyCodec.generateEd25519()
+        let sid = Data("selection-test".utf8)
+        let binding = SessionBinding(hostKeyBlob: serverKeys.publicKeyBlob, sessionID: sid, isForwarding: false)
+        var payload = VaultPayload(keys: [first, preferred])
+        let identity = VerifiedSSHIdentity(host: "SERVER.example", user: "alice", port: 2222,
+                                           hostKeyFingerprint: binding.hostKeyFingerprint, keyID: preferred.id)
+        payload.rememberVerifiedSSHIdentity(identity)
+        payload.rememberVerifiedSSHIdentity(identity)
+        let decoded = try JSONDecoder().decode(VaultPayload.self, from: JSONEncoder().encode(payload))
+        XCTAssertEqual(decoded.verifiedSSHIdentities, [identity])
+        let coordinator = SSHAgentCoordinator()
+        await coordinator.updateKeys(decoded.keys, unlocked: true, verifiedSSHIdentities: decoded.verifiedSSHIdentities)
+        let caller = ProcessInspector.inspect(argv: ["ssh", "-p", "2222", "-l", "alice", "server.example"], parentChain: ["ssh"])
+        let expected = [first.publicKeyBlob, preferred.publicKeyBlob]
+        let ordered = await coordinator.advertisedIdentities(for: caller, bindings: [binding]).map(\.blob)
+        XCTAssertEqual(ordered, Array(expected.reversed()))
+
+        let wrongServer = SessionBinding(hostKeyBlob: first.publicKeyBlob, sessionID: sid, isForwarding: false)
+        let jump = SessionBinding(hostKeyBlob: first.publicKeyBlob, sessionID: sid, isForwarding: true)
+        let wrongAccount = ProcessInspector.inspect(argv: ["ssh", "-p2222", "bob@server.example"], parentChain: ["ssh"])
+        let explicit = ProcessInspector.inspect(argv: ["ssh", "-i", "test.pub", "-p2222", "alice@server.example"], parentChain: ["ssh"])
+        for (client, evidence) in [(caller, []), (caller, [wrongServer]), (caller, [jump, binding]), (wrongAccount, [binding]), (explicit, [binding])] {
+            let actual = await coordinator.advertisedIdentities(for: client, bindings: evidence).map(\.blob)
+            XCTAssertEqual(actual, expected)
+        }
+        let host = ManagedHost(alias: "alias", hostName: "server.example", user: "alice", port: 2222, keyID: first.id)
+        await coordinator.updateKeys(decoded.keys, unlocked: true, hosts: [host], verifiedSSHIdentities: decoded.verifiedSSHIdentities)
+        let bound = await coordinator.advertisedIdentities(for: caller, bindings: [binding]).map(\.blob)
+        XCTAssertEqual(bound, expected)
+        let route = GitIdentityRoute(host: "server.example", pathPrefix: "", keyID: first.id)
+        await coordinator.updateKeys(decoded.keys, unlocked: true, gitRoutes: [route], verifiedSSHIdentities: decoded.verifiedSSHIdentities)
+        let routed = await coordinator.advertisedIdentities(for: caller, bindings: [binding]).map(\.blob)
+        XCTAssertEqual(routed, [first.publicKeyBlob])
     }
 
     private func approvalTestKey(policy: ApprovalPolicy) throws -> ManagedSSHKey {
@@ -1329,8 +1432,13 @@ final class KeySentryKitTests: XCTestCase {
         }
 
         // 1. Direct login: the prompt carries the sshd host key proven via session-bind.
-        let direct = try await run(commonOptions + ["-o", "IdentityAgent=\(sockURL.path)", "--", "127.0.0.1", "echo", "HOP1_OK"])
+        let direct = try await run(commonOptions + ["-v", "-o", "IdentityAgent=\(sockURL.path)", "--", "127.0.0.1", "echo", "HOP1_OK"])
         XCTAssertTrue(direct.stdout.contains("HOP1_OK"), direct.stderr)
+        let verification = RemoteSSHTools.evaluateConnectivityOutput(
+            target: "127.0.0.1", keyName: "E2E", matchedKeyID: UUID(), exitCode: direct.exitCode,
+            stdout: direct.stdout, stderr: "", rawVerboseStderr: direct.stderr, isGitService: false
+        )
+        XCTAssertEqual(verification.verifiedHostKeyFingerprint, hostFingerprint)
         XCTAssertEqual(prompts.count, 1)
         XCTAssertEqual(prompts.last?.caller.boundHostKeyFingerprint, hostFingerprint)
         XCTAssertFalse(prompts.last?.caller.isForwarded ?? true)
@@ -1610,6 +1718,13 @@ final class KeySentryKitTests: XCTestCase {
         } catch {}
         XCTAssertEqual(try Data(contentsOf: url), ed.normalizedOpenSSHPEM)
         _ = try await store.update { $0.keys = [key] }
+        do {
+            try await store.removeMigratedFile(at: url, snapshot: current, fingerprint: key.fingerprintSHA256) {
+                throw VaultError.ioFailed("配置已变化")
+            }
+            XCTFail("a failed configuration check must preserve the original key")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: url), ed.normalizedOpenSSHPEM)
         let link = dir.appendingPathComponent("id_link")
         try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: url.lastPathComponent)
         try await store.removeMigratedFile(at: link, snapshot: KeyFileSnapshot.read(at: link).snapshot, fingerprint: key.fingerprintSHA256)
@@ -1633,19 +1748,167 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("config.d").path))
     }
 
-    func testDisableRemovesOnlyExactIncludeArguments() throws {
+    func testTakeoverPreservesForeignSnippetsAndSymlinks() throws {
         let dir = try makeTempDir("config tokens")
         let config = dir.appendingPathComponent("config")
         let managed = dir.appendingPathComponent("config.d/keysentry.conf")
+        let pub = dir.appendingPathComponent("pub")
         try FileManager.default.createDirectory(at: managed.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data().write(to: managed)
-        let preserved = "# \(managed.path)\r\nInclude \"\(managed.path).backup\"\r\n"
-        let mixed = "Include=one.conf \"\(managed.path)\" 'two files' # keep\r\n"
-        try Data((preserved + mixed + "Host last").utf8).write(to: config)
-        XCTAssertTrue(SSHConfigManager.isTakeoverEnabled(sshDirectory: dir))
+        let manual = Data("# personal config\r\nInclude config.d/*\r\n".utf8)
+        try manual.write(to: config)
+        let foreign = Data("Host local\n    HostName local.invalid\n".utf8)
+        try foreign.write(to: managed)
+        XCTAssertFalse(SSHConfigManager.isTakeoverEnabled(sshDirectory: dir))
+        let diagnostic = try SSHConfigManager.agentConfiguration(for: "local", configURL: config, systemConfig: nil)
+        XCTAssertEqual(diagnostic.managedFile, .foreign)
+        XCTAssertFalse(diagnostic.includesManagedConfig)
+        XCTAssertThrowsError(try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: dir, pubDirectory: pub))
+        XCTAssertThrowsError(try SSHConfigManager.disableTakeover(sshDirectory: dir))
+        XCTAssertEqual(try Data(contentsOf: managed), foreign)
+        XCTAssertEqual(try Data(contentsOf: config), manual)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pub.path))
+
+        let source = dir.appendingPathComponent("dotfile")
+        try FileManager.default.moveItem(at: managed, to: source)
+        try FileManager.default.createSymbolicLink(at: managed, withDestinationURL: source)
+        XCTAssertThrowsError(try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: dir, pubDirectory: pub))
+        XCTAssertThrowsError(try SSHConfigManager.disableTakeover(sshDirectory: dir))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: managed.path), source.path)
+        XCTAssertEqual(try Data(contentsOf: source), foreign)
+
+        let realDirectory = dir.appendingPathComponent("dotfiles")
+        try FileManager.default.moveItem(at: managed.deletingLastPathComponent(), to: realDirectory)
+        try FileManager.default.createSymbolicLink(at: managed.deletingLastPathComponent(), withDestinationURL: realDirectory)
+        XCTAssertThrowsError(try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: dir, pubDirectory: pub))
+        XCTAssertThrowsError(try SSHConfigManager.disableTakeover(sshDirectory: dir))
+        XCTAssertEqual(try Data(contentsOf: config), manual)
+    }
+
+    func testManagedSnippetDefersToExistingHostSettings() throws {
+        let dir = try makeTempDir("config-priority")
+        let main = dir.appendingPathComponent("config")
+        let owned = dir.appendingPathComponent("config.d/keysentry.conf")
+        let original = """
+        Include config.d/keysentry.conf
+        Host production
+            HostName prod.real.invalid
+            User ops
+            Port 2201
+            IdentityAgent /tmp/existing-agent.sock
+            IdentityFile ~/.ssh/existing.pub
+        """
+        try Data(original.utf8).write(to: main)
+        let key = try approvalTestKey(policy: .alwaysAsk)
+        let duplicate = ManagedHost(alias: "production", hostName: "other.invalid", user: "root", port: 2222, keyID: key.id)
+        try SSHConfigManager.syncManagedConfig(keys: [key], hosts: [duplicate], sshDirectory: dir,
+                                               pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: dir.appendingPathComponent("agent.sock"))
+        let snippet = try String(contentsOf: owned, encoding: .utf8)
+        let productionBlock = try XCTUnwrap(snippet.components(separatedBy: "Host production\n").last)
+            .components(separatedBy: "\nHost ").first ?? ""
+        for value in ["other.invalid", "User root", "Port 2222", "agent.sock", key.id.uuidString] {
+            XCTAssertFalse(productionBlock.contains(value))
+        }
+        XCTAssertEqual(try String(contentsOf: main, encoding: .utf8), original)
+        let settings = try SSHConfigManager.agentConfiguration(for: "production", configURL: main, systemConfig: nil)
+        XCTAssertTrue(settings.includesManagedConfig)
+        XCTAssertEqual(settings.selection, .other("/tmp/existing-agent.sock"))
+    }
+
+    func testConnectivityChecksUseReadOnlyHostTrust() {
+        let options = Set(RemoteSSHTools.readOnlyHostTrustOptions)
+        XCTAssertTrue(options.contains("StrictHostKeyChecking=yes"))
+        XCTAssertTrue(options.contains("UpdateHostKeys=no"))
+        XCTAssertTrue(options.contains("CheckHostIP=no"))
+        XCTAssertFalse(options.contains("StrictHostKeyChecking=accept-new"))
+    }
+
+    func testWildcardIncludeNeedsConfirmationBeforeCreatingSnippet() throws {
+        let dir = try makeTempDir("wildcard-activation")
+        let config = dir.appendingPathComponent("config")
+        let pub = dir.appendingPathComponent("pub")
+        let original = Data("Include config.d/*.conf\n".utf8)
+        try original.write(to: config)
+        XCTAssertTrue(try SSHConfigManager.hasWildcardManagedInclude(sshDirectory: dir))
+        XCTAssertThrowsError(try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: dir, pubDirectory: pub))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pub.path))
+        XCTAssertFalse(SSHConfigManager.managedConfigStatus(sshDirectory: dir).available)
+        try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: dir, pubDirectory: pub, allowWildcardActivation: true)
+        XCTAssertTrue(SSHConfigManager.managedConfigStatus(sshDirectory: dir).included)
+        XCTAssertEqual(try Data(contentsOf: config), original)
+
         try SSHConfigManager.disableTakeover(sshDirectory: dir)
-        XCTAssertEqual(try String(contentsOf: config, encoding: .utf8), preserved + "Include=one.conf  'two files' # keep\r\nHost last")
-        try SSHConfigManager.disableTakeover(sshDirectory: dir)
+        try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("alias"),
+                                                   withDestinationURL: dir.appendingPathComponent("config.d"))
+        let indirect = Data("Include alias/*.conf\n".utf8)
+        try indirect.write(to: config)
+        XCTAssertTrue(try SSHConfigManager.hasWildcardManagedInclude(sshDirectory: dir))
+        XCTAssertThrowsError(try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: dir, pubDirectory: pub))
+        XCTAssertEqual(try Data(contentsOf: config), indirect)
+    }
+
+    func testGitRouteIsSuppressedWhenControlSocketCanBeReused() throws {
+        let dir = try makeTempDir("git-control")
+        let config = dir.appendingPathComponent("config")
+        let socket = dir.appendingPathComponent("agent.sock")
+        let original = Data("""
+        Include config.d/keysentry.conf
+        Host git.example.invalid
+            ControlMaster no
+            ControlPath ~/.ssh/control-%C
+        """.utf8)
+        try original.write(to: config)
+        let key = try approvalTestKey(policy: .alwaysAsk)
+        let route = GitIdentityRoute(host: "git.example.invalid", pathPrefix: "team", keyID: key.id)
+        try SSHConfigManager.syncManagedConfig(keys: [key], hosts: [], gitRoutes: [route], sshDirectory: dir,
+                                               pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: socket,
+                                               enableGlobalIdentityAgent: true)
+        XCTAssertEqual(try SSHConfigManager.gitRoutingConflicts(hosts: ["git.example.invalid"], configURL: config), ["git.example.invalid"])
+        let managed = try String(contentsOf: dir.appendingPathComponent("config.d/keysentry.conf"), encoding: .utf8)
+        XCTAssertTrue(managed.contains("路由暂停"))
+        XCTAssertFalse(managed.contains("IdentityFile none"))
+        XCTAssertTrue(managed.contains("Match final originalhost *,!git.example.invalid"))
+        XCTAssertEqual(try Data(contentsOf: config), original)
+    }
+
+    func testMigrationVerificationRejectsChangedOrReferencedConfig() throws {
+        let dir = try makeTempDir("migration-proof")
+        let config = dir.appendingPathComponent("config")
+        let included = dir.appendingPathComponent("included.conf")
+        let originalKey = dir.appendingPathComponent("id_ed25519")
+        try Data("Include included.conf\n".utf8).write(to: config)
+        try Data("Host example.invalid\n  IdentityAgent ~/.keysentry/agent.sock\n".utf8).write(to: included)
+        let proof = try SSHConfigManager.migrationConfigurationFingerprint(from: config, systemConfig: nil)
+        XCTAssertEqual(try SSHConfigManager.migrationConfigurationFingerprint(from: config, systemConfig: nil, preserving: originalKey), proof)
+        try Data("Host example.invalid\n  IdentityFile \(originalKey.path)\n".utf8).write(to: included)
+        XCTAssertNotEqual(try SSHConfigManager.migrationConfigurationFingerprint(from: config, systemConfig: nil), proof)
+        XCTAssertThrowsError(try SSHConfigManager.migrationConfigurationFingerprint(from: config, systemConfig: nil, preserving: originalKey))
+
+        let agentLine = "debug1: Server accepts key: test ED25519 SHA256:fixture explicit agent\n"
+        let success = "Authenticated to example.invalid using \"publickey\"."
+        XCTAssertEqual(RemoteSSHTools.authenticatedAgentKeyFingerprint(from: agentLine + success), "SHA256:fixture")
+        XCTAssertNil(RemoteSSHTools.authenticatedAgentKeyFingerprint(from: agentLine.replacingOccurrences(of: " agent", with: "") + success))
+        XCTAssertNil(RemoteSSHTools.authenticatedAgentKeyFingerprint(from: agentLine + "sign_and_send_pubkey: signing failed\n" + success))
+    }
+
+    func testIsolatedProbeReadsCustomHostTrustWithoutCopyingCommands() throws {
+        let dir = try makeTempDir("custom-trust")
+        let config = dir.appendingPathComponent("config")
+        try Data("""
+        Host primary
+            HostName example.invalid
+            HostKeyAlias recorded-name
+            UserKnownHostsFile "~/trust records/%n" ~/.ssh/other
+            ProxyCommand false
+        """.utf8).write(to: config)
+        let arguments = try SSHConfigManager.hostTrustArguments(for: "primary", configURL: config, systemConfig: nil)
+        XCTAssertEqual(arguments, [
+            "-o", "userknownhostsfile=\"~/trust records/primary\" \"~/.ssh/other\"",
+            "-o", "hostkeyalias=\"recorded-name\"",
+        ])
+        XCTAssertNotNil(RemoteSSHTools.preAuthenticationFailure(in: "Host key verification failed."))
+        XCTAssertNil(RemoteSSHTools.preAuthenticationFailure(in: "Permission denied (publickey)."))
+        try Data("Match exec false\n    UserKnownHostsFile ~/.ssh/dynamic\n".utf8).write(to: config)
+        XCTAssertThrowsError(try SSHConfigManager.hostTrustArguments(for: "primary", configURL: config, systemConfig: nil))
     }
 
     func testScanSkipsOversizedKeyFilesBeforeParsing() throws {
@@ -1746,8 +2009,6 @@ final class KeySentryKitTests: XCTestCase {
 
         // 1. Commented-out Include must NOT count as takeover enabled.
         let managedPath = sshDir.appendingPathComponent("config.d/keysentry.conf").path
-        try FileManager.default.createDirectory(at: sshDir.appendingPathComponent("config.d"), withIntermediateDirectories: true)
-        try Data("# managed\n".utf8).write(to: URL(fileURLWithPath: managedPath))
         let configURL = sshDir.appendingPathComponent("config")
         try Data("# Include \(managedPath)\n\nHost app\n    HostName 10.0.0.1\n    IdentityFile \"~/.ssh/id_app\"\nMatch host other\n    HostName 10.0.0.9\n    User matchuser\n# HostKeyAlgorithms +ssh-rsa\n".utf8).write(to: configURL)
         XCTAssertFalse(SSHConfigManager.isTakeoverEnabled(sshDirectory: sshDir))
@@ -1775,7 +2036,8 @@ final class KeySentryKitTests: XCTestCase {
         try Data("stale".utf8).write(to: staleCert)
         try SSHConfigManager.syncManagedConfig(keys: [key], hosts: [], sshDirectory: sshDir, pubDirectory: pubDir, agentSocketURL: home.appendingPathComponent("a.sock"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: staleCert.path), "stale cert file must be removed")
-        XCTAssertTrue(SSHConfigManager.isTakeoverEnabled(sshDirectory: sshDir))
+        XCTAssertTrue(SSHConfigManager.managedConfigStatus(sshDirectory: sshDir).available)
+        XCTAssertFalse(SSHConfigManager.isTakeoverEnabled(sshDirectory: sshDir))
 
         // 4. RiskScanner ignores commented-out weak algorithms and recursively scans subdirectories.
         let subDir = sshDir.appendingPathComponent("work", isDirectory: true)
@@ -2828,6 +3090,7 @@ final class KeySentryKitTests: XCTestCase {
         )
 
         let mainConfig = sshDir.appendingPathComponent("config")
+        try Data((SSHConfigManager.managedIncludeDirective(sshDirectory: sshDir) + "\n").utf8).write(to: mainConfig)
         let ghResolved = try ProcessRunner.run("/usr/bin/ssh", arguments: ["-G", "-F", mainConfig.path, "git@github.com"], timeout: 10)
         XCTAssertEqual(ghResolved.exitCode, 0)
         let ghLines = Set(ghResolved.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) })

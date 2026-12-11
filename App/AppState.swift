@@ -62,7 +62,7 @@ public struct KeyObservedService: Identifiable, Equatable, Sendable {
 }
 
 enum HostCheckKind: CaseIterable {
-    case key, login, audit
+    case key, login, publicKeyDiagnostic, audit
 }
 
 @MainActor @Observable
@@ -71,6 +71,7 @@ final class HostCheck {
     var pid: Int32?
     var result: String?
     var failed = false
+    var migrationVerification: (fingerprint: String, configuration: String)?
     var running: Bool { result == nil }
 
     init(host: ManagedHost) { self.host = host }
@@ -121,13 +122,24 @@ public final class AppState {
     public var isInitialized: Bool = false
     public var isUnlocked: Bool = false
     public var isAgentRunning: Bool = false
-    public var isTakeoverEnabled: Bool = false
+    private var managedSSHConfigStatus = (available: false, included: false)
+    public var isTakeoverEnabled: Bool { managedSSHConfigStatus.included }
+    var hasManagedSSHConfig: Bool { managedSSHConfigStatus.available }
     private(set) var configSyncError: String?
-    /// Opt-in `Host * IdentityAgent` (see SSHConfigManager.syncManagedConfig). Persisted; off by default.
+    var confirmWildcardActivation = false
+    private(set) var blockedGitRouteHosts: Set<String> = []
+    /// Opt-in fallback IdentityAgent. Persisted; off by default.
     public var isGlobalAgentEnabled: Bool = UserDefaults.standard.bool(forKey: AppState.globalAgentDefaultsKey)
     public var agentConflicts: [AgentConflict] = []
     public var launchAtLoginStatus: SMAppService.Status = SMAppService.mainApp.status
     private static let globalAgentDefaultsKey = "KeySentry.globalIdentityAgentEnabled"
+    private static let idleLockDefaultsKey = "KeySentry.idleLockMinutes"
+    static let idleLockChoices = [0, 5, 15, 30, 60]
+    private(set) var idleLockMinutes = {
+        let saved = UserDefaults.standard.object(forKey: AppState.idleLockDefaultsKey) as? Int
+        return saved.flatMap { AppState.idleLockChoices.contains($0) ? $0 : nil } ?? 15
+    }()
+    @ObservationIgnored private let idleLock = VaultIdleLock()
 
     public var payload = VaultPayload()
     public var scanReport: SecurityScanReport = SecurityScanReport(findings: [], localPrivateKeys: [], hasScanned: false)
@@ -171,6 +183,7 @@ public final class AppState {
         let session = vaultSessionGeneration
         Task {
             guard session == vaultSessionGeneration, isUnlocked, !isLocking else { return }
+            noteVaultActivity()
             await Self.$actionSession.withValue(session) { await work() }
         }
     }
@@ -182,7 +195,7 @@ public final class AppState {
     /// resolves after `lockVault()` can never write decrypted keys back into `self.payload`.
     private var vaultSessionGeneration: UInt64 = 0
     private var pendingAuditEntries: [SigningAuditEntry] = []
-    private var scanTask: Task<(SecurityScanReport, Bool), Never>?
+    private var scanTask: Task<(SecurityScanReport, (available: Bool, included: Bool)), Never>?
     private var scanGeneration: UInt64 = 0
     private var isShuttingDown = false
     private var auditWrite: Task<Bool, Never>?
@@ -213,9 +226,25 @@ public final class AppState {
         sleepObservers = [obs1, obs2]
     }
 
+    func setIdleLockMinutes(_ minutes: Int) {
+        guard Self.idleLockChoices.contains(minutes), idleLockMinutes != minutes else { return }
+        idleLockMinutes = minutes
+        UserDefaults.standard.set(minutes, forKey: Self.idleLockDefaultsKey)
+        noteVaultActivity()
+    }
+
+    func noteVaultActivity() {
+        guard isUnlocked, !isLocking, !isShuttingDown else { return }
+        let session = vaultSessionGeneration
+        idleLock.schedule(after: idleLockMinutes > 0 ? .seconds(idleLockMinutes * 60) : nil) { [weak self] in
+            guard let self, self.isUnlocked, session == self.vaultSessionGeneration else { return }
+            await self.lockVault(reason: "保险库空闲超过 \(self.idleLockMinutes) 分钟，已自动锁定")
+        }
+    }
+
     public func bootstrap() async {
         isInitialized = await store.isInitialized
-        isTakeoverEnabled = SSHConfigManager.isTakeoverEnabled()
+        refreshManagedSSHConfigStatus()
         await agentServer.coordinator.setHandlers(
             approval: { [weak self] req in
                 guard let self else { return .deny }
@@ -275,6 +304,7 @@ public final class AppState {
                 payload = created
                 isInitialized = true
                 isUnlocked = true
+                noteVaultActivity()
                 await syncAgentState()
                 await refreshScan()
                 guard isUnlocked, openedSession == vaultSessionGeneration else { return }
@@ -306,6 +336,7 @@ public final class AppState {
                 }
                 self.previousSelection = nil
                 isUnlocked = true
+                noteVaultActivity()
                 await repairLegacyRotationAccounts()
                 await syncAgentState()
                 await refreshScan()
@@ -346,6 +377,7 @@ public final class AppState {
             payload = restored
             isInitialized = true
             isUnlocked = true
+            noteVaultActivity()
             await repairLegacyRotationAccounts()
             await syncAgentState()
             await refreshScan()
@@ -374,18 +406,19 @@ public final class AppState {
 
     public func lockVault(reason: String? = nil) async {
         guard !isLocking else { return }
+        idleLock.cancel()
         isLocking = true
         busyEpoch &+= 1
         busyCount = 0
         if isUnlocked { previousSelection = (selectedKeyID, selectedHostID) }
+        denyAllPendingApprovals()
+        await agentServer.coordinator.updateKeys([], unlocked: false)
         await flushPendingAuditNow()
         vaultSessionGeneration &+= 1
         pendingAuditEntries.removeAll()
         auditFlushTask?.cancel()
         auditFlushTask = nil
-        denyAllPendingApprovals()
         await store.lock()
-        await agentServer.coordinator.updateKeys([], unlocked: false)
         workspaceStatus = nil
         workspaceError = nil
         gateError = nil
@@ -404,6 +437,7 @@ public final class AppState {
 
     public func shutdown() async -> Bool {
         isShuttingDown = true
+        idleLock.cancel()
         denyAllPendingApprovals()
         await agentServer.stopAndDrain()
         isAgentRunning = false
@@ -411,6 +445,7 @@ public final class AppState {
 
         // Keep the batch and restore normal operation if persistence fails. The user can retry quitting.
         isShuttingDown = false
+        noteVaultActivity()
         do {
             try agentServer.start()
             isAgentRunning = true
@@ -423,12 +458,18 @@ public final class AppState {
     @discardableResult
     private func syncAgentState() async -> ConfigurationSaveResult {
         let session = vaultSessionGeneration
-        await agentServer.coordinator.updateKeys(payload.keys, unlocked: isUnlocked, gitRoutes: payload.gitRoutes)
+        await syncAgentIdentities()
         guard acceptsWorkspaceResult, session == vaultSessionGeneration else { return .failed(VaultError.locked.localizedDescription) }
-        if isTakeoverEnabled || configSyncError != nil {
+        if hasManagedSSHConfig || configSyncError != nil {
             if !retryConfigSync(), let configSyncError { return .savedPendingSync(configSyncError) }
         }
         return .saved
+    }
+
+    private func syncAgentIdentities() async {
+        guard !isLocking else { return }
+        await agentServer.coordinator.updateKeys(payload.keys, unlocked: isUnlocked, gitRoutes: payload.gitRoutes,
+                                                hosts: payload.hosts, verifiedSSHIdentities: payload.verifiedSSHIdentities)
     }
 
     private func presentBackupResult(_ report: BackupImportReport, action: String) {
@@ -446,7 +487,7 @@ public final class AppState {
 
     private func requestUserApproval(_ req: SigningApprovalRequest) async -> SigningApprovalOutcome {
         await withTaskCancellationHandler {
-            guard !Task.isCancelled, !isShuttingDown, isUnlocked else { return .deny }
+            guard !Task.isCancelled, !isShuttingDown, !isLocking, isUnlocked else { return .deny }
             return await withCheckedContinuation { continuation in
                 approvalQueue.append((req, continuation))
                 if approvalQueue.count == 1 {
@@ -465,6 +506,7 @@ public final class AppState {
     ///   already replaced) is ignored instead of answering the next queued request.
     public func resolvePendingApproval(_ outcome: SigningApprovalOutcome, requestID: UUID) {
         guard let head = approvalQueue.first, head.request.id == requestID else { return }
+        noteVaultActivity()
         completeApproval(requestID, with: outcome)
     }
 
@@ -500,7 +542,7 @@ public final class AppState {
     }
 
     private func recordAudit(_ entry: SigningAuditEntry) async {
-        guard isUnlocked else { return }
+        guard isUnlocked, !isLocking else { return }
         // Update UI immediately and coalesce disk writes to avoid re-encrypting the entire vault on every rapid sign call.
         payload.auditLog.insert(entry, at: 0)
         if payload.auditLog.count > 300 {
@@ -739,6 +781,7 @@ public final class AppState {
                     p.hosts[i].keyID = nil
                 }
                 p.gitRoutes.removeAll { $0.keyID == keyID }
+                p.verifiedSSHIdentities.removeAll { $0.keyID == keyID }
                 p.rotationPlans.removeAll { $0.oldKeyID == keyID || $0.newKeyID == keyID }
             }
             if selectedKeyID == keyID { selectedKeyID = payload.keys.first?.id }
@@ -1088,7 +1131,11 @@ public final class AppState {
             let result = await syncAgentState()
             switch result {
             case .saved:
-                statusBanner = isTakeoverEnabled ? "规则「\(route.displayPattern)」已同步到 SSH 配置" : "规则已保存，开启 SSH 接管后生效"
+                if blockedGitRouteHosts.contains(route.normalizedHost) {
+                    statusBanner = "规则已保存。现有 SSH 设置与独立选键冲突，托管路由已暂停。"
+                } else {
+                    statusBanner = isTakeoverEnabled ? "规则「\(route.displayPattern)」已同步到 SSH 配置" : "规则已保存，载入托管配置后生效"
+                }
             case .savedPendingSync:
                 statusBanner = "规则「\(route.displayPattern)」已保存到保险库，等待同步"
             case .failed: break
@@ -1131,7 +1178,7 @@ public final class AppState {
                 continue
             }
             guard let raw = entry.resolvedTargetHost,
-                  let parsed = Self.parseObservedTarget(raw) else { continue }
+                  let parsed = SigningAuditEntry.parseLoginTarget(raw) else { continue }
             let managed = hostByAlias[parsed.host.lowercased()]
             let host = managed?.hostName ?? parsed.host
             let port = parsed.port ?? managed?.port ?? 22
@@ -1239,43 +1286,6 @@ public final class AppState {
         GitHostCatalog.isGitService(host: host, user: user)
     }
 
-    private nonisolated static func parseObservedTarget(_ raw: String) -> (user: String?, host: String, port: Int?)? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("<") else { return nil }
-        let user: String
-        let hostPort: String
-        if let atIdx = trimmed.firstIndex(of: "@") {
-            user = String(trimmed[..<atIdx])
-            hostPort = String(trimmed[trimmed.index(after: atIdx)...])
-        } else {
-            user = ""
-            hostPort = trimmed
-        }
-        guard !hostPort.isEmpty else { return nil }
-        let host: String
-        let port: Int?
-        if hostPort.hasPrefix("["), let closeBracket = hostPort.firstIndex(of: "]") {
-            host = String(hostPort[hostPort.index(after: hostPort.startIndex)..<closeBracket])
-            let rest = hostPort[hostPort.index(after: closeBracket)...]
-            if rest.hasPrefix(":"), let p = Int(rest.dropFirst()), (1...65535).contains(p) {
-                port = p
-            } else {
-                port = nil
-            }
-        } else if let colon = hostPort.lastIndex(of: ":"),
-                  hostPort.firstIndex(of: ":") == colon,
-                  let p = Int(hostPort[hostPort.index(after: colon)...]),
-                  (1...65535).contains(p) {
-            host = String(hostPort[..<colon])
-            port = p
-        } else {
-            host = hostPort
-            port = nil
-        }
-        guard !host.isEmpty else { return nil }
-        return (user.isEmpty ? nil : user, host, port)
-    }
-
     // MARK: - Host & SSH Config Takeover
 
     @discardableResult
@@ -1284,9 +1294,11 @@ public final class AppState {
         do {
             let changed = payload.hosts.first { $0.id == host.id } != host
             try await updateVault { try $0.saveHost(host) }
+            await syncAgentIdentities()
+            guard acceptsWorkspaceResult else { return .failed(VaultError.locked.localizedDescription) }
             if changed { hostChecks[host.id] = nil; remoteAuditReports[host.id] = nil }
             selectedHostID = host.id
-            if enableTakeover || isTakeoverEnabled || configSyncError != nil {
+            if enableTakeover || hasManagedSSHConfig || configSyncError != nil {
                 if !retryConfigSync(), let configSyncError {
                     statusBanner = "主机「\(host.alias)」已保存到保险库"
                     return .savedPendingSync(configSyncError)
@@ -1305,7 +1317,7 @@ public final class AppState {
         guard acceptsWorkspaceResult else { return false }
         do {
             try writeManagedSSHConfig()
-            isTakeoverEnabled = true
+            refreshManagedSSHConfigStatus()
             configSyncError = nil
             return true
         } catch {
@@ -1341,53 +1353,76 @@ public final class AppState {
         }
     }
 
-    public func toggleTakeover(_ enable: Bool) {
+    public func toggleTakeover(_ enable: Bool, allowWildcardActivation: Bool = false) {
         clearBanners()
         do {
             if enable {
-                try writeManagedSSHConfig()
-                isTakeoverEnabled = true
+                if !hasManagedSSHConfig, !allowWildcardActivation, try SSHConfigManager.hasWildcardManagedInclude() {
+                    confirmWildcardActivation = true
+                    return
+                }
+                try writeManagedSSHConfig(allowWildcardActivation: allowWildcardActivation)
+                refreshManagedSSHConfigStatus()
                 configSyncError = nil
-                statusBanner = "已启用无侵入 SSH 接管（~/.ssh/config.d/keysentry.conf），所有私钥仅存于保险库"
+                statusBanner = "已生成托管 SSH 配置。可在 Agent 设置里复制 Include 并自行加入 SSH 配置。"
             } else {
                 try SSHConfigManager.disableTakeover()
-                isTakeoverEnabled = false
+                refreshManagedSSHConfigStatus()
                 configSyncError = nil
-                // Also clear global Host * takeover so re-enabling takeover later requires explicit opt-in again.
+                // Require explicit opt-in to the fallback when the snippet is generated again.
                 if isGlobalAgentEnabled {
                     isGlobalAgentEnabled = false
                     UserDefaults.standard.set(false, forKey: Self.globalAgentDefaultsKey)
                 }
-                statusBanner = "已停用 KeySentry 的 SSH 接管配置（原有 ~/.ssh/config 未受影响）"
+                statusBanner = "已移除 KeySentry 托管配置。可以在 SSH 配置中自行清理对应的 Include。"
             }
         } catch {
             errorBanner = error.localizedDescription
         }
     }
 
-    private func writeManagedSSHConfig() throws {
+    private func writeManagedSSHConfig(allowWildcardActivation: Bool = false) throws {
         try SSHConfigManager.syncManagedConfig(
             keys: payload.keys,
             hosts: payload.hosts,
             gitRoutes: payload.gitRoutes,
-            enableGlobalIdentityAgent: isGlobalAgentEnabled
+            enableGlobalIdentityAgent: isGlobalAgentEnabled,
+            allowWildcardActivation: allowWildcardActivation
         )
     }
 
-    /// Turns the `Host *` takeover on or off. While locked only the preference is saved: the payload is empty
+    func refreshManagedSSHConfigStatus() {
+        managedSSHConfigStatus = SSHConfigManager.managedConfigStatus()
+        let routeHosts = Set(payload.gitRoutes.map(\.normalizedHost))
+        blockedGitRouteHosts = (try? SSHConfigManager.gitRoutingConflicts(hosts: routeHosts)) ?? routeHosts
+    }
+
+    func copyManagedSSHInclude() {
+        refreshManagedSSHConfigStatus()
+        guard hasManagedSSHConfig else {
+            errorBanner = "尚无可载入的 KeySentry 托管配置。"
+            return
+        }
+        noteVaultActivity()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(SSHConfigManager.managedIncludeDirective(), forType: .string)
+        statusBanner = "已复制 Include，可自行加入 SSH 配置的全局区。"
+    }
+
+    /// Changes the global fallback. While locked only the preference is saved: the payload is empty
     /// then, and rewriting the managed config would drop every managed host. It is applied on the next unlock.
     public func setGlobalAgent(_ enabled: Bool) {
         clearBanners()
         let previous = isGlobalAgentEnabled
         isGlobalAgentEnabled = enabled
         do {
-            if isUnlocked && isTakeoverEnabled {
+            if isUnlocked && hasManagedSSHConfig {
                 try writeManagedSSHConfig()
             }
             UserDefaults.standard.set(enabled, forKey: Self.globalAgentDefaultsKey)
             statusBanner = enabled
-                ? "已启用全局接管：本机所有 ssh 连接都将通过 KeySentry 获取密钥"
-                : "已关闭全局接管：仅 KeySentry 登记的主机使用 KeySentry Agent"
+                ? "已在托管配置中设为默认 SSH Agent"
+                : "已移除托管配置中的默认 SSH Agent"
         } catch {
             isGlobalAgentEnabled = previous
             errorBanner = "切换全局接管失败：\(error.localizedDescription)"
@@ -1430,16 +1465,16 @@ public final class AppState {
             copy.privateKeyOpenSSH = Data()
             return copy
         }, hosts: payload.hosts) : nil
-        let previousTakeover = isTakeoverEnabled
+        let previousConfig = managedSSHConfigStatus
         let task = Task.detached(priority: .utility) {
-            (RiskScanner.scan(vaultPayload: metadata), SSHConfigManager.isTakeoverEnabled())
+            (RiskScanner.scan(vaultPayload: metadata), SSHConfigManager.managedConfigStatus())
         }
         scanTask = task
-        let (result, takeover) = await task.value
+        let (result, config) = await task.value
         guard request == scanGeneration, session == vaultSessionGeneration else { return }
         scanTask = nil
         scanReport = result
-        if isTakeoverEnabled == previousTakeover { isTakeoverEnabled = takeover }
+        if managedSSHConfigStatus == previousConfig { managedSSHConfigStatus = config }
     }
 
     public func remediate(_ finding: RiskFinding) async {
@@ -1561,7 +1596,12 @@ public final class AppState {
                 result.issues.append(VaultError.locked.localizedDescription)
                 return result
             }
-            do { try writeManagedSSHConfig() }
+            await syncAgentIdentities()
+            guard acceptsWorkspaceResult, session == vaultSessionGeneration else { return result }
+            do {
+                try writeManagedSSHConfig()
+                refreshManagedSSHConfigStatus()
+            }
             catch { result.issues.append("SSH 配置接管：\(error.localizedDescription)") }
             await refreshScan()
             return result
@@ -1574,10 +1614,18 @@ public final class AppState {
         var errors: [String] = []
         for item in keys where item.alreadyInVault {
             do {
+                guard acceptsWorkspaceResult else { throw VaultError.locked }
                 guard let snapshot = item.snapshot, let fingerprint = item.metadata.fingerprintSHA256 else {
                     throw VaultError.ioFailed("缺少原文件校验信息，请重新扫描")
                 }
-                try await store.removeMigratedFile(at: item.fileURL, snapshot: snapshot, fingerprint: fingerprint)
+                guard let verifiedConfiguration = verifiedMigrationConfiguration(for: item) else {
+                    throw VaultError.ioFailed("请先在 Agent 自检中验证此密钥的所有绑定主机。")
+                }
+                try await store.removeMigratedFile(at: item.fileURL, snapshot: snapshot, fingerprint: fingerprint) {
+                    guard try SSHConfigManager.migrationConfigurationFingerprint(preserving: item.fileURL) == verifiedConfiguration else {
+                        throw VaultError.ioFailed("SSH 配置已变化，请重新验证主机连接。")
+                    }
+                }
                 deleted += 1
             } catch {
                 errors.append("\(item.fileName)：\(error.localizedDescription)")
@@ -1589,6 +1637,25 @@ public final class AppState {
         } else {
             errorBanner = errors.joined(separator: "；")
         }
+    }
+
+    func canShredMigratedFile(_ item: DiscoveredLocalKey) -> Bool {
+        verifiedMigrationConfiguration(for: item) != nil
+    }
+
+    private func verifiedMigrationConfiguration(for item: DiscoveredLocalKey) -> String? {
+        guard item.alreadyInVault,
+              let fingerprint = item.metadata.fingerprintSHA256,
+              let key = payload.keys.first(where: { $0.fingerprintSHA256 == fingerprint }) else { return nil }
+        let hosts = payload.hosts.filter { $0.keyID == key.id }
+        var configuration: String?
+        for host in hosts {
+            guard let check = hostChecks[host.id]?[.publicKeyDiagnostic], check.host == host,
+                  let verified = check.migrationVerification, verified.fingerprint == fingerprint,
+                  configuration == nil || configuration == verified.configuration else { return nil }
+            configuration = verified.configuration
+        }
+        return configuration
     }
 
     // MARK: - Remote Deploy & Audit
@@ -1651,15 +1718,34 @@ public final class AppState {
                 throw VaultError.ioFailed("原绑定密钥已不存在，请重新选择密钥")
             }
             let result = try await RemoteSSHTools.testKeyAuthentication(key: key, user: host.user, host: host.hostName,
-                port: host.port, isGitService: Self.isGitServiceHost(host.hostName, user: host.user), onLaunch: launched)
+                port: host.port, isGitService: Self.isGitServiceHost(host.hostName, user: host.user),
+                configurationAlias: host.alias, onLaunch: launched)
             guard result.succeeded else { throw RemoteSSHError.commandFailed(result.summary + " " + result.rawOutput) }
+            await recordVerifiedIdentity(result, host: host.hostName, user: host.user, port: host.port)
             return "「\(key.name)」 · \(result.target) · \(result.summary)"
         }
     }
 
     public func testConfiguredLogin(_ host: ManagedHost, diagnosePublicKey: Bool = false) async {
-        await runHostCheck(host, kind: .login) { launched in
-            let remote = try await RemoteSSHTools.verifyHostConnectivity(alias: host.alias, diagnosePublicKey: diagnosePublicKey, onLaunch: launched)
+        await runHostCheck(host, kind: diagnosePublicKey ? .publicKeyDiagnostic : .login) { launched in
+            let start = Date()
+            let check = hostChecks[host.id]?[.publicKeyDiagnostic]
+            let key = diagnosePublicKey ? payload.keys.first { $0.id == host.keyID } : nil
+            let canVerify = key != nil && (try? SSHConfigManager.agentConfiguration(for: host.alias).selection) == .keySentry
+            let configuration = canVerify ? try? SSHConfigManager.migrationConfigurationFingerprint() : nil
+            let remote = try await RemoteSSHTools.verifyHostConnectivity(
+                alias: host.alias, diagnosePublicKey: diagnosePublicKey,
+                expectedAgentFingerprint: configuration == nil ? nil : key?.fingerprintSHA256, onLaunch: launched
+            )
+            if acceptsWorkspaceResult, let configuration, let key, let check, let pid = check.pid,
+               hostChecks[host.id]?[.publicKeyDiagnostic] === check,
+               (try? SSHConfigManager.migrationConfigurationFingerprint()) == configuration,
+               (pendingAuditEntries + payload.auditLog).contains(where: {
+                   $0.callerPID == pid && $0.timestamp >= start && $0.keyID == key.id && $0.purpose == .sshLogin
+                       && [.approvedOnce, .approvedCached, .approvedAuto].contains($0.decision)
+               }) {
+                check.migrationVerification = (key.fingerprintSHA256, configuration)
+            }
             let result = diagnosePublicKey ? "公钥认证成功" : "SSH 登录成功"
             return "\(result) · \(host.alias)（\(remote)）"
         }
@@ -1670,7 +1756,8 @@ public final class AppState {
         user: String,
         host: String,
         port: Int,
-        isGitService: Bool
+        isGitService: Bool,
+        configurationAlias: String? = nil
     ) async -> SSHConnectivityResult {
         clearBanners()
         return await withBusy {
@@ -1682,7 +1769,8 @@ public final class AppState {
                         user: user,
                         host: host,
                         port: port,
-                        isGitService: isGitService
+                        isGitService: isGitService,
+                        configurationAlias: configurationAlias
                     )
                 } else {
                     result = try await RemoteSSHTools.autoMatchKeyAuthentication(
@@ -1690,10 +1778,12 @@ public final class AppState {
                         user: user,
                         host: host,
                         port: port,
-                        isGitService: isGitService
+                        isGitService: isGitService,
+                        configurationAlias: configurationAlias
                     )
                 }
                 if result.succeeded {
+                    await recordVerifiedIdentity(result, host: host, user: user, port: port)
                     statusBanner = result.matchedKeyID == nil ? result.summary : "密钥「\(result.keyName)」已通过 \(result.target) 的公钥认证"
                 } else {
                     errorBanner = "\(result.summary)：\(result.rawOutput)"
@@ -1710,6 +1800,19 @@ public final class AppState {
                 errorBanner = error.localizedDescription
                 return fail
             }
+        }
+    }
+
+    private func recordVerifiedIdentity(_ result: SSHConnectivityResult, host: String, user: String, port: Int) async {
+        guard acceptsWorkspaceResult, let keyID = result.matchedKeyID,
+              let hostKey = result.verifiedHostKeyFingerprint else { return }
+        let identity = VerifiedSSHIdentity(host: host, user: user, port: port, hostKeyFingerprint: hostKey, keyID: keyID)
+        guard payload.verifiedSSHIdentities.first != identity else { return }
+        do {
+            try await updateVault { $0.rememberVerifiedSSHIdentity(identity) }
+            await syncAgentIdentities()
+        } catch {
+            errorBanner = "公钥认证成功，选键记录保存失败：\(error.localizedDescription)"
         }
     }
 

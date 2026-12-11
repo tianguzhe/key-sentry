@@ -28,6 +28,7 @@ public struct AgentCallerInfo: Sendable, Equatable {
     public var matchedGitRoute: String?
     public var usesDefaultDestinationConfig = true
     public var requestedPort: Int?
+    public var requestedUser: String?
     public var signingUser: String?
     /// SHA-256 fingerprint of the destination host key proven via session-bind; empty if the client did not bind.
     /// Unlike `targetHost` (parsed from spoofable argv) this is cryptographically verified.
@@ -151,6 +152,7 @@ public enum ProcessInspector {
         caller.hasExplicitIdentityFlag = parsed.hasExplicitIdentityFlag
         caller.usesDefaultDestinationConfig = parsed.usesDefaultConfig
         caller.requestedPort = parsed.port
+        caller.requestedUser = parsed.user
         return caller
     }
 
@@ -188,6 +190,7 @@ public enum ProcessInspector {
         caller.hasExplicitIdentityFlag = parsed.hasExplicitIdentityFlag
         caller.usesDefaultDestinationConfig = parsed.usesDefaultConfig
         caller.requestedPort = parsed.port
+        caller.requestedUser = parsed.user
         return caller
     }
 
@@ -200,6 +203,7 @@ public enum ProcessInspector {
         var gitRepoPath: String
         var hasExplicitIdentityFlag: Bool
         var port: Int?
+        var user: String?
         var usesDefaultConfig: Bool
     }
 
@@ -215,7 +219,7 @@ public enum ProcessInspector {
                 originalHost: "",
                 gitRepoPath: "",
                 hasExplicitIdentityFlag: false,
-                port: nil, usesDefaultConfig: false
+                port: nil, user: nil, usesDefaultConfig: false
             )
         }
 
@@ -307,6 +311,9 @@ public enum ProcessInspector {
 
         let (originalHost, portFromDest) = extractHostAndPort(fromDestination: rawDest)
         let port = portFromFlag.flatMap(Int.init) ?? portFromDest
+        let destination = rawDest.lowercased().hasPrefix("ssh://") ? rawDest.dropFirst(6) : rawDest[...]
+        let userStart = destination.firstIndex(of: "@").map { String(destination[..<$0]) }
+        let requestedUser = loginUserFromFlag ?? userStart
 
         func request(_ kind: SSHRequestKind, _ summary: String, _ detail: String = "", gitRepoPath: String = "") -> ParsedRequest {
             ParsedRequest(
@@ -317,7 +324,7 @@ public enum ProcessInspector {
                 originalHost: originalHost,
                 gitRepoPath: GitIdentityRoute.normalizeRepoPath(gitRepoPath),
                 hasExplicitIdentityFlag: hasExplicitIdentityFlag,
-                port: port, usesDefaultConfig: usesDefaultConfig
+                port: port, user: requestedUser, usesDefaultConfig: usesDefaultConfig
             )
         }
 

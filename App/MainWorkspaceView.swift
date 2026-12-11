@@ -29,6 +29,12 @@ struct MainWorkspaceView: View {
         } message: {
             Text(globalAgentWarning)
         }
+        .alert("生成并启用托管 SSH 配置？", isPresented: $appState.confirmWildcardActivation) {
+            Button("取消", role: .cancel) {}
+            Button("生成配置") { appState.toggleTakeover(true, allowWildcardActivation: true) }
+        } message: {
+            Text("现有 SSH 配置中的通配 Include 会立即载入 keysentry.conf。")
+        }
     }
 
     private var workspace: some View {
@@ -88,6 +94,7 @@ struct MainWorkspaceView: View {
                 ForEach(SidebarSection.allCases) { section in
                     let selected = appState.selectedSection == section
                     Button {
+                        appState.noteVaultActivity()
                         appState.selectedSection = section
                     } label: {
                         // Text-only tabs: six icon+title tabs would not fit the 980 pt minimum window width.
@@ -152,17 +159,24 @@ struct MainWorkspaceView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("SSH 自动接管", isOn: Binding(
-                    get: { appState.isTakeoverEnabled },
-                    set: { appState.toggleTakeover($0) }
+                Toggle("生成托管 SSH 配置", isOn: Binding(
+                    get: { appState.hasManagedSSHConfig },
+                    set: {
+                        appState.toggleTakeover($0)
+                        if appState.confirmWildcardActivation { showAgentSettings = false }
+                    }
                 ))
-                Text("为已登记的主机配置 KeySentry Agent。")
+                Text("由你决定是否将托管配置加入 SSH 的 Include。")
                     .font(.ksDetail)
                     .foregroundStyle(Color.ksMuted)
+                if appState.hasManagedSSHConfig {
+                    Button("复制 Include") { appState.copyManagedSSHInclude() }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                }
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("全局接管 SSH（Host *）", isOn: Binding(
+                Toggle("将 KeySentry 用作默认 Agent", isOn: Binding(
                     get: { appState.isGlobalAgentEnabled },
                     set: { enabled in
                         if enabled {
@@ -174,13 +188,22 @@ struct MainWorkspaceView: View {
                         }
                     }
                 ))
-                .disabled(!appState.isTakeoverEnabled)
-                Text("未登记的主机也使用 KeySentry Agent。")
+                .disabled(!appState.hasManagedSSHConfig)
+                Text("为没有指定 Agent 的 SSH 连接提供 KeySentry。")
                     .font(.ksDetail)
                     .foregroundStyle(Color.ksMuted)
             }
 
             Divider()
+
+            Picker("保险库空闲锁定", selection: Binding(
+                get: { appState.idleLockMinutes },
+                set: { appState.setIdleLockMinutes($0) }
+            )) {
+                ForEach(AppState.idleLockChoices, id: \.self) { minutes in
+                    Text(minutes == 0 ? "关闭" : "\(minutes) 分钟").tag(minutes)
+                }
+            }
 
             Toggle(appState.launchAtLoginStatus == .requiresApproval ? "登录时启动（待系统批准）" : "登录时启动",
                    isOn: Binding(
@@ -188,6 +211,7 @@ struct MainWorkspaceView: View {
                        set: { appState.setLaunchAtLogin($0) }
                    ))
             Button("SSH Agent 自检…", systemImage: "stethoscope") {
+                appState.refreshManagedSSHConfigStatus()
                 showAgentSettings = false
                 showAgentDiagnostics = true
             }
@@ -202,12 +226,10 @@ struct MainWorkspaceView: View {
 
     private var globalAgentWarning: String {
         var message = """
-        启用后，git、VS Code Remote、scp 等本机 SSH 客户端会使用 KeySentry Agent。保险库已锁定或 KeySentry 未运行时，依赖密钥的连接可能失败。
+        托管配置已载入时，未指定 Agent 的 SSH 连接将使用 KeySentry。保险库锁定或 KeySentry 停止运行时，依赖保险库密钥的连接可能失败。
         """
-        if appState.agentConflicts.isEmpty {
-            message += "\n\n未检测到会被覆盖的其他 Agent 配置。"
-        } else {
-            message += "\n\n以下配置将被覆盖\n"
+        if !appState.agentConflicts.isEmpty {
+            message += "\n\n检测到其他 Agent 配置\n"
             message += appState.agentConflicts.map { "• \($0.location) · \($0.detail)" }.joined(separator: "\n")
         }
         if appState.launchAtLoginStatus != .enabled {

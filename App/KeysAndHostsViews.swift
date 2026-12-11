@@ -815,7 +815,6 @@ struct ImportKeySheet: View {
     @State private var name = ""
     @State private var passphrase = ""
     @State private var category: KeyCategory = .vps
-    @State private var shredSourceAfterImport = false
     @State private var localError: String?
 
     var body: some View {
@@ -854,7 +853,7 @@ struct ImportKeySheet: View {
 
             KeyCategoryPicker(selection: $category)
 
-            Toggle("导入成功后核对并删除原磁盘文件", isOn: $shredSourceAfterImport)
+            Text("导入后可在「零明文迁移」中验证连接并删除原文件。")
                 .font(.ksDetail)
 
             if let localError {
@@ -871,7 +870,7 @@ struct ImportKeySheet: View {
                     let pass = passphrase
                     appState.performWorkspaceTask {
                         do {
-                            let (imported, source) = try await appState.importPrivateKeyFile(
+                            let (imported, _) = try await appState.importPrivateKeyFile(
                                 url: url,
                                 passphrase: pass.isEmpty ? nil : pass,
                                 name: name,
@@ -879,18 +878,6 @@ struct ImportKeySheet: View {
                                 policy: category.isHighValue ? .alwaysAsk : .approveForMinutes(5)
                             )
                             passphrase = ""
-                            if shredSourceAfterImport {
-                                do {
-                                    try await appState.store.removeMigratedFile(at: url, snapshot: source, fingerprint: imported.fingerprintSHA256)
-                                } catch {
-                                    // The key is already in the vault; report the leftover plaintext file instead of claiming success.
-                                    await appState.refreshScan()
-                                    appState.errorBanner = "已导入「\(imported.name)」，但删除原文件失败：\(error.localizedDescription)"
-                                    dismiss()
-                                    return
-                                }
-                                await appState.refreshScan()
-                            }
                             appState.statusBanner = "已导入「\(imported.name)」"
                             dismiss()
                         } catch {
@@ -1349,6 +1336,7 @@ struct HostDetailInspector: View {
 struct EditHostSheet: View {
     @Bindable var appState: AppState
     let existing: ManagedHost?
+    let draftHint: String?
     @Environment(\.dismiss) private var dismiss
 
     @State private var alias: String
@@ -1369,10 +1357,12 @@ struct EditHostSheet: View {
         appState: AppState,
         existing: ManagedHost?,
         defaultKeyID: UUID? = nil,
-        prefill: (alias: String, hostName: String, user: String, port: Int)? = nil
+        prefill: (alias: String, hostName: String, user: String, port: Int?)? = nil,
+        draftHint: String? = nil
     ) {
         self.appState = appState
         self.existing = existing
+        self.draftHint = draftHint
         if let existing {
             _alias = State(initialValue: existing.alias)
             _hostName = State(initialValue: existing.hostName)
@@ -1383,14 +1373,14 @@ struct EditHostSheet: View {
             _alias = State(initialValue: prefill?.alias ?? "")
             _hostName = State(initialValue: prefill?.hostName ?? "")
             _user = State(initialValue: prefill?.user ?? "root")
-            _port = State(initialValue: "\(prefill?.port ?? 22)")
+            _port = State(initialValue: prefill.map { $0.port.map(String.init) ?? "" } ?? "22")
             _selectedKeyID = State(initialValue: defaultKeyID ?? appState.payload.keys.first?.id)
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            WorkspaceSheetHeader(title: existing == nil ? "添加主机" : "编辑主机", icon: "server.rack")
+            WorkspaceSheetHeader(title: existing == nil ? "添加主机" : "编辑主机", icon: "server.rack", detail: draftHint)
             WorkspaceFieldGroup(title: "主机别名") {
                 TextField("例如 staging", text: $alias).workspaceTextInput()
                 if let aliasError { Text(aliasError).font(.ksDetail).foregroundStyle(Color.ksDanger) }
@@ -1480,7 +1470,7 @@ struct EditHostSheet: View {
                     }
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                .disabled(alias.isEmpty || hostName.isEmpty || aliasError != nil)
+                .disabled(alias.isEmpty || hostName.isEmpty || port.isEmpty || aliasError != nil)
             }
         }
         .disabled(saving)
@@ -1567,8 +1557,11 @@ struct GitRoutesWorkspacePane: View {
                     Label("待同步", systemImage: "exclamationmark.circle").foregroundStyle(Color.ksWarning)
                 } else if appState.isTakeoverEnabled {
                     Label("SSH 已接管", systemImage: "checkmark.circle").foregroundStyle(Color.ksSuccess)
+                } else if appState.hasManagedSSHConfig {
+                    Button("复制 Include") { appState.copyManagedSSHInclude() }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                 } else {
-                    Button("开启 SSH 接管") { appState.toggleTakeover(true) }
+                    Button("生成托管配置") { appState.toggleTakeover(true) }
                         .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                 }
             }
@@ -1578,6 +1571,10 @@ struct GitRoutesWorkspacePane: View {
                 if let route = res.route, let key = res.key {
                     Label("\(route.displayPattern)  →  \(key.name)", systemImage: "key")
                         .font(.ksLabel).foregroundStyle(Color.ksAccent)
+                    if appState.blockedGitRouteHosts.contains(route.normalizedHost) {
+                        Label("现有 SSH 设置与独立选键冲突，托管路由已暂停", systemImage: "exclamationmark.triangle")
+                            .font(.ksDetail).foregroundStyle(Color.ksWarning)
+                    }
                 } else {
                     let names = appState.payload.keys.filter { key in
                         appState.payload.gitRoutes.contains { $0.normalizedHost == res.host && $0.keyID == key.id }

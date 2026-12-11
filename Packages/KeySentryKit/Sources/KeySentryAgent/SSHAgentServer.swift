@@ -71,6 +71,8 @@ public actor SSHAgentCoordinator {
 
     private var keys: [ManagedSSHKey] = []
     private var gitRoutes: [GitIdentityRoute] = []
+    private var boundHosts: [ManagedHost] = []
+    private var verifiedSSHIdentities: [VerifiedSSHIdentity] = []
     private var isUnlocked: Bool = false
     private var approvalCache: [CacheKey: ContinuousClock.Instant] = [:]
     private var approvalRevisions: [UUID: UUID] = [:]
@@ -96,11 +98,15 @@ public actor SSHAgentCoordinator {
     public func updateKeys(
         _ keys: [ManagedSSHKey],
         unlocked: Bool,
-        gitRoutes: [GitIdentityRoute] = []
+        gitRoutes: [GitIdentityRoute] = [],
+        hosts: [ManagedHost] = [],
+        verifiedSSHIdentities: [VerifiedSSHIdentity] = []
     ) {
         let previousKeys = Dictionary(self.keys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         self.keys = unlocked ? keys : []
         self.gitRoutes = unlocked ? gitRoutes : []
+        self.boundHosts = unlocked ? hosts.filter { $0.keyID != nil } : []
+        self.verifiedSSHIdentities = unlocked ? verifiedSSHIdentities : []
         self.isUnlocked = unlocked
         var revisions: [UUID: UUID] = [:]
         for key in self.keys {
@@ -144,7 +150,9 @@ public actor SSHAgentCoordinator {
         )
     }
 
-    public func advertisedIdentities(for caller: AgentCallerInfo? = nil) -> [(blob: Data, comment: String)] {
+    public func advertisedIdentities(
+        for caller: AgentCallerInfo? = nil, bindings: [SessionBinding] = []
+    ) -> [(blob: Data, comment: String)] {
         guard isUnlocked else { return [] }
         let candidateKeys: [ManagedSSHKey]
         if let caller, !caller.hasExplicitIdentityFlag, !caller.originalHost.isEmpty, !gitRoutes.isEmpty {
@@ -158,10 +166,10 @@ public actor SSHAgentCoordinator {
                 let targetHost = GitIdentityRoute.normalizeHost(caller.originalHost)
                 let hostKeyIDs = Set(gitRoutes.filter { $0.normalizedHost == targetHost }.map(\.keyID))
                 let hostKeys = keys.filter { hostKeyIDs.contains($0.id) }
-                candidateKeys = hostKeys.isEmpty ? keys : hostKeys
+                candidateKeys = hostKeys.isEmpty ? keysPreferringVerifiedIdentity(for: caller, bindings: bindings) : hostKeys
             }
         } else {
-            candidateKeys = keys
+            candidateKeys = keysPreferringVerifiedIdentity(for: caller, bindings: bindings)
         }
         let now = Date()
         var list: [(Data, String)] = []
@@ -172,6 +180,28 @@ public actor SSHAgentCoordinator {
             list.append((key.publicKeyBlob, key.comment.isEmpty ? key.name : key.comment))
         }
         return list
+    }
+
+    private func keysPreferringVerifiedIdentity(for caller: AgentCallerInfo?, bindings: [SessionBinding]) -> [ManagedSSHKey] {
+        // History can change ordering only, and only for a freshly verified server identity.
+        guard let caller, caller.usesDefaultDestinationConfig, !caller.hasExplicitIdentityFlag,
+              !caller.originalHost.isEmpty, caller.gitRepoPath.isEmpty,
+              let server = bindings.last, !bindings.contains(where: \.isForwarding) else { return keys }
+        let host = GitIdentityRoute.normalizeHost(caller.originalHost)
+        let user = caller.requestedUser ?? NSUserName()
+        let port = caller.requestedPort ?? 22
+        guard !boundHosts.contains(where: {
+            $0.alias.caseInsensitiveCompare(host) == .orderedSame
+                || (GitIdentityRoute.normalizeHost($0.hostName) == host && $0.user == user && $0.port == port)
+        }),
+        let recorded = verifiedSSHIdentities.first(where: {
+            $0.matches(host: host, user: user, port: port) && $0.hostKeyFingerprint == server.hostKeyFingerprint
+        }),
+        let index = keys.firstIndex(where: { $0.id == recorded.keyID }), index > 0 else { return keys }
+        var ordered = keys
+        let preferred = ordered.remove(at: index)
+        ordered.insert(preferred, at: 0)
+        return ordered
     }
 
     /// Decides and performs one sign request.
@@ -233,6 +263,13 @@ public actor SSHAgentCoordinator {
                 enrichedCaller.targetHost = "\(auth.user)@\(enrichedCaller.targetHost)"
             }
         }
+        let unboundDestination = caller.targetHost.isEmpty ? "" : enrichedCaller.targetHost
+        // Format the display endpoint for audit drafts without changing the authorization scope.
+        if let auth, !caller.originalHost.isEmpty {
+            let address = caller.originalHost.contains(":") ? "[\(caller.originalHost)]" : caller.originalHost
+            let port = caller.requestedPort.map { ":\($0)" } ?? ""
+            enrichedCaller.targetHost = "\(auth.user)@\(address)\(port)"
+        }
 
         if let current = bindings.last {
             guard !current.isForwarding,
@@ -261,7 +298,7 @@ public actor SSHAgentCoordinator {
         }
 
         // Only authenticated SSH payloads with an identified destination can redeem a remembered approval.
-        let destination = bindings.last?.hostKeyFingerprint ?? (caller.targetHost.isEmpty ? "" : enrichedCaller.targetHost)
+        let destination = bindings.last?.hostKeyFingerprint ?? unboundDestination
         let canApproveAutomatically = !enrichedCaller.isForwarded && caller.verifiedIdentity != nil
         var cacheKey: CacheKey?
         if case .approveForMinutes = matched.approvalPolicy, canApproveAutomatically,
@@ -476,7 +513,8 @@ public actor SSHAgentCoordinator {
             decision: decision,
             targetHost: targetHost,
             purpose: caller.signingPurpose,
-            verifiedCaller: caller.verifiedIdentity
+            verifiedCaller: caller.verifiedIdentity,
+            usesDefaultSSHConfig: caller.signingPurpose == .sshLogin ? caller.usesDefaultDestinationConfig : nil
         )
         await auditHandler(entry)
     }
@@ -733,7 +771,8 @@ public final class SSHAgentServer: @unchecked Sendable {
 
             switch msgType {
             case msgRequestIdentities:
-                let identities = runBlocking { await coordinator.advertisedIdentities(for: caller) }
+                let currentBindings = bindings
+                let identities = runBlocking { await coordinator.advertisedIdentities(for: caller, bindings: currentBindings) }
                 var w = SSHWireWriter()
                 w.writeByte(msgIdentitiesAnswer)
                 w.writeUInt32(UInt32(identities.count))

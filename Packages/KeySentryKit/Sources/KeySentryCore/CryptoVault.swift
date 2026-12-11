@@ -352,11 +352,13 @@ public actor VaultStore {
     }
 
     /// Serialize deletion with key removal and vault locking.
-    public func removeMigratedFile(at url: URL, snapshot: KeyFileSnapshot, fingerprint: String) throws {
+    public func removeMigratedFile(at url: URL, snapshot: KeyFileSnapshot, fingerprint: String,
+                                   validateConfiguration: @Sendable () throws -> Void = {}) throws {
         guard let payload else { throw VaultError.locked }
         guard payload.keys.contains(where: { $0.fingerprintSHA256 == fingerprint }) else {
             throw VaultError.ioFailed("保险库中未找到对应私钥，已保留原文件")
         }
+        try validateConfiguration()
         try snapshot.remove(at: url, fingerprint: fingerprint)
     }
 
@@ -402,6 +404,7 @@ public actor VaultStore {
         guard let current = payload, let vaultID else { throw VaultError.locked }
         try validateExportDestination(destinationURL)
         var exportPayload = current
+        exportPayload.verifiedSSHIdentities = []
         if let selectedKeyIDs {
             exportPayload.keys = current.keys.filter { selectedKeyIDs.contains($0.id) }
             exportPayload.hosts = current.hosts.filter { h in
@@ -467,6 +470,7 @@ public actor VaultStore {
         restored.keys = []
         restored.hosts = []
         restored.gitRoutes = []
+        restored.verifiedSSHIdentities = []
         var report = BackupImportReport()
         let keyIDs = Self.mergeRecords(source, into: &restored, localSSHHosts: localSSHHosts, report: &report)
         let validHostIDs = Set(restored.hosts.map(\.id))

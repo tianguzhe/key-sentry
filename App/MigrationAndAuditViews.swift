@@ -33,7 +33,7 @@ struct MigrationWizardView: View {
     }
 
     private var readyToShredKeys: [DiscoveredLocalKey] {
-        localKeys.filter(\.alreadyInVault)
+        localKeys.filter { appState.canShredMigratedFile($0) }
     }
 
     var body: some View {
@@ -116,7 +116,7 @@ struct MigrationWizardView: View {
                         HStack {
                             Image(systemName: appState.isTakeoverEnabled ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                                 .foregroundStyle(appState.isTakeoverEnabled ? Color.ksAccent : .ksWarning)
-                            Text(appState.isTakeoverEnabled ? "SSH 自动接管已启用" : "SSH 自动接管未启用，可在顶部的 Agent 设置中开启")
+                            Text(appState.isTakeoverEnabled ? "SSH 自动接管已启用" : "SSH 尚未载入托管配置，可在 Agent 设置里生成配置并复制 Include")
                         }
                         HStack(spacing: 10) {
                             Button("导出加密备份") {
@@ -149,7 +149,7 @@ struct MigrationWizardView: View {
                             VStack(alignment: .leading, spacing: 7) {
                                 Text("删除前请验证连接并备份")
                                     .font(.ksBody.weight(.semibold))
-                                Text("只有已迁入保险库的私钥文件可以删除。删除前会再次核对原文件和保险库中的密钥。")
+                                Text("请在 SSH Agent 自检中验证每把密钥的绑定主机。删除前会再次核对 SSH 配置与原文件。")
                                 Text("在 APFS 或 SSD 上，覆写无法保证物理擦除旧数据。请确认已开启 FileVault 全盘加密。")
                             }
                             .font(.ksBody)
@@ -169,7 +169,6 @@ struct MigrationWizardView: View {
                                 Label("删除 \(readyToShredKeys.count) 个已迁入的原文件", systemImage: "trash")
                             }
                             .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
-                            .disabled(!appState.isTakeoverEnabled)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -453,11 +452,7 @@ struct RiskAuditView: View {
                 }
             }
         } message: {
-            if !appState.isTakeoverEnabled {
-                Text("当前尚未启用 KeySentry SSH 自动接管。建议先在顶部的 Agent 设置中开启「SSH 自动接管」并验证连通后再删除原文件。删除文件：\(findingPendingShred?.targetPath ?? "")")
-            } else {
-                Text("该密钥已在 KeySentry 加密保险库托管，将覆写并删除原文件：\(findingPendingShred?.targetPath ?? "")")
-            }
+            Text("删除前会再次核对连接验证记录、SSH 配置和原文件。\n\(findingPendingShred?.targetPath ?? "")")
         }
     }
 
@@ -543,9 +538,14 @@ struct RiskAuditView: View {
         case .migrateToVault:
             Button("去迁移托管") { appState.performWorkspaceTask { await appState.remediate(finding) } }
                 .buttonStyle(WorkspaceButtonStyle())
-        case .shredPlaintextFile:
-            Button("销毁磁盘明文", role: .destructive) { findingPendingShred = finding }
-                .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
+        case .shredPlaintextFile(let item):
+            if appState.canShredMigratedFile(item) {
+                Button("销毁磁盘明文", role: .destructive) { findingPendingShred = finding }
+                    .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
+            } else {
+                Button("前往迁移验证") { appState.selectedSection = .migration }
+                    .buttonStyle(WorkspaceButtonStyle())
+            }
         case .rotateWeakKey:
             Button("轮换为 P-384") { appState.performWorkspaceTask { await appState.remediate(finding) } }
                 .buttonStyle(WorkspaceButtonStyle())
@@ -566,6 +566,8 @@ struct SigningAuditLogView: View {
     @State private var filter = OutcomeFilter.all
     @State private var expandedIDs: Set<UUID> = []
     @State private var exportError: String?
+    @State private var hostDraft: AuditHostDraft?
+    @State private var hostDraftReference: String?
     @FocusState private var focusedFilter: OutcomeFilter?
 
     private enum OutcomeFilter: String, CaseIterable, Identifiable {
@@ -719,6 +721,7 @@ struct SigningAuditLogView: View {
                                 Section {
                                     ForEach(group.entries) { entry in
                                         let isExpanded = expandedIDs.contains(entry.id)
+                                        let draft = isExpanded ? appState.payload.hostDraft(from: entry, defaultUser: NSUserName()) : nil
                                         let keyExists = entry.keyID.map { id in
                                             appState.payload.keys.contains { $0.id == id }
                                         } ?? false
@@ -740,6 +743,18 @@ struct SigningAuditLogView: View {
                                                 guard let keyID = entry.keyID else { return }
                                                 appState.selectedKeyID = keyID
                                                 appState.selectedSection = .keys
+                                            },
+                                            onAddHost: draft.map { candidate in
+                                                {
+                                                    appState.noteVaultActivity()
+                                                    let reference = entry.usesDefaultSSHConfig == true
+                                                        ? SSHConfigManager.approvalHost(for: candidate.originalHost, allowLiteralDestination: true) : nil
+                                                    let original = "原记录中的目标为 \(candidate.originalHost)。"
+                                                    hostDraftReference = original + (reference.map {
+                                                        "当前 SSH 配置参考 \($0.hostName)（端口 \($0.port)）。请核对后填写。"
+                                                    } ?? "请根据原连接核对并填写服务器地址和端口。")
+                                                    hostDraft = candidate
+                                                }
                                             }
                                         )
 
@@ -768,6 +783,11 @@ struct SigningAuditLogView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(exportError ?? "")
+        }
+        .sheet(item: $hostDraft) { host in
+            EditHostSheet(appState: appState, existing: nil, defaultKeyID: host.keyID,
+                          prefill: (host.alias, host.hostName, host.user, host.port),
+                          draftHint: hostDraftReference ?? "请根据原连接核对并填写服务器地址和端口。")
         }
     }
 
@@ -859,6 +879,7 @@ private struct AuditLogEntryRow: View {
     let canInspectKey: Bool
     let onToggle: () -> Void
     let onInspectKey: () -> Void
+    let onAddHost: (() -> Void)?
 
     @State private var isHovered = false
     @State private var copiedField: String?
@@ -1088,6 +1109,11 @@ private struct AuditLogEntryRow: View {
                             Text(verbatim: op)
                                 .font(.ksMono)
                                 .foregroundStyle(Color.ksMuted)
+                        }
+                        if let onAddHost {
+                            Button("添加为主机…", systemImage: "plus", action: onAddHost)
+                                .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                                .help("核对签名记录中的地址后再保存")
                         }
                     }
                 }
@@ -1338,9 +1364,6 @@ struct BackupAndExportView: View {
                             HStack(spacing: 8) {
                                 Label(item.rawValue, systemImage: item.icon)
                                 Spacer()
-                                if task == item {
-                                    Image(systemName: "checkmark").accessibilityHidden(true)
-                                }
                             }
                             .font(.ksLabel)
                             .foregroundStyle(task == item ? Color.ksAccent : Color.ksInk)
@@ -1690,12 +1713,13 @@ struct ConnectivityTestSheet: View {
     private func runTest() {
         let key = selectedKeyID.flatMap { id in appState.payload.keys.first(where: { $0.id == id }) }
         guard let target = connectionTarget else { return }
+        let alias = chosenHost?.alias ?? selectedAlias
         let isGit = target.user == "git"
         isTesting = true
         lastResult = nil
         appState.performWorkspaceTask {
             let res = await appState.testKeyConnectivity(key: key, user: target.user, host: target.hostName,
-                                                        port: target.port, isGitService: isGit)
+                                                        port: target.port, isGitService: isGit, configurationAlias: alias)
             if res.target == connectionTarget.map({ "\($0.user)@\($0.hostName):\($0.port)" })
                 && key?.id == selectedKeyID {
                 lastResult = res
@@ -1757,11 +1781,6 @@ struct KnownHostPicker: View {
                                 }
                                 .lineLimit(1).truncationMode(.middle)
                                 Spacer(minLength: 3)
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(Color.ksAccent)
-                                    .opacity(selected ? 1 : 0)
-                                    .frame(width: 16)
-                                    .accessibilityHidden(true)
                             }
                             .padding(.horizontal, 10)
                             .frame(height: Self.rowHeight)

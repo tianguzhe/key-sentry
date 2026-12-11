@@ -10,13 +10,19 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
     var prepareToQuit: (@MainActor () async -> Bool)?
     private var preparingToQuit = false
     var onReopenMainWindow: (@MainActor () -> Void)?
+    var onUserActivity: (@MainActor () -> Void)?
     /// Only true when the user clicks "退出 KeySentry" in the Menu Bar (or macOS is shutting down/logging out).
     var allowExplicitQuit: Bool = false
     private var powerOffObserver: NSObjectProtocol?
     private var windowCloseObserver: NSObjectProtocol?
+    private var activityMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         applyBrandIcon()
+        activityMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] event in
+            MainActor.assumeIsolated { self?.onUserActivity?() }
+            return event
+        }
         powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification,
             object: nil,
@@ -37,6 +43,10 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
                 self?.syncDockVisibility()
             }
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let activityMonitor { NSEvent.removeMonitor(activityMonitor) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -208,6 +218,7 @@ struct KeySentryApp: App {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
         }
+        appDelegate.onUserActivity = { [appState] in appState.noteVaultActivity() }
     }
 
     private var menuBarState: KeySentryMenuBarIcon.State {

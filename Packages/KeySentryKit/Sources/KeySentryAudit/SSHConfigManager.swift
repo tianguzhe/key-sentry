@@ -1,3 +1,5 @@
+import Darwin
+import CryptoKit
 import Foundation
 import KeySentryCore
 
@@ -39,24 +41,31 @@ public struct AgentConflict: Sendable, Equatable, Identifiable {
     /// Where it was found, e.g. "~/.ssh/config:12" or a socket path.
     public var location: String
     public var detail: String
+    public var sourceURL: URL?
 
-    public init(location: String, detail: String) {
+    public init(location: String, detail: String, sourceURL: URL? = nil) {
         self.location = location
         self.detail = detail
+        self.sourceURL = sourceURL
     }
 }
 
 public struct SSHAgentConfiguration: Sendable, Equatable {
+    public enum ManagedFile: Sendable, Equatable {
+        case missing, owned, foreign
+    }
     public enum Selection: Sendable, Equatable {
         case keySentry, environment, disabled, other(String), dynamic
     }
 
     public let selection: Selection
+    public let managedFile: ManagedFile
+    public var managedConfigExists: Bool { managedFile == .owned }
     public let includesManagedConfig: Bool
     public let identityFiles: [String]
 }
 
-/// Manages non-intrusive `~/.ssh/config.d/keysentry.conf` + single `Include` line + `.pub`-only exports.
+/// Generates KeySentry's configuration and public selectors. The user controls inclusion in their SSH config.
 public enum SSHConfigManager {
     private static let managedHeader = "# Managed by KeySentry — 请勿手工修改本文件（卸载时直接删除即可）"
 
@@ -71,10 +80,24 @@ public enum SSHConfigManager {
         systemConfig: URL? = URL(fileURLWithPath: "/etc/ssh/ssh_config"),
         socketURL: URL = KeySentryPaths.agentSocketURL
     ) throws -> SSHAgentConfiguration {
-        var records = try configRecords(from: configURL, includeManaged: true)
+        let sshDirectory = configURL.deletingLastPathComponent()
+        let directory = sshDirectory.appendingPathComponent("config.d", isDirectory: true)
+        let managed = directory.appendingPathComponent("keysentry.conf")
+        let managedFile: SSHAgentConfiguration.ManagedFile
+        do {
+            try validateManagedDirectory(sshDirectory)
+            try validateManagedDirectory(directory)
+            managedFile = try ownedManagedConfig(at: managed) ? .owned : .missing
+        } catch {
+            managedFile = .foreign
+        }
+        let managedPath = managed.resolvingSymlinksInPath().path
+        var includesManaged = false
+        var records = try configRecords(from: configURL, includeManaged: true) { file, scopes in
+            let include = ConfigRecord(keyword: "include", values: [], scopes: scopes)
+            if managedFile == .owned, file.path == managedPath, include.applies(to: alias) { includesManaged = true }
+        }
         if let systemConfig { records += try configRecords(from: systemConfig, includeManaged: true) }
-        let managed = configURL.deletingLastPathComponent().appendingPathComponent("config.d/keysentry.conf").resolvingSymlinksInPath()
-        let includesManaged = records.contains { $0.file?.resolvingSymlinksInPath() == managed }
         let active = records.filter { $0.applies(to: alias) }
         let identities = active.filter { $0.keyword == "identityfile" }.compactMap(\.values.first).map(expandTilde)
         let agent = active.first { $0.keyword == "identityagent" }?.values.first
@@ -99,7 +122,8 @@ public enum SSHConfigManager {
         } else {
             selection = .environment
         }
-        return SSHAgentConfiguration(selection: selection, includesManagedConfig: includesManaged, identityFiles: identities)
+        return SSHAgentConfiguration(selection: selection, managedFile: managedFile,
+                                     includesManagedConfig: includesManaged, identityFiles: identities)
     }
 
     public static func readExistingHosts(from configURL: URL = KeySentryPaths.sshConfigURL) throws -> [ParsedSSHHostEntry] {
@@ -114,7 +138,8 @@ public enum SSHConfigManager {
 
     /// A display hint only. Leave the endpoint unknown if runtime rules can change the destination.
     public static func approvalHost(for alias: String, from configURL: URL = KeySentryPaths.sshConfigURL,
-                                    systemConfig: URL? = URL(fileURLWithPath: "/etc/ssh/ssh_config")) -> ParsedSSHHostEntry? {
+                                    systemConfig: URL? = URL(fileURLWithPath: "/etc/ssh/ssh_config"),
+                                    allowLiteralDestination: Bool = false) -> ParsedSSHHostEntry? {
         do {
             var records = try configRecords(from: configURL, includeManaged: true)
             if let systemConfig { records += try configRecords(from: systemConfig, includeManaged: true) }
@@ -125,7 +150,8 @@ public enum SSHConfigManager {
                 if record.keyword == "canonicalizehostname", record.values.first?.lowercased() != "no" { return nil }
                 if ["hostname", "user", "port"].contains(record.keyword), record.scopes.contains([]) { return nil }
             }
-            guard let entry = parsedHosts(records).first(where: { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }),
+            let declared = parsedHosts(records).first { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }
+            guard let entry = declared ?? (allowLiteralDestination ? parsedHost(alias, active: records.filter { $0.applies(to: alias) }) : nil),
                   !entry.hostName.contains("%"), !entry.hostName.contains("$"), (1...65535).contains(entry.port) else { return nil }
             return entry
         } catch { return nil }
@@ -140,24 +166,32 @@ public enum SSHConfigManager {
         return aliases.compactMap { alias in
             let active = records.filter { $0.applies(to: alias) }
             guard active.contains(where: { $0.keyword == "host" && $0.values.contains(where: { $0.caseInsensitiveCompare(alias) == .orderedSame }) }) else { return nil }
-            func first(_ keyword: String) -> String? {
-                active.first { $0.keyword == keyword }?.values.first
-            }
-            let identities = active.filter { $0.keyword == "identityfile" }.compactMap { $0.values.first }.map(expandTilde)
-            return ParsedSSHHostEntry(alias: alias, hostName: first("hostname")?.replacingOccurrences(of: "%h", with: alias) ?? alias,
-                                      user: first("user") ?? NSUserName(), port: first("port").map { Int($0) ?? 0 } ?? 22,
-                                      identityFile: identities.first, serverAliveInterval: first("serveraliveinterval").flatMap(Int.init) ?? 0,
-                                      serverAliveCountMax: first("serveralivecountmax").flatMap(Int.init) ?? 3,
-                                      identityFiles: identities)
+            return parsedHost(alias, active: active)
         }
     }
 
-    private struct ConfigRecord {
+    private static func parsedHost(_ alias: String, active: [ConfigRecord]) -> ParsedSSHHostEntry {
+        func first(_ keyword: String) -> String? {
+            active.first { $0.keyword == keyword }?.values.first
+        }
+        let identities = active.filter { $0.keyword == "identityfile" }.compactMap { $0.values.first }.map(expandTilde)
+        return ParsedSSHHostEntry(alias: alias, hostName: first("hostname")?.replacingOccurrences(of: "%h", with: alias) ?? alias,
+                                  user: first("user") ?? NSUserName(), port: first("port").map { Int($0) ?? 0 } ?? 22,
+                                  identityFile: identities.first, serverAliveInterval: first("serveraliveinterval").flatMap(Int.init) ?? 0,
+                                  serverAliveCountMax: first("serveralivecountmax").flatMap(Int.init) ?? 3,
+                                  identityFiles: identities)
+    }
+
+    private struct ConfigRecord: Encodable {
         let keyword: String
         let values: [String]
         let scopes: [[String]]
         var file: URL?
         var line: Int = 0
+
+        func possiblyApplies(to alias: String) -> Bool {
+            ConfigRecord(keyword: keyword, values: values, scopes: scopes.filter { !$0.isEmpty }).applies(to: alias)
+        }
 
         func applies(to alias: String) -> Bool {
             scopes.allSatisfy { patterns in
@@ -175,7 +209,8 @@ public enum SSHConfigManager {
         }
     }
 
-    private static func configRecords(from url: URL, includeManaged: Bool) throws -> [ConfigRecord] {
+    private static func configRecords(from url: URL, includeManaged: Bool,
+                                      onRead: (URL, [[String]]) -> Void = { _, _ in }) throws -> [ConfigRecord] {
         let directory = url.deletingLastPathComponent()
         let managed = directory.appendingPathComponent("config.d/keysentry.conf").resolvingSymlinksInPath().path
         var records: [ConfigRecord] = []
@@ -185,7 +220,9 @@ public enum SSHConfigManager {
             guard (includeManaged || path != managed), stack.count < 16, stack.insert(path).inserted else { return }
             defer { stack.remove(path) }
             var scopes = enclosing
-            for (index, raw) in try readMainConfig(file).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
+            let contents = try readMainConfig(file)
+            onRead(URL(fileURLWithPath: path), enclosing)
+            for (index, raw) in contents.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
                 let line = raw.drop(while: \.isWhitespace)
                 let name = line.prefix { !$0.isWhitespace && $0 != "=" }
                 guard !name.isEmpty, !name.hasPrefix("#") else { continue }
@@ -248,7 +285,111 @@ public enum SSHConfigManager {
         return references
     }
 
-    /// Exports ONLY public keys (`.pub` & optional `-cert.pub`) to `~/.keysentry/pub/` and writes `~/.ssh/config.d/keysentry.conf` + top-level Include.
+    public static func managedIncludeDirective(sshDirectory: URL = KeySentryPaths.sshDirectory) -> String {
+        "Include \(quoteIfNeeded(sshDirectory.appendingPathComponent("config.d/keysentry.conf").path))"
+    }
+
+    public static func hasWildcardManagedInclude(sshDirectory: URL = KeySentryPaths.sshDirectory) throws -> Bool {
+        let records = try configRecords(from: sshDirectory.appendingPathComponent("config"), includeManaged: false)
+        return hasWildcardManagedInclude(in: records, sshDirectory: sshDirectory)
+    }
+
+    private static func hasWildcardManagedInclude(in records: [ConfigRecord], sshDirectory: URL) -> Bool {
+        let managed = sshDirectory.appendingPathComponent("config.d/keysentry.conf").resolvingSymlinksInPath().path
+        return records.filter { $0.keyword == "include" }.flatMap(\.values).contains { token in
+            guard token.contains(where: { "*?[".contains($0) }) else { return false }
+            let expanded = expandTilde(token)
+            let path = expanded.hasPrefix("/") ? expanded : sshDirectory.path + "/" + expanded
+            guard let wildcard = path.firstIndex(where: { "*?[".contains($0) }),
+                  let slash = path[..<wildcard].lastIndex(of: "/") else { return false }
+            let parent = URL(fileURLWithPath: String(path[...slash]), isDirectory: true).resolvingSymlinksInPath()
+            let pattern = parent.appendingPathComponent(String(path[path.index(after: slash)...])).path
+            return fnmatch(pattern, managed, FNM_PATHNAME) == 0
+        }
+    }
+
+    public static func gitRoutingConflicts(hosts: Set<String>, configURL: URL = KeySentryPaths.sshConfigURL) throws -> Set<String> {
+        guard !hosts.isEmpty else { return [] }
+        let records = try userAndSystemRecords(from: configURL)
+        return Set(hosts.filter { hasGitRoutingConflict(for: $0, in: records) })
+    }
+
+    /// Captures the parsed configuration used by migration verification. Reading it never evaluates Match exec.
+    public static func migrationConfigurationFingerprint(
+        from configURL: URL = KeySentryPaths.sshConfigURL,
+        systemConfig: URL? = URL(fileURLWithPath: "/etc/ssh/ssh_config"),
+        preserving source: URL? = nil
+    ) throws -> String {
+        var records = try configRecords(from: configURL, includeManaged: true)
+        if let systemConfig { records += try configRecords(from: systemConfig, includeManaged: true) }
+        let sourcePath = source?.resolvingSymlinksInPath().path
+        for record in records {
+            if record.keyword == "include", record.values.contains(where: { $0.contains("%") || $0.contains("$") }) {
+                throw VaultError.ioFailed("存在动态 Include，无法确认原私钥可安全移除。")
+            }
+            if let sourcePath, record.keyword == "identityfile", let token = record.values.first,
+               token.contains("%") || token.contains("$") ||
+                URL(fileURLWithPath: expandTilde(token)).resolvingSymlinksInPath().path == sourcePath {
+                throw VaultError.ioFailed("SSH 配置仍可能引用此私钥。请先更新对应的 IdentityFile。")
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let data = try encoder.encode(records)
+        return Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
+    /// Reads only host trust options for isolated SSH probes. No command-bearing options are copied.
+    public static func hostTrustArguments(
+        for alias: String,
+        configURL: URL = KeySentryPaths.sshConfigURL,
+        systemConfig: URL? = URL(fileURLWithPath: "/etc/ssh/ssh_config")
+    ) throws -> [String] {
+        var records = try configRecords(from: configURL, includeManaged: true)
+        if let systemConfig { records += try configRecords(from: systemConfig, includeManaged: true) }
+        let relevant = Set(["userknownhostsfile", "globalknownhostsfile", "hostkeyalias", "knownhostscommand"])
+        guard !records.contains(where: {
+            $0.possiblyApplies(to: alias) &&
+                ((relevant.contains($0.keyword) && $0.scopes.contains([])) ||
+                 ($0.keyword == "include" && $0.values.contains { $0.contains("%") || $0.contains("$") }))
+        }) else {
+            throw VaultError.ioFailed("主机信任来源依赖动态 SSH 配置，请使用「测试当前 SSH 配置」。")
+        }
+        let active = records.filter { $0.applies(to: alias) }
+        if let command = active.first(where: { $0.keyword == "knownhostscommand" }),
+           command.values.first?.lowercased() != "none" {
+            throw VaultError.ioFailed("此主机使用 KnownHostsCommand，请使用「测试当前 SSH 配置」。")
+        }
+        return ["userknownhostsfile", "globalknownhostsfile", "hostkeyalias"].flatMap { keyword -> [String] in
+            guard let record = active.first(where: { $0.keyword == keyword }), !record.values.isEmpty else { return [] }
+            let quoted = record.values.map { value in
+                let replacement = "$1" + NSRegularExpression.escapedTemplate(for: alias)
+                let resolved = value.replacingOccurrences(of: "(?<!%)((?:%%)*)%n", with: replacement, options: .regularExpression)
+                return "\"" + resolved.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+            }
+            return ["-o", "\(keyword)=\(quoted.joined(separator: " "))"]
+        }
+    }
+
+    private static func userAndSystemRecords(from configURL: URL) throws -> [ConfigRecord] {
+        try configRecords(from: configURL, includeManaged: false)
+            + configRecords(from: URL(fileURLWithPath: "/etc/ssh/ssh_config"), includeManaged: true)
+    }
+
+    private static func hasGitRoutingConflict(for host: String, in records: [ConfigRecord]) -> Bool {
+        records.contains { record in
+            guard record.possiblyApplies(to: host) else { return false }
+            switch record.keyword {
+            case "identityagent", "identityfile", "identitiesonly", "certificatefile": return true
+            case "controlpath": return record.values.first?.lowercased() != "none"
+            case "controlmaster": return !["no", "false"].contains(record.values.first?.lowercased() ?? "")
+            case "include": return record.values.contains { $0.contains("%") || $0.contains("$") }
+            default: return false
+            }
+        }
+    }
+
+    /// Exports only public keys and updates KeySentry's owned snippet.
     public static func syncManagedConfig(
         keys: [ManagedSSHKey],
         hosts: [ManagedHost],
@@ -258,7 +399,8 @@ public enum SSHConfigManager {
         agentSocketURL: URL = KeySentryPaths.agentSocketURL,
         // Opt-in: `Host *` makes every ssh connection use KeySentry, silently overriding other agents
         // (1Password, Secretive, gpg-agent, SSH_AUTH_SOCK) and breaking key auth whenever KeySentry isn't running.
-        enableGlobalIdentityAgent: Bool = false
+        enableGlobalIdentityAgent: Bool = false,
+        allowWildcardActivation: Bool = false
     ) throws {
         // Defense in depth: hosts and Git route hostnames are rendered verbatim into ssh_config, so refuse
         // to write anything if any entry could inject directives, even if an upstream entry point forgot to validate.
@@ -276,25 +418,41 @@ public enum SSHConfigManager {
         let fm = FileManager.default
         let configDDir = sshDirectory.appendingPathComponent("config.d", isDirectory: true)
         let managedConfURL = configDDir.appendingPathComponent("keysentry.conf")
-        // Write through symlinks: dotfile managers (stow, chezmoi, …) often link ~/.ssh/config, and an atomic
-        // write to the link path would replace the link with a regular file.
-        let mainConfigURL = sshDirectory.appendingPathComponent("config").resolvingSymlinksInPath()
-
-        let existingConfig = try readMainConfig(mainConfigURL)
-        let sourceAliases: Set<String>
-        if hosts.contains(where: { $0.inheritsSSHConfig == true }) {
-            sourceAliases = Set(try readExistingHosts(from: sshDirectory.appendingPathComponent("config"), includeManaged: false).map { $0.alias.lowercased() })
-        } else {
-            sourceAliases = []
+        try validateManagedDirectory(sshDirectory)
+        try validateManagedDirectory(configDDir)
+        let owned = try ownedManagedConfig(at: managedConfURL)
+        let userConfig = sshDirectory.appendingPathComponent("config")
+        let userRecords = try configRecords(from: userConfig, includeManaged: false)
+        if !owned && !allowWildcardActivation && hasWildcardManagedInclude(in: userRecords, sshDirectory: sshDirectory) {
+            throw VaultError.ioFailed("现有 SSH 配置会通过通配 Include 立即载入此文件。请在 Agent 设置中确认启用。")
         }
+        let effectiveRecords = try userAndSystemRecords(from: userConfig)
+        let dynamicIncludes = userRecords.filter { record in
+            record.keyword == "include" && record.values.contains { $0.contains("%") || $0.contains("$") }
+        }
+        if enableGlobalIdentityAgent,
+           !dynamicIncludes.isEmpty || userRecords.contains(where: { $0.keyword == "identityagent" && $0.scopes.contains([]) }) {
+            throw VaultError.ioFailed("现有 SSH 配置含运行时 Agent 规则，无法安全设置默认 Agent。")
+        }
+        let sourceAliases = Set(parsedHosts(userRecords).map { $0.alias.lowercased() })
         func inherits(_ host: ManagedHost) -> Bool {
-            host.inheritsSSHConfig == true && sourceAliases.contains(host.alias.lowercased())
+            sourceAliases.contains(host.alias.lowercased())
+        }
+        func settingsAlreadySet(for target: String) -> Set<String> {
+            Set(userRecords.compactMap { record in
+                let scope = ConfigRecord(keyword: record.keyword, values: record.values, scopes: record.scopes.filter { !$0.isEmpty })
+                return scope.applies(to: target) ? record.keyword : nil
+            })
+        }
+        func hasDynamicInclude(for target: String) -> Bool {
+            dynamicIncludes.contains { record in
+                let scope = ConfigRecord(keyword: record.keyword, values: record.values, scopes: record.scopes.filter { !$0.isEmpty })
+                return scope.applies(to: target)
+            }
         }
 
-        try fm.createDirectory(at: sshDirectory, withIntermediateDirectories: true)
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sshDirectory.path)
-        try fm.createDirectory(at: configDDir, withIntermediateDirectories: true)
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: configDDir.path)
+        try fm.createDirectory(at: sshDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: configDDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(at: pubDirectory, withIntermediateDirectories: true)
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: pubDirectory.path)
 
@@ -348,22 +506,28 @@ public enum SSHConfigManager {
                 .filter { pubPathByKeyID[$0.keyID] != nil }
                 .map(\.normalizedHost)
         )
+        let blockedRoutes = routedHosts.filter { Self.hasGitRoutingConflict(for: $0, in: effectiveRecords) }
 
-        func appendIdentity(for host: ManagedHost) {
+        func appendIdentity(for host: ManagedHost, settings: Set<String>) {
+            guard !settings.contains("identityagent") else { return }
             lines.append("    IdentityAgent \(socketPath)")
-            if let kid = host.keyID, let pubURL = pubPathByKeyID[kid] {
+            if !settings.contains("identityfile"), let kid = host.keyID, let pubURL = pubPathByKeyID[kid] {
                 lines.append("    IdentityFile \(quoteIfNeeded(pubURL.path))")
-                if let certURL = certPathByKeyID[kid] {
+                if !settings.contains("certificatefile"), let certURL = certPathByKeyID[kid] {
                     lines.append("    CertificateFile \(quoteIfNeeded(certURL.path))")
                 }
-                lines.append("    IdentitiesOnly yes")
+                if !settings.contains("identitiesonly") { lines.append("    IdentitiesOnly yes") }
             }
         }
 
         // For hosts with dynamic Git path routes, let KeySentry's agent choose the single matching identity
         // per `git-upload-pack` / `git-receive-pack` repo path, disable default disk keys (`IdentityFile none`),
         // and disable ControlMaster so different orgs on the same host never reuse a multiplexed SSH session.
-        func appendRoutedGitIdentity() {
+        func appendRoutedGitIdentity(for target: String) {
+            guard !blockedRoutes.contains(target) else {
+                lines.append("    # KeySentry 路由暂停，现有 SSH 设置与独立选键冲突")
+                return
+            }
             lines.append("    IdentityAgent \(socketPath)")
             lines.append("    IdentityFile none")
             lines.append("    IdentitiesOnly no")
@@ -371,34 +535,36 @@ public enum SSHConfigManager {
             lines.append("    ControlPath none")
         }
 
-        for host in hosts {
+        for host in hosts where !hasDynamicInclude(for: host.alias) {
+            let settings = settingsAlreadySet(for: host.alias)
             lines.append("Host \(host.alias)")
             if inherits(host) {
                 // Leave username, port, address, keepalives and unbound identities to the original SSH rules.
-                if routedHosts.contains(host.alias.lowercased()) { appendRoutedGitIdentity() }
-                else if host.keyID != nil { appendIdentity(for: host) }
+                if routedHosts.contains(host.alias.lowercased()) { appendRoutedGitIdentity(for: host.alias.lowercased()) }
+                else if host.keyID != nil { appendIdentity(for: host, settings: settings) }
                 lines.append("")
                 continue
             }
-            lines.append("    HostName \(host.hostName)")
-            lines.append("    User \(host.user)")
-            if host.port != 22 {
+            if !settings.contains("hostname") { lines.append("    HostName \(host.hostName)") }
+            if !settings.contains("user") { lines.append("    User \(host.user)") }
+            if host.port != 22 && !settings.contains("port") {
                 lines.append("    Port \(host.port)")
             }
             if routedHosts.contains(host.alias.lowercased()) {
-                appendRoutedGitIdentity()
+                appendRoutedGitIdentity(for: host.alias.lowercased())
             } else {
-                appendIdentity(for: host)
+                appendIdentity(for: host, settings: settings)
             }
             if host.serverAliveInterval > 0 {
-                lines.append("    ServerAliveInterval \(host.serverAliveInterval)")
-                lines.append("    ServerAliveCountMax \(max(1, host.serverAliveCountMax))")
+                if !settings.contains("serveraliveinterval") { lines.append("    ServerAliveInterval \(host.serverAliveInterval)") }
+                if !settings.contains("serveralivecountmax") { lines.append("    ServerAliveCountMax \(max(1, host.serverAliveCountMax))") }
             }
             let extra = host.extraOptions.trimmingCharacters(in: .whitespacesAndNewlines)
             if !extra.isEmpty {
                 for extraLine in extra.components(separatedBy: .newlines) {
                     let t = extraLine.trimmingCharacters(in: .whitespaces)
-                    if !t.isEmpty { lines.append("    \(t)") }
+                    let option = t.prefix { !$0.isWhitespace && $0 != "=" }.lowercased()
+                    if !t.isEmpty, !settings.contains(option) { lines.append("    \(t)") }
                 }
             }
             lines.append("")
@@ -410,46 +576,52 @@ public enum SSHConfigManager {
         let hostsByAddress = Dictionary(grouping: hosts) { $0.hostName.lowercased() }
         for host in hosts {
             let address = host.hostName.lowercased()
-            guard !(inherits(host) && host.keyID == nil), !aliases.contains(address), !routedHosts.contains(address), hostsByAddress[address]?.count == 1 else { continue }
+            guard !(inherits(host) && host.keyID == nil), !aliases.contains(address), !routedHosts.contains(address),
+                  !hasDynamicInclude(for: address), hostsByAddress[address]?.count == 1 else { continue }
             lines.append("Host \(host.hostName)")
-            appendIdentity(for: host)
+            appendIdentity(for: host, settings: settingsAlreadySet(for: host.hostName))
             lines.append("")
         }
 
-        for routedHost in routedHosts.sorted() where !aliases.contains(routedHost) {
+        for routedHost in routedHosts.sorted() where !aliases.contains(routedHost) && !hasDynamicInclude(for: routedHost) {
             lines.append("# Git 路径动态路由（按仓库路径自动选键，免主机别名）")
             lines.append("Host \(routedHost)")
-            appendRoutedGitIdentity()
+            appendRoutedGitIdentity(for: routedHost)
             lines.append("")
         }
 
         if enableGlobalIdentityAgent {
-            lines.append("Host *")
+            // Apply the fallback on the final pass, after the user's normal IdentityAgent settings.
+            let excluded = blockedRoutes.sorted().map { "!\($0)" }
+            let targets = (["*"] + excluded).joined(separator: ",")
+            lines.append(excluded.isEmpty ? "Match final" : "Match final originalhost \(targets)")
             lines.append("    IdentityAgent \(socketPath)")
             lines.append("")
         }
 
         let rendered = lines.joined(separator: "\n")
+        try validateManagedDirectory(configDDir)
+        _ = try ownedManagedConfig(at: managedConfURL)
         try Data(rendered.utf8).write(to: managedConfURL, options: .atomic)
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: managedConfURL.path)
-
-        // 3. Ensure top-level Include in ~/.ssh/config (idempotent, non-destructive, ignores commented-out lines)
-        let includeLine = "Include \(quoteIfNeeded(managedConfURL.path))"
-        if !hasActiveInclude(in: existingConfig, managedPath: managedConfURL.path) {
-            let prefix = includeLine + "\n"
-            try Data((prefix + existingConfig).utf8).write(to: mainConfigURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mainConfigURL.path)
-        }
     }
 
     public static func isTakeoverEnabled(sshDirectory: URL = KeySentryPaths.sshDirectory) -> Bool {
-        let managedConfURL = sshDirectory.appendingPathComponent("config.d/keysentry.conf")
-        let mainConfigURL = sshDirectory.appendingPathComponent("config")
-        guard FileManager.default.fileExists(atPath: managedConfURL.path),
-              let content = try? String(contentsOf: mainConfigURL, encoding: .utf8) else {
-            return false
+        managedConfigStatus(sshDirectory: sshDirectory).included
+    }
+
+    public static func managedConfigStatus(sshDirectory: URL = KeySentryPaths.sshDirectory) -> (available: Bool, included: Bool) {
+        let directory = sshDirectory.appendingPathComponent("config.d", isDirectory: true)
+        let managed = directory.appendingPathComponent("keysentry.conf")
+        do {
+            try validateManagedDirectory(sshDirectory)
+            try validateManagedDirectory(directory)
+            guard try ownedManagedConfig(at: managed) else { return (false, false) }
+        } catch {
+            return (false, false)
         }
-        return hasActiveInclude(in: content, managedPath: managedConfURL.path)
+        let config = try? agentConfiguration(for: "", configURL: sshDirectory.appendingPathComponent("config"), systemConfig: nil)
+        return (true, config?.includesManagedConfig == true)
     }
 
     private static func readMainConfig(_ url: URL) throws -> String {
@@ -462,60 +634,38 @@ public enum SSHConfigManager {
         }
     }
 
-    private static func hasActiveInclude(in content: String, managedPath: String) -> Bool {
-        for line in content.split(whereSeparator: \.isNewline) {
-            if removingInclude(from: line, managedPath: managedPath) != nil { return true }
-            let keyword = line.drop(while: \.isWhitespace).prefix { !$0.isWhitespace && $0 != "=" }.lowercased()
-            if keyword == "host" || keyword == "match" { break }
+    private static func validateManagedDirectory(_ url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) != 0 else {
+            guard info.st_mode & S_IFMT == S_IFDIR else {
+                throw VaultError.ioFailed("无法在符号链接或非目录路径下管理 SSH 配置：\(url.path)")
+            }
+            return
         }
-        return false
+        if errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
-    // Keep raw ranges so unrelated paths, quoting, whitespace and inline comments survive edits.
-    private static func removingInclude(from line: Substring, managedPath: String) -> String? {
-        let trimmed = line.drop(while: \.isWhitespace)
-        let keyword = trimmed.prefix { !$0.isWhitespace && $0 != "=" }
-        guard keyword.lowercased() == "include" else { return nil }
-        let tokens = configTokens(trimmed[keyword.endIndex...].drop { $0.isWhitespace || $0 == "=" })
-        let sshDirectory = URL(fileURLWithPath: managedPath).deletingLastPathComponent().deletingLastPathComponent()
-        let matches = tokens.filter { token in
-            let path = expandTilde(token.value)
-            return path.hasPrefix("/") ? path == managedPath : sshDirectory.appendingPathComponent(path).path == managedPath
+    /// A regular file with our header is the only existing snippet we may replace or remove.
+    private static func ownedManagedConfig(at url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) != 0 {
+            if errno == ENOENT { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        guard !matches.isEmpty else { return nil }
-        if matches.count == tokens.count, let last = tokens.last {
-            let tail = line[last.range.upperBound...].drop(while: \.isWhitespace)
-            return tail.isEmpty ? "" : String(line.prefix(while: \.isWhitespace)) + tail
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
+              (try? readMainConfig(url).split(whereSeparator: \.isNewline).first) == Substring(managedHeader) else {
+            throw VaultError.ioFailed("此文件不属于 KeySentry，已保留：\(url.path)")
         }
-        var edited = line
-        for token in matches.reversed() {
-            edited.removeSubrange(token.range)
-        }
-        return String(edited)
+        return true
     }
 
     public static func disableTakeover(sshDirectory: URL = KeySentryPaths.sshDirectory) throws {
-        let managed = sshDirectory.appendingPathComponent("config.d/keysentry.conf")
-        let main = sshDirectory.appendingPathComponent("config").resolvingSymlinksInPath()
-        let content = try readMainConfig(main)
-        var remaining = content[...]
-        var output = ""
-        while !remaining.isEmpty {
-            let end = remaining.firstIndex(where: \.isNewline) ?? remaining.endIndex
-            let next = end == remaining.endIndex ? end : remaining.index(after: end)
-            let line = remaining[..<end]
-            if let edited = removingInclude(from: line, managedPath: managed.path) {
-                if !edited.isEmpty { output += edited + remaining[end..<next] }
-            } else {
-                output += remaining[..<next]
-            }
-            remaining = remaining[next...]
-        }
-        if output != content { try Data(output.utf8).write(to: main, options: .atomic) }
-        do {
+        let directory = sshDirectory.appendingPathComponent("config.d", isDirectory: true)
+        try validateManagedDirectory(sshDirectory)
+        try validateManagedDirectory(directory)
+        let managed = directory.appendingPathComponent("keysentry.conf")
+        if try ownedManagedConfig(at: managed) {
             try FileManager.default.removeItem(at: managed)
-        } catch CocoaError.fileNoSuchFile {
-            // Already disabled.
         }
     }
 
@@ -531,12 +681,7 @@ public enum SSHConfigManager {
         ".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile", ".config/fish/config.fish",
     ]
 
-    /// Finds agent configuration that KeySentry's `IdentityAgent` lines would silently override.
-    ///
-    /// OpenSSH uses the first value it reads, and KeySentry's `Include` is the first line of `~/.ssh/config`, so its
-    /// `IdentityAgent` wins over the user's own `IdentityAgent` directives and over `SSH_AUTH_SOCK`. Reported:
-    /// `IdentityAgent` in `~/.ssh/config` and the files it includes (except KeySentry's own), well-known agent
-    /// sockets present on disk, and `SSH_AUTH_SOCK` assignments in shell startup files. Read-only, best effort.
+    /// Reports existing IdentityAgent directives, known socket paths, and shell startup assignments.
     public static func detectAgentConflicts(
         homeDirectory: URL = KeySentryPaths.homeDirectory,
         sshDirectory: URL = KeySentryPaths.sshDirectory,
@@ -583,7 +728,8 @@ public enum SSHConfigManager {
                     if URL(fileURLWithPath: agent).standardizedFileURL.path == ourSocket { continue }
                     conflicts.append(AgentConflict(
                         location: "\(display(path)):\(index + 1)",
-                        detail: "\(block ?? "全局设置") 指定了 IdentityAgent \(value)"
+                        detail: "\(block ?? "全局设置") 指定了 IdentityAgent \(value)",
+                        sourceURL: URL(fileURLWithPath: path)
                     ))
                 default:
                     break
@@ -607,7 +753,8 @@ public enum SSHConfigManager {
                 guard isSSHAuthSockAssignment(line) else { continue }
                 conflicts.append(AgentConflict(
                     location: "\(display(url.path)):\(index + 1)",
-                    detail: "Shell 启动文件设置了 SSH_AUTH_SOCK（\(line)）"
+                    detail: "Shell 启动文件设置了 SSH_AUTH_SOCK（\(line)）",
+                    sourceURL: url
                 ))
             }
         }

@@ -1,3 +1,4 @@
+import AppKit
 import KeySentryAudit
 import KeySentryCore
 import SwiftUI
@@ -8,6 +9,7 @@ struct AgentDiagnosticsView: View {
     @State private var hostID: UUID?
     @State private var status: LocalStatus?
     @State private var refreshCount = 0
+    @State private var confirmTakeover = false
 
     private struct LocalStatus: Sendable {
         let socket: String
@@ -42,19 +44,17 @@ struct AgentDiagnosticsView: View {
                     row("保险库", detail: appState.isUnlocked ? "已解锁" : "已锁定", passed: appState.isUnlocked)
                     if let status {
                         row("Agent socket", detail: status.socket, passed: status.socketOK)
-                        if selectedHost != nil {
-                            configurationRows(status)
-                        } else if let config = status.configuration {
-                            row("SSH 配置接管", detail: config.includesManagedConfig ? "已载入 KeySentry 托管配置" : "未载入 KeySentry 托管配置",
-                                passed: config.includesManagedConfig)
-                        } else if let error = status.configurationError {
-                            row("SSH 配置", detail: error, passed: false)
-                        }
+                        configurationRows(status)
                         if status.conflicts.isEmpty {
                             row("其他 Agent", detail: "未发现其他 Agent 配置", passed: true)
                         } else {
                             ForEach(status.conflicts) { conflict in
                                 row("其他 Agent · \(conflict.location)", detail: conflict.detail, passed: nil)
+                                if let source = conflict.sourceURL {
+                                    Button("在 Finder 中显示配置文件") { NSWorkspace.shared.activateFileViewerSelecting([source]) }
+                                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                                        .accessibilityHint(conflict.location)
+                                }
                             }
                         }
                     } else {
@@ -69,7 +69,10 @@ struct AgentDiagnosticsView: View {
             .frame(height: 260)
 
             WorkspaceSheetFooter {
-                Button("重新检查") { refreshCount += 1 }
+                Button("重新检查") {
+                    appState.refreshManagedSSHConfigStatus()
+                    refreshCount += 1
+                }
                     .buttonStyle(WorkspaceButtonStyle())
                 Spacer()
                 Button("完成") { dismiss() }
@@ -83,35 +86,75 @@ struct AgentDiagnosticsView: View {
         .task(id: Probe(alias: selectedHost?.alias ?? "", refreshCount: refreshCount)) {
             let alias = selectedHost?.alias ?? ""
             status = nil
-            let result = await Task.detached(priority: .utility) { Self.runLocalProbe(alias: alias) }.value
+            let result = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: Self.runLocalProbe(alias: alias))
+                }
+            }
             if !Task.isCancelled { status = result }
+        }
+        .confirmationDialog("生成托管 SSH 配置？", isPresented: $confirmTakeover, titleVisibility: .visible) {
+            Button("生成配置") {
+                appState.toggleTakeover(true, allowWildcardActivation: true)
+                refreshCount += 1
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("现有通配 Include 若匹配 keysentry.conf，生成后 SSH 会立即载入。否则可以复制 Include 并自行加入 SSH 配置。")
         }
     }
 
     @ViewBuilder
     private func configurationRows(_ status: LocalStatus) -> some View {
         if let config = status.configuration {
-            row("SSH 配置接管", detail: config.includesManagedConfig ? "已载入 KeySentry 托管配置" : "未载入 KeySentry 托管配置",
-                passed: config.includesManagedConfig)
-            switch config.selection {
-            case .keySentry: row("配置选择的 Agent", detail: "KeySentry", passed: true)
-            case .environment: row("配置选择的 Agent", detail: "由运行 SSH 的终端环境变量 SSH_AUTH_SOCK 决定", passed: nil)
-            case .disabled: row("配置选择的 Agent", detail: "此主机的 IdentityAgent 已关闭", passed: false)
-            case .other(let path): row("配置选择的 Agent", detail: path, passed: false)
-            case .dynamic: row("配置选择的 Agent", detail: "含运行时配置，请以下方实际登录结果为准", passed: nil)
+            switch config.managedFile {
+            case .owned: row("托管配置文件", detail: "已生成 keysentry.conf", passed: true)
+            case .missing: row("托管配置文件", detail: "尚未生成 keysentry.conf", passed: false)
+            case .foreign: row("托管配置文件", detail: "同名文件或路径已被其他配置占用", passed: false)
             }
-            if !config.identityFiles.isEmpty {
-                row("静态配置的身份文件", detail: config.identityFiles.joined(separator: "\n"), passed: nil)
+            row("SSH 配置 Include", detail: config.includesManagedConfig ? "已载入 KeySentry 托管配置" : "未载入 KeySentry 托管配置",
+                passed: config.includesManagedConfig)
+            if config.managedFile != .foreign && (!config.managedConfigExists || appState.configSyncError != nil) {
+                if let error = appState.configSyncError { row("同步结果", detail: error, passed: false) }
+                let wasEnabled = appState.hasManagedSSHConfig || config.managedConfigExists
+                Button(wasEnabled ? "重试同步" : "生成托管配置…") {
+                    if appState.hasManagedSSHConfig { syncConfiguration() } else { confirmTakeover = true }
+                }
+                .buttonStyle(WorkspaceButtonStyle())
+                .disabled(!appState.isUnlocked)
+            }
+            if config.managedConfigExists && !config.includesManagedConfig {
+                Button("复制 Include") { appState.copyManagedSSHInclude() }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .help("由你自行加入 SSH 配置。")
+            }
+            if selectedHost != nil {
+                switch config.selection {
+                case .keySentry: row("配置选择的 Agent", detail: "KeySentry", passed: true)
+                case .environment: row("配置选择的 Agent", detail: "由 SSH_AUTH_SOCK 决定。此处的登录测试以 KeySentry 为默认 Agent。", passed: nil)
+                case .disabled: row("配置选择的 Agent", detail: "此主机的 IdentityAgent 已关闭", passed: false)
+                case .other(let path): row("配置选择的 Agent", detail: path, passed: false)
+                case .dynamic: row("配置选择的 Agent", detail: "含运行时配置，请以下方实际登录结果为准", passed: nil)
+                }
+                if !config.identityFiles.isEmpty {
+                    row("静态配置的身份文件", detail: config.identityFiles.joined(separator: "\n"), passed: nil)
+                }
             }
         } else if let error = status.configurationError {
             row("SSH 配置", detail: error, passed: false)
         }
     }
 
+    private func syncConfiguration() {
+        appState.noteVaultActivity()
+        appState.retryConfigSync()
+        refreshCount += 1
+    }
+
     private func authenticationRow(_ host: ManagedHost) -> some View {
-        let check = appState.hostChecks[host.id]?[.login]
+        let check = appState.hostChecks[host.id]?[.publicKeyDiagnostic]
         return VStack(alignment: .leading, spacing: 7) {
-            row("远端登录", detail: check.map { appState.hostCheckLabel($0, kind: .login) } ?? "尚未执行",
+            row("远端公钥认证", detail: check.map { appState.hostCheckLabel($0, kind: .publicKeyDiagnostic) } ?? "尚未执行",
                 passed: check.flatMap { $0.running ? nil : !$0.failed })
             Button("测试实际登录") {
                 appState.performWorkspaceTask { await appState.testConfiguredLogin(host, diagnosePublicKey: true) }

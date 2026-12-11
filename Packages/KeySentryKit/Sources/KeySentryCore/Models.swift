@@ -855,6 +855,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var targetHost: String?
     public var purpose: SigningPurpose?
     public var verifiedCaller: SigningCallerIdentity?
+    public var usesDefaultSSHConfig: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -869,7 +870,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         decision: SigningDecision,
         targetHost: String? = nil,
         purpose: SigningPurpose? = nil,
-        verifiedCaller: SigningCallerIdentity? = nil
+        verifiedCaller: SigningCallerIdentity? = nil,
+        usesDefaultSSHConfig: Bool? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -884,6 +886,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         self.targetHost = targetHost
         self.purpose = purpose
         self.verifiedCaller = verifiedCaller
+        self.usesDefaultSSHConfig = usesDefaultSSHConfig
     }
 
     /// Returns `targetHost` if stored structurally, or falls back to extracting a `user@host[:port]` token from
@@ -905,6 +908,31 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
             }
         }
         return nil
+    }
+
+    public static func parseLoginTarget(_ raw: String) -> (user: String?, host: String, port: Int?)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("<") else { return nil }
+        let destination = trimmed.lowercased().hasPrefix("ssh://") ? trimmed.dropFirst(6) : trimmed[...]
+        let separator = destination.firstIndex(of: "@")
+        let user = separator.map { String(destination[..<$0]) }
+        let address = separator.map { destination[destination.index(after: $0)...] } ?? destination
+        guard !address.isEmpty, !address.contains("/"), !address.contains("@") else { return nil }
+
+        if address.hasPrefix("[") {
+            guard let bracket = address.firstIndex(of: "]") else { return nil }
+            let host = String(address.dropFirst()[..<bracket])
+            let suffix = address[address.index(after: bracket)...]
+            if suffix.isEmpty { return (user, host, nil) }
+            guard suffix.first == ":", let port = try? ManagedHost.parsePort(String(suffix.dropFirst())) else { return nil }
+            return (user, host, port)
+        }
+        if let colon = address.firstIndex(of: ":"), colon == address.lastIndex(of: ":") {
+            let suffix = address[address.index(after: colon)...]
+            guard let port = try? ManagedHost.parsePort(String(suffix)) else { return nil }
+            return (user, String(address[..<colon]), port)
+        }
+        return (user, String(address), nil)
     }
 
     /// Parses `callerChain`, `targetHost`, and `callerPath` into structured display fields for compact & expanded UI.
@@ -1176,12 +1204,33 @@ public struct KeyRotationPlan: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct VerifiedSSHIdentity: Codable, Sendable, Equatable {
+    public let host: String
+    public let user: String
+    public let port: Int
+    public let hostKeyFingerprint: String
+    public let keyID: UUID
+
+    public init(host: String, user: String, port: Int, hostKeyFingerprint: String, keyID: UUID) {
+        self.host = GitIdentityRoute.normalizeHost(host)
+        self.user = user
+        self.port = port
+        self.hostKeyFingerprint = hostKeyFingerprint
+        self.keyID = keyID
+    }
+
+    public func matches(host: String, user: String, port: Int) -> Bool {
+        self.host == GitIdentityRoute.normalizeHost(host) && self.user == user && self.port == port
+    }
+}
+
 public struct VaultPayload: Codable, Sendable, Equatable {
     public var version: Int
     public var keys: [ManagedSSHKey]
     public var hosts: [ManagedHost]
     public var gitRoutes: [GitIdentityRoute]
     public var auditLog: [SigningAuditEntry]
+    public var verifiedSSHIdentities: [VerifiedSSHIdentity]
     public var rotationPlans: [KeyRotationPlan]
     public var updatedAt: Date
 
@@ -1191,6 +1240,7 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         case hosts
         case gitRoutes
         case auditLog
+        case verifiedSSHIdentities
         case rotationPlans
         case updatedAt
     }
@@ -1201,6 +1251,7 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         hosts: [ManagedHost] = [],
         gitRoutes: [GitIdentityRoute] = [],
         auditLog: [SigningAuditEntry] = [],
+        verifiedSSHIdentities: [VerifiedSSHIdentity] = [],
         rotationPlans: [KeyRotationPlan] = [],
         updatedAt: Date = Date()
     ) {
@@ -1209,6 +1260,7 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         self.hosts = hosts
         self.gitRoutes = gitRoutes
         self.auditLog = auditLog
+        self.verifiedSSHIdentities = verifiedSSHIdentities
         self.rotationPlans = rotationPlans
         self.updatedAt = updatedAt
     }
@@ -1220,12 +1272,51 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         hosts = try c.decodeIfPresent([ManagedHost].self, forKey: .hosts) ?? []
         gitRoutes = try c.decodeIfPresent([GitIdentityRoute].self, forKey: .gitRoutes) ?? []
         auditLog = try c.decodeIfPresent([SigningAuditEntry].self, forKey: .auditLog) ?? []
+        verifiedSSHIdentities = Array((try c.decodeIfPresent([VerifiedSSHIdentity].self, forKey: .verifiedSSHIdentities) ?? []).prefix(100))
         rotationPlans = try c.decodeIfPresent([KeyRotationPlan].self, forKey: .rotationPlans) ?? []
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 }
 
+public struct AuditHostDraft: Sendable, Identifiable {
+    public let id: UUID
+    public let originalHost: String
+    public let alias: String
+    public var hostName: String
+    public let user: String
+    public var port: Int?
+    public let keyID: UUID
+}
+
 extension VaultPayload {
+    public func hostDraft(from entry: SigningAuditEntry, defaultUser: String) -> AuditHostDraft? {
+        guard entry.purpose == .sshLogin, !entry.parsedDetail.isForwarded,
+              [.approvedOnce, .approvedCached, .approvedAuto].contains(entry.decision),
+              let keyID = entry.keyID, keys.contains(where: { $0.id == keyID }),
+              let target = entry.resolvedTargetHost, let endpoint = SigningAuditEntry.parseLoginTarget(target) else { return nil }
+        let user = endpoint.user ?? defaultUser
+        let normalized = GitIdentityRoute.normalizeHost(endpoint.host)
+        guard !hosts.contains(where: {
+            $0.alias.caseInsensitiveCompare(endpoint.host) == .orderedSame
+                || (GitIdentityRoute.normalizeHost($0.hostName) == normalized && $0.user == user && $0.port == endpoint.port)
+        }) else { return nil }
+        let alias = GitHostCatalog.suggestedAlias(forHost: endpoint.host.replacingOccurrences(of: ":", with: "-"))
+        let recorded = ManagedHost(alias: alias, hostName: endpoint.host, user: user, port: endpoint.port ?? 22, keyID: keyID)
+        guard (try? recorded.validate()) != nil else { return nil }
+        return AuditHostDraft(id: entry.id, originalHost: endpoint.host, alias: alias, hostName: "", user: user,
+                              port: endpoint.port, keyID: keyID)
+    }
+
+    public mutating func rememberVerifiedSSHIdentity(_ identity: VerifiedSSHIdentity) {
+        guard !identity.host.isEmpty, !identity.user.isEmpty, (1...65535).contains(identity.port),
+              identity.hostKeyFingerprint.hasPrefix("SHA256:"),
+              keys.contains(where: { $0.id == identity.keyID }) else { return }
+        verifiedSSHIdentities.removeAll { $0.matches(host: identity.host, user: identity.user, port: identity.port) }
+        verifiedSSHIdentities = [identity] + verifiedSSHIdentities.filter { previous in
+            keys.contains { $0.id == previous.keyID }
+        }.prefix(99)
+    }
+
     public func gitRouteConflict(for route: GitIdentityRoute) -> String? {
         guard let other = gitRoutes.first(where: { $0.id != route.id && $0.routeKey == route.routeKey }) else { return nil }
         let name = keys.first { $0.id == other.keyID }?.name ?? "已移除的密钥"

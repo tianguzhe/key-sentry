@@ -633,12 +633,6 @@ struct WorkspaceRecordRow: View {
                     .foregroundStyle(Color.ksWarning)
                     .accessibilityLabel("有安全风险")
             }
-            if selected {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.ksAccent)
-                    .accessibilityHidden(true)
-            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
