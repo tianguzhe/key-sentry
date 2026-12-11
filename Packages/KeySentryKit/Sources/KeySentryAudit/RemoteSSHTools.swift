@@ -36,14 +36,29 @@ public struct RemoteSSHAuditReport: Sendable, Equatable {
 
 public enum RemoteSSHError: Error, LocalizedError, Sendable {
     case commandFailed(String)
+    case hostIdentityVerificationFailed(String, KnownHostEndpoint?)
     case knownHostsChanged
     case unreadableKnownHosts
 
     public var errorDescription: String? {
         switch self {
         case .commandFailed(let msg): return "远端 SSH 执行失败：\(msg)"
+        case .hostIdentityVerificationFailed(let details, _):
+            return details.isEmpty ? SSHPreAuthenticationFailure.hostIdentity.message
+                : "\(SSHPreAuthenticationFailure.hostIdentity.message)\n\(details)"
         case .knownHostsChanged: return "known_hosts 已发生变化，请刷新后重试。"
         case .unreadableKnownHosts: return "无法读取 known_hosts 的文本内容。"
+        }
+    }
+}
+
+public enum SSHPreAuthenticationFailure: Sendable, Equatable {
+    case hostIdentity, network
+
+    public var message: String {
+        switch self {
+        case .hostIdentity: "主机密钥校验失败，尚未尝试用户密钥"
+        case .network: "未能连接服务器，尚未尝试用户密钥"
         }
     }
 }
@@ -68,6 +83,28 @@ public struct KnownHostTarget: Sendable, Equatable, Identifiable {
     }
 }
 
+public struct KnownHostKeyComparison: Sendable {
+    public enum Status: String, Sendable {
+        case matches = "指纹匹配"
+        case different = "同算法指纹不同"
+        case unknown = "本机没有同算法记录"
+        case notObserved = "本次未探测到该算法"
+        case revoked = "命中已撤销密钥"
+        case policy = "需要另行核对信任规则"
+    }
+
+    public struct Key: Identifiable, Sendable {
+        public let algorithm: String
+        public let fingerprint: String
+        public let status: Status
+        public var id: String { "\(algorithm)|\(fingerprint)|\(status.rawValue)" }
+    }
+
+    public let endpoint: KnownHostEndpoint
+    public let remoteKeys: [Key]
+    public let localKeys: [Key]
+}
+
 public struct SSHConnectivityResult: Sendable, Equatable {
     public var succeeded: Bool
     public var target: String
@@ -76,6 +113,7 @@ public struct SSHConnectivityResult: Sendable, Equatable {
     public var summary: String
     public var rawOutput: String
     public var verifiedHostKeyFingerprint: String?
+    public var preAuthenticationFailure: SSHPreAuthenticationFailure?
 
     public init(
         succeeded: Bool,
@@ -84,7 +122,8 @@ public struct SSHConnectivityResult: Sendable, Equatable {
         matchedKeyID: UUID? = nil,
         summary: String,
         rawOutput: String,
-        verifiedHostKeyFingerprint: String? = nil
+        verifiedHostKeyFingerprint: String? = nil,
+        preAuthenticationFailure: SSHPreAuthenticationFailure? = nil
     ) {
         self.succeeded = succeeded
         self.target = target
@@ -93,6 +132,7 @@ public struct SSHConnectivityResult: Sendable, Equatable {
         self.summary = summary
         self.rawOutput = rawOutput
         self.verifiedHostKeyFingerprint = verifiedHostKeyFingerprint
+        self.preAuthenticationFailure = preAuthenticationFailure
     }
 }
 
@@ -103,6 +143,66 @@ public enum RemoteSSHTools {
         "-o", "UpdateHostKeys=no",
         "-o", "CheckHostIP=no",
     ]
+
+    /// Observe the endpoint's public host keys without attempting user authentication.
+    public static func compareKnownHostKeys(
+        at endpoint: KnownHostEndpoint, in file: KnownHostsFile
+    ) throws -> KnownHostKeyComparison {
+        let result = try ProcessRunner.run("/usr/bin/ssh-keyscan",
+            arguments: ["-T", "5", "-p", String(endpoint.port), "--", endpoint.host], timeout: 10)
+        let comparison = compareKnownHostKeys(at: endpoint, local: file.records, scanOutput: result.stdout)
+        guard !comparison.remoteKeys.isEmpty else {
+            let details = result.stderr.split(whereSeparator: \.isNewline)
+                .filter { !$0.hasPrefix("#") }.prefix(2).joined(separator: "\n")
+            throw RemoteSSHError.commandFailed(details.isEmpty
+                ? "未收到主机密钥，请检查地址、端口或网络。" : "未收到主机密钥。\n\(details)")
+        }
+        return comparison
+    }
+
+    static func compareKnownHostKeys(at endpoint: KnownHostEndpoint, local records: [KnownHostRecord],
+                                     scanOutput: String) -> KnownHostKeyComparison {
+        let local = records.filter { $0.applies(to: endpoint) && $0.fingerprint != nil }
+        let observed = KnownHostsFile.parse(Data(scanOutput.utf8)).filter {
+            $0.kind == .hostKey && !$0.isDuplicate && $0.applies(to: endpoint) && $0.fingerprint != nil
+        }
+        let savedKeys = local.filter { $0.kind == .hostKey }
+        let revoked = local.filter { $0.kind == .revoked }
+
+        let remoteKeys: [KnownHostKeyComparison.Key] = observed.compactMap { key in
+            guard let fingerprint = key.fingerprint else { return nil }
+            let peers = savedKeys.filter { $0.keyType == key.keyType }
+            let status: KnownHostKeyComparison.Status
+            if revoked.contains(where: { $0.fingerprint == fingerprint }) {
+                status = .revoked
+            } else if peers.contains(where: { $0.fingerprint == fingerprint }) {
+                status = .matches
+            } else {
+                status = peers.isEmpty ? .unknown : .different
+            }
+            return .init(algorithm: key.keyType, fingerprint: fingerprint, status: status)
+        }
+        var shown = Set<String>()
+        let localKeys: [KnownHostKeyComparison.Key] = local.compactMap { key in
+            guard let fingerprint = key.fingerprint else { return nil }
+            let peers = observed.filter { $0.keyType == key.keyType }
+            let status: KnownHostKeyComparison.Status
+            if key.kind == .revoked {
+                status = peers.contains(where: { $0.fingerprint == fingerprint }) ? .revoked : .policy
+            } else if key.kind != .hostKey {
+                status = .policy
+            } else if revoked.contains(where: { $0.fingerprint == fingerprint }) {
+                status = .revoked
+            } else if peers.contains(where: { $0.fingerprint == fingerprint }) {
+                status = .matches
+            } else {
+                status = peers.isEmpty ? .notObserved : .different
+            }
+            let item = KnownHostKeyComparison.Key(algorithm: key.keyType, fingerprint: fingerprint, status: status)
+            return shown.insert(item.id).inserted ? item : nil
+        }
+        return KnownHostKeyComparison(endpoint: endpoint, remoteKeys: remoteKeys, localKeys: localKeys)
+    }
 
     /// Parses unhashed hosts from `~/.ssh/known_hosts` and merges user/port hints from `~/.ssh/config`.
     public static func discoverKnownHostTargets(
@@ -125,7 +225,7 @@ public enum RemoteSSHTools {
 
         // First include known_hosts entries
         let knownURL = sshDirectory.appendingPathComponent("known_hosts")
-        if let text = try? String(contentsOf: knownURL, encoding: .utf8) {
+        if let file = try? KeyFileSnapshot.read(at: knownURL), let text = String(data: file.data, encoding: .utf8) {
             for rawLine in text.components(separatedBy: .newlines) {
                 guard let hostField = knownHostField(in: rawLine) else { continue }
                 for token in rawLine[hostField].split(separator: ",") {
@@ -157,16 +257,11 @@ public enum RemoteSSHTools {
     @discardableResult
     public static func removeKnownHost(
         _ target: KnownHostTarget,
-        sshDirectory: URL = KeySentryPaths.sshDirectory
+        sshDirectory: URL = KeySentryPaths.sshDirectory,
+        backupDirectory: URL? = nil
     ) throws -> Bool {
-        let url = sshDirectory.appendingPathComponent("known_hosts").resolvingSymlinksInPath()
-        let original: Data
-        do {
-            original = try Data(contentsOf: url)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return false
-        }
-        guard let text = String(data: original, encoding: .utf8) else {
+        let file = try KnownHostsFile.load(from: sshDirectory.appendingPathComponent("known_hosts"))
+        guard let text = String(data: file.original, encoding: .utf8) else {
             throw RemoteSSHError.unreadableKnownHosts
         }
         var changed = false
@@ -185,8 +280,7 @@ public enum RemoteSSHTools {
             return line
         }
         guard changed else { return false }
-        guard try Data(contentsOf: url) == original else { throw RemoteSSHError.knownHostsChanged }
-        try Data(updated.joined(separator: "\n").utf8).write(to: url, options: .atomic)
+        try file.replace(with: Data(updated.joined(separator: "\n").utf8), backupTo: backupDirectory)
         return true
     }
 
@@ -284,7 +378,7 @@ public enum RemoteSSHTools {
             let cleanBanner = stripSSHDebugLines(from: [res.stdout, res.stderr].filter { !$0.isEmpty }.joined(separator: "\n"))
             if let failure = preAuthenticationFailure(in: res.stderr) {
                 return SSHConnectivityResult(succeeded: false, target: "\(user)@\(host):\(port)", keyName: "自动匹配",
-                                             summary: failure, rawOutput: cleanBanner)
+                                             summary: failure.message, rawOutput: cleanBanner, preAuthenticationFailure: failure)
             }
 
             let eval = evaluateConnectivityOutput(
@@ -325,14 +419,14 @@ public enum RemoteSSHTools {
         )
     }
 
-    static func preAuthenticationFailure(in stderr: String) -> String? {
+    static func preAuthenticationFailure(in stderr: String) -> SSHPreAuthenticationFailure? {
         guard !stderr.split(whereSeparator: \.isNewline).contains(where: isCompletedPublicKeyAuth) else { return nil }
         let text = stderr.lowercased()
         if text.contains("host key verification failed") || text.contains("remote host identification has changed") {
-            return "主机密钥校验失败，尚未尝试用户密钥"
+            return .hostIdentity
         }
         if ["could not resolve hostname", "operation timed out", "connection refused", "connection timed out"].contains(where: text.contains) {
-            return "未能连接服务器，尚未尝试用户密钥"
+            return .network
         }
         return nil
     }
@@ -448,7 +542,8 @@ public enum RemoteSSHTools {
                                                stdout: String, stderr: String, isGitService: Bool) -> SSHConnectivityResult {
         let cleanBanner = stripSSHDebugLines(from: [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n"))
         if let failure = preAuthenticationFailure(in: stderr) {
-            return SSHConnectivityResult(succeeded: false, target: target, keyName: key.name, summary: failure, rawOutput: cleanBanner)
+            return SSHConnectivityResult(succeeded: false, target: target, keyName: key.name,
+                                         summary: failure.message, rawOutput: cleanBanner, preAuthenticationFailure: failure)
         }
         guard stderr.split(whereSeparator: \.isNewline).contains(where: isCompletedPublicKeyAuth) else {
             return SSHConnectivityResult(succeeded: false, target: target, keyName: key.name,
@@ -645,6 +740,12 @@ public enum RemoteSSHTools {
             "hostname",
         ]
         let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL, onLaunch: onLaunch)
+        if preAuthenticationFailure(in: res.stderr) == .hostIdentity {
+            let endpoint = await Task.detached(priority: .utility) {
+                SSHConfigManager.approvalHost(for: alias).flatMap { KnownHostEndpoint(host: $0.hostName, port: $0.port) }
+            }.value
+            throw RemoteSSHError.hostIdentityVerificationFailed(stripSSHDebugLines(from: res.stderr), endpoint)
+        }
         if diagnosePublicKey {
             if let expectedAgentFingerprint {
                 guard authenticatedAgentKeyFingerprint(from: res.stderr) == expectedAgentFingerprint else {

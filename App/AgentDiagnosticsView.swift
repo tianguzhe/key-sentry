@@ -160,6 +160,9 @@ struct AgentDiagnosticsView: View {
         return VStack(alignment: .leading, spacing: 7) {
             row("远端公钥认证", detail: check.map { appState.hostCheckLabel($0, kind: .publicKeyDiagnostic) } ?? "尚未执行",
                 passed: check.flatMap { $0.running ? nil : !$0.failed })
+            if let check, check.hostIdentityFailed {
+                HostFingerprintCheckButton(endpoint: check.hostKeyEndpoint)
+            }
             Button("测试实际登录") {
                 appState.performWorkspaceTask { await appState.testConfiguredLogin(host, diagnosePublicKey: true) }
             }

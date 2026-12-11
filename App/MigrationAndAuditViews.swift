@@ -1568,6 +1568,9 @@ struct ConnectivityTestSheet: View {
                             .font(.ksLabel)
                             .foregroundStyle(result.succeeded ? Color.ksSuccess : .ksDanger)
                     }
+                    if result.preAuthenticationFailure == .hostIdentity, let target = connectionTarget {
+                        HostFingerprintCheckButton(endpoint: KnownHostEndpoint(host: target.hostName, port: target.port))
+                    }
                     if !result.rawOutput.isEmpty {
                         ScrollView {
                             Text(result.rawOutput)
@@ -1725,6 +1728,7 @@ struct KnownHostPicker: View {
     @State private var pendingRemoval: KnownHostTarget?
     @State private var error: String?
     @State private var status: String?
+    @State private var isRemoving = false
 
     private var filteredTargets: [KnownHostTarget] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1792,7 +1796,7 @@ struct KnownHostPicker: View {
             WorkspaceSheetFooter {
                 Button("删除记录…", role: .destructive) { pendingRemoval = selectedTarget }
                     .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
-                    .disabled(selectedTarget == nil)
+                    .disabled(selectedTarget == nil || isRemoving)
                 Spacer()
                 Button("关闭") { dismiss() }
                     .buttonStyle(WorkspaceButtonStyle())
@@ -1816,10 +1820,10 @@ struct KnownHostPicker: View {
             get: { pendingRemoval != nil },
             set: { if !$0 { pendingRemoval = nil } }
         ), presenting: pendingRemoval) { target in
-            Button("删除", role: .destructive) { delete(target) }
+            Button("删除", role: .destructive) { Task { await delete(target) } }
             Button("取消", role: .cancel) {}
         } message: { target in
-            Text("将从 ~/.ssh/known_hosts 移除 \(target.address) 已保存的主机密钥。此操作影响该地址和端口上的所有账号，下次连接会重新核验主机身份。")
+            Text("将从 ~/.ssh/known_hosts 移除 \(target.address) 已保存的主机密钥。此操作影响该地址和端口上的所有账号。删除前会备份原文件。")
         }
     }
 
@@ -1828,11 +1832,17 @@ struct KnownHostPicker: View {
         if let selection, !targets.contains(where: { $0.id == selection }) { self.selection = nil }
     }
 
-    private func delete(_ target: KnownHostTarget) {
+    private func delete(_ target: KnownHostTarget) async {
+        guard !isRemoving else { return }
+        isRemoving = true
+        defer { isRemoving = false }
         status = nil
         error = nil
         do {
-            if try RemoteSSHTools.removeKnownHost(target) {
+            let removed = try await Task.detached(priority: .utility) {
+                try RemoteSSHTools.removeKnownHost(target, backupDirectory: KnownHostsFile.backupDirectory)
+            }.value
+            if removed {
                 status = "已删除 \(target.address) 的主机记录"
             } else {
                 status = "这条主机记录已被移除"

@@ -1048,6 +1048,7 @@ private enum HostKind {
 struct HostsWorkspaceView: View {
     @Bindable var appState: AppState
     @State private var showAddHost = false
+    @State private var showKnownHosts = false
     @State private var editingRoute: GitIdentityRoute?
     @State private var showAddRoute = false
     @State private var addRoutePrefillHost = "github.com"
@@ -1064,7 +1065,7 @@ struct HostsWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: appState.selectedHostsTab == .gitRoutes ? "Git 路径路由" : "SSH 主机", subtitle: appState.selectedHostsTab == .gitRoutes ? "按仓库路径为 Git 选择 SSH 密钥。" : hostsSubtitle) {
+            WorkspacePageHeader(title: pageTitle, subtitle: pageSubtitle) {
                 HStack(spacing: 10) {
                     WorkspaceSegmentedControl(title: "主机视图", options: HostsSubTab.allCases,
                                               selection: $appState.selectedHostsTab) { $0.title }
@@ -1074,7 +1075,7 @@ struct HostsWorkspaceView: View {
                             Label("添加主机", systemImage: "plus")
                         }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                    } else if !appState.payload.gitRoutes.isEmpty {
+                    } else if appState.selectedHostsTab == .gitRoutes && !appState.payload.gitRoutes.isEmpty {
                         Button {
                             addRoutePrefillHost = "github.com"
                             showAddRoute = true
@@ -1083,6 +1084,10 @@ struct HostsWorkspaceView: View {
                         }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                         .disabled(appState.payload.keys.isEmpty)
+                    }
+
+                    WorkspaceMenu("更多", icon: "ellipsis") {
+                        Button("管理已知主机…") { showKnownHosts = true }
                     }
                 }
             }
@@ -1146,6 +1151,32 @@ struct HostsWorkspaceView: View {
         }
         .sheet(item: $editingRoute) { route in
             EditGitRouteSheet(appState: appState, existing: route)
+        }
+        .sheet(isPresented: $showKnownHosts) {
+            VStack(alignment: .leading, spacing: 14) {
+                WorkspaceSheetHeader(title: "已知主机", icon: "key.horizontal", detail: "~/.ssh/known_hosts")
+                KnownHostsWorkspaceView().workspaceSurface(cornerRadius: 10)
+                WorkspaceSheetFooter {
+                    Spacer()
+                    Button("完成") { showKnownHosts = false }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+            .padding(24)
+            .frame(width: 910, height: 560)
+            .background(Color.ksSurface)
+        }
+    }
+
+    private var pageTitle: String {
+        appState.selectedHostsTab == .hosts ? "SSH 主机" : appState.selectedHostsTab.title
+    }
+
+    private var pageSubtitle: String {
+        switch appState.selectedHostsTab {
+        case .hosts: hostsSubtitle
+        case .gitRoutes: "按仓库路径为 Git 选择 SSH 密钥。"
         }
     }
 
@@ -1226,6 +1257,9 @@ struct HostDetailInspector: View {
                                 Text(appState.hostCheckLabel(check, kind: kind)).font(.ksDetail).textSelection(.enabled)
                             }
                             .foregroundStyle(check.failed ? Color.ksDanger : Color.ksMuted)
+                            if check.hostIdentityFailed {
+                                HostFingerprintCheckButton(endpoint: check.hostKeyEndpoint)
+                            }
                         }
                     }
                 }

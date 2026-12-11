@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		0DC9174E6E340356F94954D8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */; };
+		2F04E95DD9C84891C20C0C69 /* KnownHostsWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C565785CF37AA99F324DAE9E /* KnownHostsWorkspaceView.swift */; };
 		3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */; };
 		3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0322732D36F496B457CEDB1 /* AppState.swift */; };
 		436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */; };
@@ -33,6 +34,7 @@
 		AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MigrationAndAuditViews.swift; sourceTree = "<group>"; };
 		B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeySentryApp.swift; sourceTree = "<group>"; };
 		C0322732D36F496B457CEDB1 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		C565785CF37AA99F324DAE9E /* KnownHostsWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnownHostsWorkspaceView.swift; sourceTree = "<group>"; };
 		CD036994D7803422D46D2F13 /* KeySentry.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KeySentry.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		DD5BBD92D8E604A29C9042D6 /* AgentDiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentDiagnosticsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -76,6 +78,7 @@
 				2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */,
 				67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */,
 				B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */,
+				C565785CF37AA99F324DAE9E /* KnownHostsWorkspaceView.swift */,
 				39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */,
 				AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */,
 				9DBB7117B31948DC507BA491 /* OrderedHostList.swift */,
@@ -174,6 +177,7 @@
 				3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */,
 				49C45E3C898A4224E819F1E0 /* KeySentryApp.swift in Sources */,
 				436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */,
+				2F04E95DD9C84891C20C0C69 /* KnownHostsWorkspaceView.swift in Sources */,
 				4A816F0F5023ABD5F6CA2916 /* MainWorkspaceView.swift in Sources */,
 				3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */,
 				537D4D01AEC59728F48A613B /* OrderedHostList.swift in Sources */,

@@ -71,6 +71,8 @@ final class HostCheck {
     var pid: Int32?
     var result: String?
     var failed = false
+    var hostIdentityFailed = false
+    var hostKeyEndpoint: KnownHostEndpoint?
     var migrationVerification: (fingerprint: String, configuration: String)?
     var running: Bool { result == nil }
 
@@ -1796,6 +1798,10 @@ public final class AppState {
             check.result = result
         } catch {
             check.failed = true
+            if let error = error as? RemoteSSHError, case .hostIdentityVerificationFailed(_, let endpoint) = error {
+                check.hostIdentityFailed = true
+                check.hostKeyEndpoint = endpoint
+            }
             check.result = error.localizedDescription
         }
     }
@@ -1809,6 +1815,10 @@ public final class AppState {
             let result = try await RemoteSSHTools.testKeyAuthentication(key: key, user: host.user, host: host.hostName,
                 port: host.port, isGitService: Self.isGitServiceHost(host.hostName, user: host.user),
                 configurationAlias: host.alias, onLaunch: launched)
+            if result.preAuthenticationFailure == .hostIdentity {
+                throw RemoteSSHError.hostIdentityVerificationFailed(result.rawOutput,
+                    KnownHostEndpoint(host: host.hostName, port: host.port))
+            }
             guard result.succeeded else { throw RemoteSSHError.commandFailed(result.summary + " " + result.rawOutput) }
             await recordVerifiedIdentity(result, host: host.hostName, user: host.user, port: host.port)
             return "「\(key.name)」 · \(result.target) · \(result.summary)"

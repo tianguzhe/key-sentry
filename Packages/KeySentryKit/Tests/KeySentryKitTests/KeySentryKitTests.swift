@@ -928,6 +928,98 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(Set(remaining.map(\.address)), ["keep.example", "[repo.example]:443"])
     }
 
+    func testKnownHostsManagerDeletesOnlySelectedLinesAndBacksUpExactBytes() throws {
+        let dir = try makeTempDir("known-hosts-manager")
+        let url = dir.appendingPathComponent("known_hosts")
+        let backups = dir.appendingPathComponent("backups")
+        let first = try OpenSSHKeyCodec.generateEd25519()
+        let second = try OpenSSHKeyCodec.generateEd25519()
+        let firstKey = "ssh-ed25519 \(first.publicKeyBlob.base64EncodedString())"
+        let secondKey = "ssh-ed25519 \(second.publicKeyBlob.base64EncodedString())"
+        let salt = Data(repeating: 0x2B, count: 20)
+        let token = "[private.example]:2222"
+        let hash = HMAC<Insecure.SHA1>.authenticationCode(for: Data(token.utf8), using: SymmetricKey(data: salt))
+        let hashed = "|1|\(salt.base64EncodedString())|\(Data(hash).base64EncodedString())"
+        let shared = "repo.example,alias.example \(firstKey) first\r\n"
+        let duplicate = "repo.example,alias.example \(firstKey) repeated\r\n"
+        let protected = "@revoked repo.example \(secondKey)\r\n" + "@cert-authority *.example \(secondKey)\r\n"
+        let rest = protected + "\(hashed) \(secondKey)\r\n[repo.example]:443 \(secondKey)"
+        let original = Data(("# keep\r\n" + shared + duplicate + rest).utf8)
+        try original.write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+
+        let snapshot = try KnownHostsFile.load(from: url)
+        XCTAssertEqual(snapshot.records.filter(\.isDuplicate).map(\.id), [3])
+        XCTAssertEqual(snapshot.records.first?.fingerprint, first.fingerprintSHA256)
+        XCTAssertEqual(snapshot.records.first?.hosts, ["repo.example", "alias.example"])
+        XCTAssertTrue(snapshot.records.contains { $0.kind == .authority })
+        XCTAssertTrue(snapshot.records.contains { $0.kind == .revoked })
+        XCTAssertTrue(snapshot.records.contains { $0.isHashed && $0.matches(token) })
+        XCTAssertFalse(snapshot.records.contains { $0.isHashed && $0.matches("private.example") })
+
+        let backup = try XCTUnwrap(snapshot.remove([3], backupTo: backups))
+        XCTAssertEqual(try Data(contentsOf: backup), original)
+        let updated = Data(("# keep\r\n" + shared + rest).utf8)
+        XCTAssertEqual(try Data(contentsOf: url), updated)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, 0o600)
+        XCTAssertThrowsError(try snapshot.remove([2], backupTo: backups))
+        XCTAssertEqual(try Data(contentsOf: url), updated)
+    }
+
+    func testKnownHostsManagerMarksExpiredHostCertificates() throws {
+        let dir = try makeTempDir("known-host-cert")
+        let ca = dir.appendingPathComponent("ca")
+        let host = dir.appendingPathComponent("host")
+        for key in [ca, host] {
+            let result = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-t", "ed25519", "-N", "", "-f", key.path], timeout: 10)
+            XCTAssertEqual(result.exitCode, 0, result.stderr)
+        }
+        let result = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: [
+            "-q", "-s", ca.path, "-I", "known-host-fixture", "-h", "-n", "repo.example",
+            "-V", "20200101:20200102", host.path + ".pub",
+        ], timeout: 10)
+        XCTAssertEqual(result.exitCode, 0, result.stderr)
+        let certificateURL = dir.appendingPathComponent("host-cert.pub")
+        let cert = try String(contentsOf: certificateURL, encoding: .utf8)
+        XCTAssertThrowsError(try OpenSSHKeyCodec.parseCertificateLine(cert))
+        let url = dir.appendingPathComponent("known_hosts")
+        try Data(("repo.example " + cert).utf8).write(to: url)
+        let record = try XCTUnwrap(KnownHostsFile.load(from: url).records.first)
+        XCTAssertEqual(record.kind, .certificate)
+        XCTAssertTrue(record.isExpired())
+        XCTAssertNotNil(record.fingerprint)
+    }
+
+    func testKnownHostComparisonSeparatesDifferentKeysFromAlgorithmsNotObserved() throws {
+        let endpoint = try XCTUnwrap(KnownHostEndpoint(recordHost: "[host.example]:2222"))
+        XCTAssertNil(KnownHostEndpoint(host: "host.example,other.example"))
+        XCTAssertNil(KnownHostEndpoint(host: "-option"))
+        XCTAssertEqual(KnownHostEndpoint(host: "2001:0db8::1")?.host, "2001:db8::1")
+        let current = try OpenSSHKeyCodec.generateEd25519()
+        let previous = try OpenSSHKeyCodec.generateEd25519()
+        let other = try OpenSSHKeyCodec.generateECDSAP256()
+        let salt = Data(repeating: 0x37, count: 20)
+        let digest = HMAC<Insecure.SHA1>.authenticationCode(for: Data(endpoint.address.utf8), using: SymmetricKey(data: salt))
+        let hashed = "|1|\(salt.base64EncodedString())|\(Data(digest).base64EncodedString())"
+        let local = KnownHostsFile.parse(Data("""
+        \(hashed) \(current.publicKeyLine)
+        \(endpoint.address) \(previous.publicKeyLine)
+        \(endpoint.address) \(other.publicKeyLine)
+        @revoked host.example \(current.publicKeyLine)
+        @revoked [*.example]:2222,![host.example]:2222 \(current.publicKeyLine)
+        """.utf8))
+        let output = "\(endpoint.address) \(current.publicKeyLine)\n"
+        let comparison = RemoteSSHTools.compareKnownHostKeys(at: endpoint, local: local, scanOutput: output)
+        XCTAssertEqual(comparison.remoteKeys.map(\.status), [.matches])
+        XCTAssertEqual(comparison.localKeys.map(\.status), [.matches, .different, .notObserved])
+        let revoked = KnownHostsFile.parse(Data("@revoked [*.example]:2222 \(current.publicKeyLine)\n".utf8))
+        let afterRevocation = RemoteSSHTools.compareKnownHostKeys(at: endpoint, local: local + revoked, scanOutput: output)
+        XCTAssertEqual(afterRevocation.remoteKeys.map(\.status), [.revoked])
+        let empty = RemoteSSHTools.compareKnownHostKeys(at: endpoint, local: local, scanOutput: "")
+        XCTAssertTrue(empty.remoteKeys.isEmpty)
+        XCTAssertTrue(empty.localKeys.allSatisfy { $0.status == .notObserved })
+    }
+
     func testDetectsConflictingAgentConfiguration() throws {
         let home = try makeTempDir("conflicts")
         let sshDir = home.appendingPathComponent(".ssh", isDirectory: true)
@@ -1390,6 +1482,15 @@ final class KeySentryKitTests: XCTestCase {
             }
         }
         try await Task.sleep(for: .milliseconds(500))
+
+        let endpoint = try XCTUnwrap(KnownHostEndpoint(host: "127.0.0.1", port: port))
+        let knownHosts = dir.appendingPathComponent("known_hosts")
+        let recordedKey = Data("\(endpoint.address) \(hostPub)".utf8)
+        try recordedKey.write(to: knownHosts)
+        let comparison = try RemoteSSHTools.compareKnownHostKeys(at: endpoint, in: KnownHostsFile.load(from: knownHosts))
+        XCTAssertEqual(comparison.remoteKeys.map(\.status), [.matches])
+        XCTAssertEqual(comparison.remoteKeys.map(\.fingerprint), [hostFingerprint])
+        XCTAssertEqual(try Data(contentsOf: knownHosts), recordedKey)
 
         let sockURL = dir.appendingPathComponent("a.sock")
         let server = SSHAgentServer(socketURL: sockURL)
@@ -1925,10 +2026,19 @@ final class KeySentryKitTests: XCTestCase {
             "-o", "userknownhostsfile=\"~/trust records/primary\" \"~/.ssh/other\"",
             "-o", "hostkeyalias=\"recorded-name\"",
         ])
-        XCTAssertNotNil(RemoteSSHTools.preAuthenticationFailure(in: "Host key verification failed."))
+        XCTAssertEqual(RemoteSSHTools.preAuthenticationFailure(in: "Host key verification failed."), .hostIdentity)
+        XCTAssertEqual(RemoteSSHTools.preAuthenticationFailure(in: "Connection refused"), .network)
         XCTAssertNil(RemoteSSHTools.preAuthenticationFailure(in: "Permission denied (publickey)."))
         try Data("Match exec false\n    UserKnownHostsFile ~/.ssh/dynamic\n".utf8).write(to: config)
         XCTAssertThrowsError(try SSHConfigManager.hostTrustArguments(for: "primary", configURL: config, systemConfig: nil))
+    }
+
+    func testBoundKeyConnectivityReportsHostIdentityFailureSeparately() throws {
+        let key = try approvalTestKey(policy: .alwaysAsk)
+        let result = RemoteSSHTools.evaluateBoundKeyAuthentication(key: key, target: "git@host.example:22",
+            exitCode: 255, stdout: "", stderr: "Host key verification failed.", isGitService: true)
+        XCTAssertFalse(result.succeeded)
+        XCTAssertEqual(result.preAuthenticationFailure, .hostIdentity)
     }
 
     func testScanSkipsOversizedKeyFilesBeforeParsing() throws {

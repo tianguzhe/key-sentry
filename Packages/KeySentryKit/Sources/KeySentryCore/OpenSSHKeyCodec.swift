@@ -256,7 +256,12 @@ public enum OpenSSHKeyCodec {
         return (alg, blob, comment)
     }
 
-    public static func parseCertificateLine(_ line: String) throws -> (info: CertificateInfo, innerPublicKeyBlob: Data) {
+    public enum CertificateKind: UInt32, Sendable {
+        case user = 1
+        case host = 2
+    }
+
+    public static func parseCertificateLine(_ line: String, kind: CertificateKind = .user) throws -> (info: CertificateInfo, innerPublicKeyBlob: Data) {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
         guard parts.count >= 2 else { throw SSHKeyCodecError.invalidPEM }
@@ -313,8 +318,8 @@ public enum OpenSSHKeyCodec {
 
         let serial = try r.readUInt64()
         let certKind = try r.readUInt32() // 1 = SSH2_CERT_TYPE_USER, 2 = SSH2_CERT_TYPE_HOST
-        guard certKind == 1 else {
-            throw SSHKeyCodecError.unsupportedKeyType("仅支持用户证书（SSH2_CERT_TYPE_USER），当前证书类型为 \(certKind)")
+        guard certKind == kind.rawValue else {
+            throw SSHKeyCodecError.unsupportedKeyType("证书类型不匹配（期望 \(kind.rawValue)，实际 \(certKind)）")
         }
         let keyID = try r.readString()
 
