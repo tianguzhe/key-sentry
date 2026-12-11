@@ -6,8 +6,7 @@ struct VaultGateView: View {
     @Bindable var appState: AppState
     @State private var password = ""
     @State private var confirmPassword = ""
-    @State private var showRestoreSheet = false
-    @State private var restoreBundleURL: URL?
+    @State private var restoreFile: BackupFile?
     @FocusState private var passwordFocused: Bool
 
     var body: some View {
@@ -18,11 +17,9 @@ struct VaultGateView: View {
         // Same full-bleed layout as the workspace: the cabinet panel runs under the hidden title bar.
         .ignoresSafeArea(edges: .top)
         .onAppear { passwordFocused = true }
-        .sheet(isPresented: $showRestoreSheet) {
-            if let url = restoreBundleURL {
-                BackupPasswordSheet(file: url, restoring: true) { password, master in
-                    try await appState.restoreVault(from: url, exportPassword: password, newMasterPassword: master)
-                }
+        .sheet(item: $restoreFile) { file in
+            BackupPasswordSheet(file: file.url, restoring: true) { password, master in
+                try await appState.restoreVault(from: file.url, exportPassword: password, newMasterPassword: master)
             }
         }
     }
@@ -160,10 +157,14 @@ struct VaultGateView: View {
         panel.allowsMultipleSelection = false
         panel.title = "选择 .keysentry 加密备份"
         if panel.runModal() == .OK, let url = panel.url {
-            restoreBundleURL = url
-            showRestoreSheet = true
+            restoreFile = BackupFile(url: url)
         }
     }
+}
+
+struct BackupFile: Identifiable {
+    let url: URL
+    var id: URL { url }
 }
 
 struct BackupPasswordSheet: View {

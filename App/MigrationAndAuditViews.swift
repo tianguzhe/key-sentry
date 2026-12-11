@@ -1327,8 +1327,7 @@ struct BackupAndExportView: View {
     @State private var exportError: String?
     @State private var exportPassword = ""
     @State private var exportConfirm = ""
-    @State private var importURL: URL?
-    @State private var showImportPasswordSheet = false
+    @State private var importFile: BackupFile?
     @State private var currentMasterPassword = ""
     @State private var newMasterPassword = ""
     @State private var confirmNewMasterPassword = ""
@@ -1405,11 +1404,9 @@ struct BackupAndExportView: View {
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .padding(.bottom, WorkspaceMetrics.pageBottomInset)
         }
-        .sheet(isPresented: $showImportPasswordSheet) {
-            if let url = importURL {
-                BackupPasswordSheet(file: url, restoring: false) { password, _ in
-                    try await appState.importEncryptedVault(from: url, password: password)
-                }
+        .sheet(item: $importFile) { file in
+            BackupPasswordSheet(file: file.url, restoring: false) { password, _ in
+                try await appState.importEncryptedVault(from: file.url, password: password)
             }
         }
     }
@@ -1500,8 +1497,7 @@ struct BackupAndExportView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        importURL = url
-        showImportPasswordSheet = true
+        importFile = BackupFile(url: url)
     }
 }
 
