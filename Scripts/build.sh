@@ -3,21 +3,40 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "[1/3] Running KeySentryKit unit tests..."
+echo "[1/4] Running KeySentryKit unit tests..."
 swift test --package-path Packages/KeySentryKit
 
-echo "[2/3] Generating Xcode project via XcodeGen..."
+echo "[2/4] Generating Xcode project via XcodeGen..."
 xcodegen generate
 
-echo "[3/3] Building KeySentry.app (Release, ad-hoc signed)..."
+echo "[3/4] Building KeySentry.app (Universal Release, ad-hoc signed)..."
 xcodebuild \
   -project KeySentry.xcodeproj \
   -scheme KeySentry \
   -configuration Release \
+  -destination 'generic/platform=macOS' \
   -derivedDataPath .build/DerivedData \
+  ARCHS="arm64 x86_64" \
+  ONLY_ACTIVE_ARCH=NO \
   CODE_SIGN_IDENTITY="-" \
   CODE_SIGNING_ALLOWED=YES \
   build
 
 APP_PATH="$ROOT/.build/DerivedData/Build/Products/Release/KeySentry.app"
-echo "[✓] Built: $APP_PATH"
+EXECUTABLE="$APP_PATH/Contents/MacOS/KeySentry"
+ZIP_PATH="$ROOT/dist/KeySentry-macOS-universal.zip"
+
+echo "[4/4] Verifying and packaging KeySentry.app..."
+ARCHITECTURES="$(xcrun lipo -archs "$EXECUTABLE")"
+case "$ARCHITECTURES" in
+  "arm64 x86_64"|"x86_64 arm64") echo "Verified architectures: $ARCHITECTURES" ;;
+  *) echo "Expected arm64 and x86_64, found: $ARCHITECTURES" >&2; exit 1 ;;
+esac
+codesign --verify --deep --strict "$APP_PATH"
+
+mkdir -p "$(dirname "$ZIP_PATH")"
+PACKAGE_DIR="$(mktemp -d "$ROOT/dist/.keysentry-package.XXXXXX")"
+trap 'rm -rf "$PACKAGE_DIR"' EXIT
+ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$PACKAGE_DIR/KeySentry.zip"
+mv -f "$PACKAGE_DIR/KeySentry.zip" "$ZIP_PATH"
+echo "[✓] Packaged: $ZIP_PATH"

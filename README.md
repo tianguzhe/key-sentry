@@ -19,6 +19,10 @@
 # 运行核心包全部单元测试（含真实 ssh-add -L / ssh-keygen 验证）
 swift test --package-path Packages/KeySentryKit
 
-# 生成 Xcode 工程并构建 macOS 应用
+# 生成 Xcode 工程，构建并打包 macOS 双架构应用
 bash Scripts/build.sh
 ```
+
+`dist/KeySentry-macOS-universal.zip` 内含同一个 `KeySentry.app`，支持 Apple Silicon（arm64）和 Intel（x86_64），使用 ad-hoc 签名。
+
+推送到 `main`、提交针对 `main` 的 Pull Request 或从 GitHub Actions 手动运行时，工作流会执行测试、验证双架构并上传 ZIP 到对应运行的 **Artifacts**。
