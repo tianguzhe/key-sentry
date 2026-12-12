@@ -3,8 +3,26 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "[1/4] Running KeySentryKit unit tests..."
-swift test --package-path Packages/KeySentryKit
+usage() {
+  echo "Usage: $0 [--skip-tests]" >&2
+  echo "  --skip-tests  Skip KeySentryKit unit tests and build directly" >&2
+}
+
+SKIP_TESTS=0
+for arg in "$@"; do
+  case "$arg" in
+    --skip-tests) SKIP_TESTS=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $arg" >&2; usage; exit 2 ;;
+  esac
+done
+
+if [[ "$SKIP_TESTS" -eq 1 ]]; then
+  echo "[1/4] Skipping KeySentryKit unit tests (--skip-tests)"
+else
+  echo "[1/4] Running KeySentryKit unit tests..."
+  swift test --package-path Packages/KeySentryKit
+fi
 
 echo "[2/4] Generating Xcode project via XcodeGen..."
 xcodegen generate

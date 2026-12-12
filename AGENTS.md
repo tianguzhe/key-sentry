@@ -17,6 +17,8 @@ swift test --package-path Packages/KeySentryKit --filter KeySentryKitTests.testV
 
 # 完整构建：测试 → xcodegen 生成工程 → xcodebuild Release（ad-hoc 签名）
 bash Scripts/build.sh
+# 跳过单元测试直接构建
+bash Scripts/build.sh --skip-tests
 # 产物：.build/DerivedData/Build/Products/Release/KeySentry.app
 ```
 

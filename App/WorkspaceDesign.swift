@@ -392,33 +392,10 @@ struct WorkspaceSigningSource: View {
     let name: String
 
     static let columnWidth: CGFloat = 156
-    private static let applications: [String: String] = [
-        "android studio": "com.google.android.studio",
-        "chatgpt": "com.openai.chat",
-        "codex": "com.openai.codex",
-        "terminal": "com.apple.Terminal",
-        "visual studio code": "com.microsoft.VSCode",
-    ]
-    private static let icons: [String: NSImage] = applications.compactMapValues { identifier in
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else { return nil }
-        return NSWorkspace.shared.icon(forFile: url.path)
-    }
 
     var body: some View {
-        let source = name.lowercased()
         HStack(spacing: 8) {
-            Group {
-                if let icon = Self.icons[source] {
-                    Image(nsImage: icon).resizable().aspectRatio(contentMode: .fit)
-                } else {
-                    Image(systemName: symbol(for: source))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.ksAccent)
-                }
-            }
-            .frame(width: 18, height: 18)
-            .accessibilityHidden(true)
-
+            SigningSourceIcon(name: name)
             Text(verbatim: name)
                 .font(.ksLabel)
                 .foregroundStyle(Color.ksInk)
@@ -430,16 +407,74 @@ struct WorkspaceSigningSource: View {
         .frame(width: Self.columnWidth, alignment: .leading)
         .accessibilityLabel("来源 \(name)")
     }
+}
 
-    private func symbol(for source: String) -> String {
-        switch source {
-        case "android studio": "hammer"
-        case "chatgpt", "codex": "bubble.left"
-        case "visual studio code": "chevron.left.forwardslash.chevron.right"
-        case "terminal", "iterm2", "ghostty", "ssh", "zsh", "bash": "terminal"
-        case "git": "point.3.connected.trianglepath.dotted"
-        default: "app"
+/// The source application's own icon when it can be found on this Mac, otherwise a glyph for the kind of process
+/// (shells and `login` read as a terminal), so every row in a list carries an icon.
+struct SigningSourceIcon: View {
+    let name: String
+    var size: CGFloat = 18
+
+    var body: some View {
+        Group {
+            if let icon = SigningSourceIcons.icon(for: name) {
+                Image(nsImage: icon).resizable().aspectRatio(contentMode: .fit)
+            } else {
+                Image(systemName: SigningSourceIcons.symbol(for: name))
+                    .font(.system(size: size * 0.67, weight: .semibold))
+                    .foregroundStyle(Color.ksAccent)
+            }
         }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+@MainActor
+enum SigningSourceIcons {
+    /// Display names that differ from the bundle's file name.
+    private static let bundleIdentifiers: [String: String] = [
+        "android studio": "com.google.android.studio",
+        "chatgpt": "com.openai.chat",
+        "codex": "com.openai.codex",
+        "terminal": "com.apple.Terminal",
+        "visual studio code": "com.microsoft.VSCode",
+    ]
+    private static let terminalProcesses: Set<String> = ["ssh", "login", "sshd", "zsh", "bash", "sh", "fish", "tmux", "screen"]
+    /// Lookups hit the file system, and list rows re-render often; misses are cached too.
+    private static var cache: [String: NSImage?] = [:]
+
+    static func icon(for name: String) -> NSImage? {
+        let key = name.lowercased()
+        if let cached = cache[key] { return cached }
+        let icon = applicationURL(named: name, key: key).map { NSWorkspace.shared.icon(forFile: $0.path) }
+        cache[key] = icon
+        return icon
+    }
+
+    static func symbol(for name: String) -> String {
+        let key = name.lowercased()
+        if terminalProcesses.contains(key) { return "terminal" }
+        if key == "git" { return "point.3.connected.trianglepath.dotted" }
+        return "app"
+    }
+
+    private static func applicationURL(named name: String, key: String) -> URL? {
+        guard !terminalProcesses.contains(key), key != "git" else { return nil }
+        if let identifier = bundleIdentifiers[key],
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)
+        {
+            return url
+        }
+        // Audit entries keep the app's name (the `.app` folder it ran from), not its path, so look in the usual
+        // install locations. Names come from local process paths; reject anything that could leave the folder.
+        guard !name.contains("/"), !name.hasPrefix(".") else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let folders = ["/Applications", "/Applications/Utilities", "/System/Applications",
+                       "/System/Applications/Utilities", "\(home)/Applications"]
+        return folders.lazy
+            .map { URL(fileURLWithPath: $0).appendingPathComponent("\(name).app") }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
     }
 }
 

@@ -588,7 +588,6 @@ struct MenuBarContentView: View {
     var onExplicitQuit: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var copiedKeyID: UUID?
     @State private var signingGrants: [ActiveSigningGrant] = []
 
     private func dismissMenuBarPopover() {
@@ -674,35 +673,9 @@ struct MenuBarContentView: View {
                 .help("打开「备份与导出」")
             }
 
-            if appState.isUnlocked, !appState.payload.keys.isEmpty {
+            if appState.isUnlocked {
                 Divider()
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("复制公钥")
-                        .font(.ksLabel)
-                        .foregroundStyle(Color.ksMuted)
-                        .padding(.bottom, 3)
-                    ForEach(menuBarKeys) { key in
-                        Button {
-                            if WorkspaceClipboard.copy(key.publicKeyLine) {
-                                copiedKeyID = key.id
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(verbatim: key.name)
-                                    .font(.ksDetail)
-                                    .lineLimit(1)
-                                    .foregroundStyle(Color.ksInk)
-                                Spacer(minLength: 0)
-                                Image(systemName: copiedKeyID == key.id ? "checkmark" : "document.on.document")
-                                    .foregroundStyle(copiedKeyID == key.id ? Color.ksSuccess : Color.ksAccent)
-                            }
-                            .padding(.horizontal, 7)
-                            .frame(height: 33)
-                        }
-                        .buttonStyle(WorkspaceSelectionStyle(selected: false))
-                        .accessibilityLabel(copiedKeyID == key.id ? "已复制 \(key.name) 的公钥" : "复制 \(key.name) 的公钥")
-                    }
-                }
+                recentSigningList
             }
 
             WorkspaceSheetFooter {
@@ -740,7 +713,6 @@ struct MenuBarContentView: View {
         .padding(18)
         .frame(width: 332)
         .background(Color.ksSurface)
-        .onAppear { copiedKeyID = nil }
         // Grants live in the agent and expire on their own, so poll only while the popover is open; the task is
         // cancelled when it closes. Locking clears the agent's cache, and the list is hidden while locked.
         .task(id: appState.isUnlocked) {
@@ -751,16 +723,42 @@ struct MenuBarContentView: View {
         }
     }
 
-    /// The keys most likely to be copied: recently used first, then vault order (newest first) for ties and
-    /// never-used keys. The index tie-break keeps the list from reshuffling between renders.
-    private var menuBarKeys: [ManagedSSHKey] {
-        appState.payload.keys.enumerated()
-            .sorted { lhs, rhs in
-                let l = lhs.element.lastUsedAt ?? .distantPast, r = rhs.element.lastUsedAt ?? .distantPast
-                return l != r ? l > r : lhs.offset < rhs.offset
+    private static let recentSigningLimit = 5
+
+    /// The latest signing requests, so "who just used my key" is answered without opening the main window.
+    private var recentSigningList: some View {
+        let entries = appState.payload.auditLog.prefix(Self.recentSigningLimit)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text("最近签名")
+                    .font(.ksLabel)
+                    .foregroundStyle(Color.ksMuted)
+                Spacer(minLength: 0)
+                if !entries.isEmpty {
+                    Button("全部记录") { openSigningLog() }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                }
             }
-            .prefix(4)
-            .map(\.element)
+            .padding(.bottom, 3)
+            if entries.isEmpty {
+                Text("还没有签名请求。")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+            } else {
+                ForEach(entries) { entry in
+                    Button(action: openSigningLog) {
+                        MenuBarSigningRow(entry: entry)
+                    }
+                    .buttonStyle(WorkspaceSelectionStyle(selected: false))
+                }
+            }
+        }
+    }
+
+    private func openSigningLog() {
+        appState.selectedSection = .logs
+        dismissMenuBarPopover()
+        onOpenMainWindow()
     }
 
     private var signingGrantList: some View {
@@ -853,6 +851,111 @@ struct MenuBarContentView: View {
                     .font(.ksLabel)
                     .foregroundStyle(Color.ksWarning)
             }
+        }
+    }
+}
+
+/// Two-line signing entry sized for the 332 pt menu bar popover. The action tile carries the meaning (kind by
+/// glyph and color, the source app as a corner badge); allowed requests stay quiet so a denied or forwarded one
+/// is the only thing in red.
+private struct MenuBarSigningRow: View {
+    let entry: SigningAuditEntry
+
+    var body: some View {
+        let detail = entry.parsedDetail
+        let flagged = !entry.decision.wasAllowed || detail.isForwarded
+        let tint = flagged ? Color.ksDanger : Self.tint(for: detail.actionKind)
+        HStack(spacing: 11) {
+            Image(systemName: detail.isForwarded ? "exclamationmark.shield" : detail.actionKind.icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 32, height: 32)
+                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(alignment: .bottomTrailing) {
+                    SigningSourceIcon(name: detail.sourceDisplayName, size: 15)
+                        .padding(1.5)
+                        .background(Color.ksSurface, in: RoundedRectangle(cornerRadius: 5))
+                        .offset(x: 5, y: 5)
+                }
+                .padding(.trailing, 3)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(detail.actionKind.shortTitle)
+                        .font(.ksDetail.weight(.semibold))
+                        .foregroundStyle(Color.ksInk)
+                        .fixedSize()
+                    if let target = detail.primaryTarget {
+                        Text(verbatim: target)
+                            .font(.ksDetail)
+                            .foregroundStyle(Color.ksInk.opacity(0.78))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 4)
+                    Text(timestamp)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(Color.ksMuted)
+                        .fixedSize()
+                }
+                HStack(spacing: 5) {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(Color.ksMuted.opacity(0.8))
+                    Text(verbatim: entry.keyName)
+                        .fontWeight(.medium)
+                    Text("·").foregroundStyle(Color.ksMuted.opacity(0.55))
+                    Text(verbatim: detail.sourceDisplayName)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(-1)
+                    Spacer(minLength: 4)
+                    if detail.isForwarded {
+                        flag("转发")
+                    }
+                    if !entry.decision.wasAllowed {
+                        flag(entry.decision.shortLabel)
+                    }
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(Color.ksMuted)
+                .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .help(detail.processChain.joined(separator: " ← "))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(detail.actionKind.shortTitle) \(detail.primaryTarget ?? "")，来源 \(detail.sourceDisplayName)，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(timestamp)")
+    }
+
+    /// Clock time alone is ambiguous across days; older entries say how long ago instead.
+    private var timestamp: String {
+        Calendar.current.isDateInToday(entry.timestamp)
+            ? WorkspaceFormat.time(entry.timestamp) : WorkspaceFormat.relative(entry.timestamp)
+    }
+
+    private func flag(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Color.ksDanger)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Color.ksDanger.opacity(0.13), in: Capsule())
+            .fixedSize()
+    }
+
+    /// Color by what the key was used for: code going out, code coming in, server access, signatures.
+    private static func tint(for kind: SigningAuditActionKind) -> Color {
+        switch kind {
+        case .gitPush, .gitSignature, .fileSignature, .otherSignature: .ksAccent
+        case .gitFetch, .gitTest, .git: .ksInfo
+        case .login, .remoteCommand, .transfer: .ksSuccess
+        case .forwarded: .ksDanger
+        case .unknown: .ksMuted
         }
     }
 }

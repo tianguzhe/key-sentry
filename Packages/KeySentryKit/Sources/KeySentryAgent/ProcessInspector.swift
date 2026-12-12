@@ -119,24 +119,22 @@ public enum ProcessInspector {
         let name = path.isEmpty ? processNameFallback(for: pid) : URL(fileURLWithPath: path).lastPathComponent
         let argv = processArguments(for: pid)
 
-        var sourceApplication = applicationName(from: path)
-        var chain: [String] = [name]
-        var cursor = parentPID(of: pid)
-        var hops = 0
-        while cursor > 1, hops < 4 {
-            let pPath = executablePath(for: cursor)
-            if sourceApplication == nil { sourceApplication = applicationName(from: pPath) }
-            let pName = pPath.isEmpty ? processNameFallback(for: cursor) : URL(fileURLWithPath: pPath).lastPathComponent
-            if !pName.isEmpty {
-                chain.append(pName)
+        let ancestry = ancestry(
+            of: pid,
+            name: name,
+            path: path,
+            parentOf: parentPID(of:),
+            describe: { pid in
+                let path = executablePath(for: pid)
+                return (path.isEmpty ? processNameFallback(for: pid) : URL(fileURLWithPath: path).lastPathComponent, path)
             }
-            let next = parentPID(of: cursor)
-            if next == cursor { break }
-            cursor = next
-            hops += 1
-        }
+        )
+        let chain = ancestry.chain
+        let sourceApplication = ancestry.sourceApplication
 
-        let parsed = parseRequest(argv: argv, parentChain: chain)
+        // Request classification looks for transfer tools (scp/rsync) anywhere in the chain; keep it to the
+        // ancestors it always saw so the longer search for the source app cannot change how a request is read.
+        let parsed = parseRequest(argv: argv, parentChain: Array(chain.prefix(ancestry.classificationCount)))
         var caller = AgentCallerInfo(
             pid: pid,
             processName: name.isEmpty ? "PID \(pid)" : name,
@@ -157,6 +155,44 @@ public enum ProcessInspector {
         caller.requestedPort = parsed.port
         caller.requestedUser = parsed.user
         return caller
+    }
+
+    /// Parents always recorded, and the window request classification uses.
+    static let classificationDepth = 4
+    /// Hard cap on the walk while no `.app` has been found yet. A terminal adds several hops before the app
+    /// (`ssh ← git ← git ← zsh ← login ← Ghostty`), which the classification window alone cannot reach.
+    static let sourceApplicationSearchDepth = 12
+
+    /// Walks from `pid` towards launchd, leaf first. Collects at least `classificationDepth` parents, then keeps going
+    /// only until the first `.app` bundle is found, so the source shown (and used for unlock-prompt quieting) is the
+    /// app the user works in rather than `login` or a shell.
+    static func ancestry(
+        of pid: Int32,
+        name: String,
+        path: String,
+        parentOf: (Int32) -> Int32,
+        describe: (Int32) -> (name: String, path: String)
+    ) -> (chain: [String], classificationCount: Int, sourceApplication: String?) {
+        var sourceApplication = applicationName(from: path)
+        var chain: [String] = [name]
+        // Entries gathered within the first `classificationDepth` hops; nameless (exited) parents are skipped,
+        // so this is counted rather than derived from the depth.
+        var classificationCount: Int?
+        var cursor = parentOf(pid)
+        var hops = 0
+        while cursor > 1, hops < classificationDepth || (sourceApplication == nil && hops < sourceApplicationSearchDepth) {
+            let parent = describe(cursor)
+            if sourceApplication == nil { sourceApplication = applicationName(from: parent.path) }
+            if !parent.name.isEmpty {
+                chain.append(parent.name)
+            }
+            let next = parentOf(cursor)
+            if next == cursor { break }
+            cursor = next
+            hops += 1
+            if hops == classificationDepth { classificationCount = chain.count }
+        }
+        return (chain, classificationCount ?? chain.count, sourceApplication)
     }
 
     private static func applicationName(from executablePath: String) -> String? {
