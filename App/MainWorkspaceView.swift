@@ -6,6 +6,7 @@ struct MainWorkspaceView: View {
     @State private var confirmGlobalAgent = false
     @State private var showAgentSettings = false
     @State private var showAgentDiagnostics = false
+    @State private var statusBannerHovered = false
     /// The window's real scheme; the cabinet bar forces `.dark`, so popovers anchored in it restore this one.
     @Environment(\.colorScheme) private var colorScheme
 
@@ -60,6 +61,17 @@ struct MainWorkspaceView: View {
                 BannerBar(text: status, isError: false) { appState.statusBanner = nil }
                     .padding(.horizontal, WorkspaceMetrics.pageInset)
                     .padding(.top, 12)
+                    .onHover { statusBannerHovered = $0 }
+                    // A banner removed under the pointer gets no exit event; reset so the next one still fades.
+                    .onDisappear { statusBannerHovered = false }
+                    // Success messages fade on their own; errors stay until dismissed. Hovering pauses the timer
+                    // because the text is selectable, and longer summaries stay up proportionally longer.
+                    .task(id: StatusBannerTimer(text: status, paused: statusBannerHovered)) {
+                        guard !statusBannerHovered else { return }
+                        let seconds = min(15, 4 + Double(status.count) / 10)
+                        guard (try? await Task.sleep(for: .seconds(seconds))) != nil else { return }
+                        if appState.statusBanner == status { appState.statusBanner = nil }
+                    }
             }
 
             Group {
@@ -269,6 +281,11 @@ private struct CabinetTabStyle: ButtonStyle {
         if selected { return isPressed ? .ksActionHover : .ksAction }
         return hovering || isPressed ? .ksInset : .clear
     }
+}
+
+private struct StatusBannerTimer: Equatable {
+    let text: String
+    let paused: Bool
 }
 
 struct BannerBar: View {

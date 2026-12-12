@@ -570,6 +570,7 @@ struct MenuBarContentView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var copiedKeyID: UUID?
+    @State private var signingGrants: [ActiveSigningGrant] = []
 
     private func dismissMenuBarPopover() {
         dismiss()
@@ -624,6 +625,11 @@ struct MenuBarContentView: View {
                         .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
                     }
                 }
+            }
+
+            if appState.isUnlocked && !signingGrants.isEmpty {
+                Divider()
+                signingGrantList
             }
 
             if appState.isUnlocked {
@@ -699,6 +705,61 @@ struct MenuBarContentView: View {
         .frame(width: 332)
         .background(Color.ksSurface)
         .onAppear { copiedKeyID = nil }
+        // Grants live in the agent and expire on their own, so poll only while the popover is open; the task is
+        // cancelled when it closes. Locking clears the agent's cache, and the list is hidden while locked.
+        .task(id: appState.isUnlocked) {
+            while !Task.isCancelled {
+                signingGrants = appState.isUnlocked ? await appState.agentServer.coordinator.activeSigningGrants() : []
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private var signingGrantList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("临时放行（\(signingGrants.count)）", systemImage: "timer")
+                    .font(.ksLabel)
+                    .foregroundStyle(Color.ksMuted)
+                Spacer(minLength: 0)
+                if signingGrants.count > 1 {
+                    Button("全部撤销") { revokeSigningGrants(nil) }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                }
+            }
+            ForEach(signingGrants) { grant in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: grant.keyName)
+                            .font(.ksDetail.weight(.medium))
+                            .foregroundStyle(Color.ksInk)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(verbatim: "\(grant.processName) → \(grant.target)")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text("·")
+                            Text(timerInterval: Date.now...max(Date.now, grant.expiresAt), countsDown: true)
+                                .monospacedDigit()
+                        }
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
+                    }
+                    Spacer(minLength: 0)
+                    Button("撤销") { revokeSigningGrants([grant.id]) }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .help("撤销后，下次签名会重新询问")
+                }
+            }
+        }
+    }
+
+    private func revokeSigningGrants(_ ids: Set<UUID>?) {
+        Task {
+            let coordinator = appState.agentServer.coordinator
+            await coordinator.revokeSigningGrants(ids)
+            signingGrants = await coordinator.activeSigningGrants()
+        }
     }
 
     @ViewBuilder

@@ -864,6 +864,9 @@ struct ImportKeySheet: View {
                     let pass = passphrase
                     appState.performWorkspaceTask {
                         do {
+                            // importPrivateKeyFile returns the stored key when the fingerprint is already in the
+                            // vault; the chosen name and category are then ignored, so say so instead of "imported".
+                            let existingIDs = Set(appState.payload.keys.map(\.id))
                             let (imported, _) = try await appState.importPrivateKeyFile(
                                 url: url,
                                 passphrase: pass.isEmpty ? nil : pass,
@@ -872,7 +875,10 @@ struct ImportKeySheet: View {
                                 policy: category.isHighValue ? .alwaysAsk : .approveForMinutes(5)
                             )
                             passphrase = ""
-                            appState.statusBanner = "已导入「\(imported.name)」"
+                            appState.selectedKeyID = imported.id
+                            appState.statusBanner = existingIDs.contains(imported.id)
+                                ? "该密钥已在保险库中（「\(imported.name)」），未重复导入"
+                                : "已导入「\(imported.name)」"
                             dismiss()
                         } catch {
                             localError = error.localizedDescription

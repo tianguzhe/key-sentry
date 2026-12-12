@@ -44,6 +44,17 @@ public enum SigningApprovalOutcome: Sendable {
     case timedOut
 }
 
+/// A remembered "放行 N 分钟" approval, as shown to the user. `expiresAt` is converted from the agent's monotonic
+/// clock at the time of the query, so it is only accurate to the second and should be re-queried, not stored.
+public struct ActiveSigningGrant: Sendable, Identifiable, Equatable {
+    public let id: UUID
+    public let keyID: UUID
+    public let keyName: String
+    public let processName: String
+    public let target: String
+    public let expiresAt: Date
+}
+
 public enum SSHAgentError: Error, LocalizedError, Sendable {
     case socketPathTooLong
     case socketCreateFailed(Int32)
@@ -92,7 +103,16 @@ public actor SSHAgentCoordinator {
     private var boundHosts: [ManagedHost] = []
     private var verifiedSSHIdentities: [VerifiedSSHIdentity] = []
     private var isUnlocked: Bool = false
-    private var approvalCache: [CacheKey: ContinuousClock.Instant] = [:]
+    /// A remembered "放行 N 分钟" approval plus what the UI needs to list it and let the user revoke it early.
+    private struct CachedApproval {
+        let id = UUID()
+        let expiry: ContinuousClock.Instant
+        let keyName: String
+        let processName: String
+        let target: String
+    }
+
+    private var approvalCache: [CacheKey: CachedApproval] = [:]
     private var approvalRevisions: [UUID: UUID] = [:]
     // An empty dictionary still represents a prompt in progress. Waiting connections can cancel independently.
     private var inflightApprovals: [CacheKey: [UUID: AsyncStream<Void>.Continuation]] = [:]
@@ -234,6 +254,32 @@ public actor SSHAgentCoordinator {
             quietUnlockSources.removeAll()
             resolveAllUnlockWaiters(unlocked: true)
         }
+    }
+
+    /// Time-limited approvals that can still be redeemed without asking, soonest expiry first. Expired entries are
+    /// dropped here so the list never shows a grant the agent would no longer honor.
+    public func activeSigningGrants() -> [ActiveSigningGrant] {
+        let now = ContinuousClock.now
+        approvalCache = approvalCache.filter { $0.value.expiry > now }
+        let wallNow = Date()
+        return approvalCache.map { key, cached in
+            ActiveSigningGrant(
+                id: cached.id,
+                keyID: key.keyID,
+                keyName: cached.keyName,
+                processName: cached.processName,
+                target: cached.target,
+                expiresAt: wallNow.addingTimeInterval(TimeInterval(now.duration(to: cached.expiry).components.seconds))
+            )
+        }
+        .sorted { $0.expiresAt < $1.expiresAt }
+    }
+
+    /// Revokes remembered approvals so the next matching request asks again; `nil` revokes all of them.
+    /// A prompt already on screen is unaffected: it belongs to a request that was not covered by any grant.
+    public func revokeSigningGrants(_ ids: Set<UUID>? = nil) {
+        guard let ids else { approvalCache.removeAll(); return }
+        approvalCache = approvalCache.filter { !ids.contains($0.value.id) }
     }
 
     /// Resolves the dynamic Git identity route matching `caller` (if any).
@@ -453,7 +499,12 @@ public actor SSHAgentCoordinator {
                 flags: flags
             )
             if let cacheKey, let duration = approval.rememberFor {
-                approvalCache[cacheKey] = .now.advanced(by: duration)
+                approvalCache[cacheKey] = CachedApproval(
+                    expiry: .now.advanced(by: duration),
+                    keyName: matched.name,
+                    processName: enrichedCaller.processName,
+                    target: enrichedCaller.targetHost.isEmpty ? cacheKey.destination : enrichedCaller.targetHost
+                )
             }
             await emitAudit(
                 keyID: matched.id,
@@ -538,7 +589,7 @@ public actor SSHAgentCoordinator {
                 inflightApprovals[cacheKey]?.removeValue(forKey: waiterID)
             }
             guard !Task.isCancelled, approvalRevisions[key.id] == revision else { return ApprovalResolution(decision: .deniedPolicyChanged) }
-            if let expiry = approvalCache[cacheKey], expiry > .now { return ApprovalResolution(decision: .approvedCached) }
+            if let cached = approvalCache[cacheKey], cached.expiry > .now { return ApprovalResolution(decision: .approvedCached) }
             approvalCache.removeValue(forKey: cacheKey)
             inflightApprovals[cacheKey] = [:]
         }

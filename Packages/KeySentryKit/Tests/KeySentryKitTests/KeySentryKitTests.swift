@@ -1391,6 +1391,47 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(prompts.last?.policy, .alwaysAsk)
     }
 
+    func testActiveSigningGrantsAreListedAndRevocable() async throws {
+        let key = try approvalTestKey(policy: .approveForMinutes(5))
+        let coordinator = SSHAgentCoordinator()
+        let prompts = ApprovalRecorder()
+        await coordinator.setHandlers(approval: { request in
+            prompts.record(request)
+            return .approveForMinutes(5)
+        }, audit: nil)
+        await coordinator.updateKeys([key], unlocked: true)
+        let auth = Self.userAuthPayload(key.publicKeyBlob)
+        var first = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "git@host.example"], parentChain: ["ssh"])
+        first.verifiedIdentity = SigningCallerIdentity(identifier: "fixture.ssh", teamIdentifier: nil, codeHash: Data([1]))
+        var second = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "git@other.example"], parentChain: ["ssh"])
+        second.verifiedIdentity = first.verifiedIdentity
+        let initialGrants = await coordinator.activeSigningGrants()
+        XCTAssertTrue(initialGrants.isEmpty)
+
+        _ = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: first)
+        _ = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: second)
+        let grants = await coordinator.activeSigningGrants()
+        XCTAssertEqual(grants.count, 2)
+        XCTAssertEqual(Set(grants.map(\.keyID)), [key.id])
+        XCTAssertTrue(grants.allSatisfy { $0.expiresAt > Date().addingTimeInterval(4 * 60) })
+        let revoked = try XCTUnwrap(grants.first { $0.target.contains("other.example") })
+
+        // Revoking one grant only re-prompts for that destination.
+        await coordinator.revokeSigningGrants([revoked.id])
+        let remaining = await coordinator.activeSigningGrants()
+        XCTAssertEqual(remaining.map(\.id), grants.filter { $0.id != revoked.id }.map(\.id))
+        _ = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: first)
+        XCTAssertEqual(prompts.count, 2)
+        _ = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: second)
+        XCTAssertEqual(prompts.count, 3)
+
+        await coordinator.revokeSigningGrants()
+        let afterRevokeAll = await coordinator.activeSigningGrants()
+        XCTAssertTrue(afterRevokeAll.isEmpty)
+        _ = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: first)
+        XCTAssertEqual(prompts.count, 4)
+    }
+
     func testApprovalExpiresAndDisconnectCancelsPrompt() async throws {
         let dir = try makeTempDir("approval")
         let key = try approvalTestKey(policy: .alwaysAsk)

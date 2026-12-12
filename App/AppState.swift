@@ -264,7 +264,23 @@ public final class AppState {
                 await self?.lockVault(reason: "屏幕休眠已自动锁定保险库")
             }
         }
-        sleepObservers = [obs1, obs2]
+        // Locking the screen (Ctrl-Cmd-Q, hot corner, lid-less displays) or switching to another user does not
+        // necessarily sleep the display, yet leaves the Mac unattended; the agent must not keep signing meanwhile.
+        // `com.apple.screenIsLocked` is undocumented but long-stable; the session notification covers Fast User
+        // Switching, where the lock notification is not posted.
+        let obs3 = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                await self?.lockVault(reason: "屏幕锁定已自动锁定保险库")
+            }
+        }
+        let obs4 = nc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                await self?.lockVault(reason: "切换用户已自动锁定保险库")
+            }
+        }
+        sleepObservers = [obs1, obs2, obs3, obs4]
     }
 
     func setIdleLockMinutes(_ minutes: Int) {
