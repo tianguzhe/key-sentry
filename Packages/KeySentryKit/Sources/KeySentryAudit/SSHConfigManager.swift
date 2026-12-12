@@ -585,7 +585,7 @@ public enum SSHConfigManager {
             lines.append("    ControlPath none")
         }
 
-        for host in hosts where !hasDynamicInclude(for: host.alias) {
+        func appendAliasBlock(for host: ManagedHost) {
             let settings = settingsAlreadySet(for: host.alias)
             lines.append("Host \(host.alias)")
             if inherits(host) {
@@ -593,7 +593,7 @@ public enum SSHConfigManager {
                 if routedHosts.contains(host.alias.lowercased()) { appendRoutedGitIdentity(for: host.alias.lowercased()) }
                 else if host.keyID != nil { appendIdentity(for: host, settings: settings) }
                 lines.append("")
-                continue
+                return
             }
             if !settings.contains("hostname") { lines.append("    HostName \(host.hostName)") }
             if !settings.contains("user") { lines.append("    User \(host.user)") }
@@ -620,21 +620,47 @@ public enum SSHConfigManager {
             lines.append("")
         }
 
-        // Git remotes often use the server address directly. Keep address-only blocks limited to
-        // identity routing, and let aliases or dynamic Git path routes distinguish multiple accounts on one address.
+        // Each managed host is rendered as one titled group: its alias block, then (when unambiguous) the block
+        // for its bare address, because Git remotes often use the server address directly. Address blocks only
+        // route the identity. Hosts are literal, non-overlapping patterns, so grouping does not change matching.
+        let keysByID = Dictionary(keys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let aliases = Set(hosts.map { $0.alias.lowercased() })
         let hostsByAddress = Dictionary(grouping: hosts) { $0.hostName.lowercased() }
-        for host in hosts {
-            let address = host.hostName.lowercased()
-            guard !(inherits(host) && host.keyID == nil), !aliases.contains(address), !routedHosts.contains(address),
-                  !hasDynamicInclude(for: address), hostsByAddress[address]?.count == 1 else { continue }
-            lines.append("Host \(host.hostName)")
-            appendIdentity(for: host, settings: settingsAlreadySet(for: host.hostName))
-            lines.append("")
+
+        func identitySummary(for host: ManagedHost) -> String {
+            if routedHosts.contains(host.alias.lowercased()) { return "密钥按 Git 路径路由选择" }
+            guard let id = host.keyID, let key = keysByID[id] else { return "密钥由 Agent 自动选择" }
+            return "密钥 \(commentText(key.name))（\(key.algorithm.displayName)）"
         }
 
-        for routedHost in routedHosts.sorted() where !aliases.contains(routedHost) && !hasDynamicInclude(for: routedHost) {
-            lines.append("# Git 路径动态路由（按仓库路径自动选键，免主机别名）")
+        if !hosts.isEmpty {
+            lines.append(sectionTitle("受管主机"))
+            lines.append("")
+        }
+        for host in hosts {
+            if !hasDynamicInclude(for: host.alias) {
+                let target = inherits(host) ? "沿用 ~/.ssh/config 中的连接参数" : "\(host.user)@\(host.hostName):\(host.port)"
+                lines.append("# \(host.alias) · \(target) · \(identitySummary(for: host))")
+                appendAliasBlock(for: host)
+            }
+            let address = host.hostName.lowercased()
+            if !(inherits(host) && host.keyID == nil), !aliases.contains(address), !routedHosts.contains(address),
+               !hasDynamicInclude(for: address), hostsByAddress[address]?.count == 1
+            {
+                lines.append("# ↳ 直接用地址连接时，同样走 KeySentry")
+                lines.append("Host \(host.hostName)")
+                appendIdentity(for: host, settings: settingsAlreadySet(for: host.hostName))
+                lines.append("")
+            }
+        }
+
+        let routedOnly = routedHosts.sorted().filter { !aliases.contains($0) && !hasDynamicInclude(for: $0) }
+        if !routedOnly.isEmpty {
+            lines.append(sectionTitle("Git 路径动态路由"))
+            lines.append("")
+        }
+        for routedHost in routedOnly {
+            lines.append("# \(routedHost) · 按仓库路径自动选键，免主机别名")
             lines.append("Host \(routedHost)")
             appendRoutedGitIdentity(for: routedHost)
             lines.append("")
@@ -644,6 +670,8 @@ public enum SSHConfigManager {
             // Apply the fallback on the final pass, after the user's normal IdentityAgent settings.
             let excluded = blockedRoutes.sorted().map { "!\($0)" }
             let targets = (["*"] + excluded).joined(separator: ",")
+            lines.append(sectionTitle("默认 Agent"))
+            lines.append("# 未指定 Agent 的连接最后回退到 KeySentry")
             lines.append(excluded.isEmpty ? "Match final" : "Match final originalhost \(targets)")
             lines.append("    IdentityAgent \(socketPath)")
             lines.append("")
@@ -653,6 +681,18 @@ public enum SSHConfigManager {
         try validateManagedDirectory(configDDir)
         _ = try ownedManagedConfig(at: managedConfURL)
         try AtomicFileWriter.write(Data(rendered.utf8), to: managedConfURL, permissions: 0o600)
+    }
+
+    /// `# ── 标题 ───…` padded to a fixed display width (CJK counts as two columns) so section rules line up.
+    private static func sectionTitle(_ title: String) -> String {
+        let prefix = "# ── \(title) "
+        let width = prefix.unicodeScalars.reduce(0) { $0 + ($1.isASCII ? 1 : 2) }
+        return prefix + String(repeating: "─", count: max(4, 64 - width))
+    }
+
+    /// User-entered names (keys) end up in comments; a newline there would start a new ssh_config directive.
+    private static func commentText(_ text: String) -> String {
+        String(text.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) ? " " : Character($0) })
     }
 
     public static func isTakeoverEnabled(sshDirectory: URL = KeySentryPaths.sshDirectory) -> Bool {
