@@ -64,9 +64,9 @@ public enum SSHAgentError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .socketPathTooLong: return "Agent Socket 路径超过 Unix 套接字长度限制"
-        case .socketCreateFailed(let e): return "创建 Unix Socket 失败（errno \(e)）"
-        case .socketBindFailed(let e): return "绑定 Agent Socket 失败（errno \(e)）"
-        case .socketListenFailed(let e): return "监听 Agent Socket 失败（errno \(e)）"
+        case let .socketCreateFailed(e): return "创建 Unix Socket 失败（errno \(e)）"
+        case let .socketBindFailed(e): return "绑定 Agent Socket 失败（errno \(e)）"
+        case let .socketListenFailed(e): return "监听 Agent Socket 失败（errno \(e)）"
         }
     }
 }
@@ -112,16 +112,17 @@ public actor SSHAgentCoordinator {
         let target: String
     }
 
+    private static let maxApprovalCacheEntries = 1024
     private var approvalCache: [CacheKey: CachedApproval] = [:]
     private var approvalRevisions: [UUID: UUID] = [:]
-    // An empty dictionary still represents a prompt in progress. Waiting connections can cancel independently.
+    /// An empty dictionary still represents a prompt in progress. Waiting connections can cancel independently.
     private var inflightApprovals: [CacheKey: [UUID: AsyncStream<Void>.Continuation]] = [:]
 
     private let approvalTimeout: Duration
     private var approvalHandler: (@Sendable (SigningApprovalRequest) async -> SigningApprovalOutcome)?
     private var auditHandler: (@Sendable (SigningAuditEntry) async -> Void)?
 
-    // Unlock-on-demand. All clients waiting while locked share one prompt and are answered together.
+    /// Unlock-on-demand. All clients waiting while locked share one prompt and are answered together.
     private let unlockWaitTimeout: Duration
     /// After the user declines, the same source is answered immediately (as locked) for this long, so background
     /// tools such as an editor's periodic `git fetch` cannot keep raising the prompt.
@@ -134,7 +135,8 @@ public actor SSHAgentCoordinator {
     private var unlockNotification: Task<Void, Never>?
 
     public init(approvalTimeout: Duration = .seconds(60), unlockWaitTimeout: Duration = .seconds(60),
-                unlockDeclineQuietPeriod: Duration = .seconds(300)) {
+                unlockDeclineQuietPeriod: Duration = .seconds(300))
+    {
         self.approvalTimeout = approvalTimeout
         self.unlockWaitTimeout = unlockWaitTimeout
         self.unlockDeclineQuietPeriod = unlockDeclineQuietPeriod
@@ -148,9 +150,9 @@ public actor SSHAgentCoordinator {
         audit: (@Sendable (SigningAuditEntry) async -> Void)?,
         unlockRequest: (@Sendable (AgentUnlockRequest?) async -> Void)? = nil
     ) {
-        self.approvalHandler = approval
-        self.auditHandler = audit
-        self.unlockRequestHandler = unlockRequest
+        approvalHandler = approval
+        auditHandler = audit
+        unlockRequestHandler = unlockRequest
     }
 
     /// Holds a local client's request while the vault is locked and asks the user to unlock, like 1Password does.
@@ -162,7 +164,9 @@ public actor SSHAgentCoordinator {
         // would let any server the user hops through solicit the password.
         guard !bindings.contains(where: \.isForwarding), unlockRequestHandler != nil else { return false }
         let source = caller.sourceApplication ?? caller.parentChain.last ?? caller.processName
-        if let quietUntil = quietUnlockSources[source], quietUntil > .now { return false }
+        let now = ContinuousClock.now
+        quietUnlockSources = quietUnlockSources.filter { $0.value > now }
+        if let quietUntil = quietUnlockSources[source], quietUntil > now { return false }
 
         let waiterID = UUID()
         let timeout = unlockWaitTimeout
@@ -231,16 +235,17 @@ public actor SSHAgentCoordinator {
         let previousKeys = Dictionary(self.keys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         self.keys = unlocked ? keys : []
         self.gitRoutes = unlocked ? gitRoutes : []
-        self.boundHosts = unlocked ? hosts.filter { $0.keyID != nil } : []
+        boundHosts = unlocked ? hosts.filter { $0.keyID != nil } : []
         self.verifiedSSHIdentities = unlocked ? verifiedSSHIdentities : []
-        self.isUnlocked = unlocked
+        isUnlocked = unlocked
         var revisions: [UUID: UUID] = [:]
         for key in self.keys {
             let before = previousKeys[key.id]
             if before?.approvalPolicy == key.approvalPolicy,
                before?.publicKeyBlob == key.publicKeyBlob,
                before?.privateKeyOpenSSH == key.privateKeyOpenSSH,
-               before?.certificate == key.certificate {
+               before?.certificate == key.certificate
+            {
                 revisions[key.id] = approvalRevisions[key.id] ?? UUID()
             } else {
                 revisions[key.id] = UUID()
@@ -289,7 +294,8 @@ public actor SSHAgentCoordinator {
         guard isUnlocked,
               !caller.hasExplicitIdentityFlag,
               !caller.originalHost.isEmpty,
-              !gitRoutes.isEmpty else {
+              !gitRoutes.isEmpty
+        else {
             return nil
         }
         let activeKeyIDs = Set(keys.map(\.id))
@@ -308,7 +314,8 @@ public actor SSHAgentCoordinator {
         let candidateKeys: [ManagedSSHKey]
         if let caller, !caller.hasExplicitIdentityFlag, !caller.originalHost.isEmpty, !gitRoutes.isEmpty {
             if let route = matchedGitRoute(for: caller),
-               let routedKey = keys.first(where: { $0.id == route.keyID }) {
+               let routedKey = keys.first(where: { $0.id == route.keyID })
+            {
                 candidateKeys = [routedKey]
             } else {
                 // If this host has Git path routes configured (without a default fallback), restrict
@@ -342,13 +349,13 @@ public actor SSHAgentCoordinator {
         let user = caller.requestedUser ?? NSUserName()
         let port = caller.requestedPort ?? 22
         guard !boundHosts.contains(where: {
-            $0.alias.caseInsensitiveCompare(host) == .orderedSame
-                || (GitIdentityRoute.normalizeHost($0.hostName) == host && $0.user == user && $0.port == port)
-        }),
-        let recorded = verifiedSSHIdentities.first(where: {
-            $0.matches(host: host, user: user, port: port) && $0.hostKeyFingerprint == server.hostKeyFingerprint
-        }),
-        let index = keys.firstIndex(where: { $0.id == recorded.keyID }), index > 0 else { return keys }
+                  $0.alias.caseInsensitiveCompare(host) == .orderedSame
+                      || (GitIdentityRoute.normalizeHost($0.hostName) == host && $0.user == user && $0.port == port)
+              }),
+              let recorded = verifiedSSHIdentities.first(where: {
+                  $0.matches(host: host, user: user, port: port) && $0.hostKeyFingerprint == server.hostKeyFingerprint
+              }),
+              let index = keys.firstIndex(where: { $0.id == recorded.keyID }), index > 0 else { return keys }
         var ordered = keys
         let preferred = ordered.remove(at: index)
         ordered.insert(preferred, at: 0)
@@ -425,7 +432,8 @@ public actor SSHAgentCoordinator {
         if let current = bindings.last {
             guard !current.isForwarding,
                   let auth, auth.sessionID == current.sessionID,
-                  auth.hostKey.map({ $0 == current.hostKeyBlob }) ?? true else {
+                  auth.hostKey.map({ $0 == current.hostKeyBlob }) ?? true
+            else {
                 await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: .deniedSessionBinding)
                 return nil
             }
@@ -436,7 +444,7 @@ public actor SSHAgentCoordinator {
         // so a client cannot bypass advertised identity filtering to sign with a different org's key.
         if !enrichedCaller.isForwarded, let route = matchedGitRoute(for: enrichedCaller) {
             enrichedCaller.matchedGitRoute = route.displayPattern
-            if !route.isHostDefault && matched.id != route.keyID {
+            if !route.isHostDefault, matched.id != route.keyID {
                 await emitAudit(
                     keyID: matched.id,
                     keyName: matched.name,
@@ -453,7 +461,8 @@ public actor SSHAgentCoordinator {
         let canApproveAutomatically = !enrichedCaller.isForwarded && caller.verifiedIdentity != nil
         var cacheKey: CacheKey?
         if case .approveForMinutes = matched.approvalPolicy, canApproveAutomatically,
-           auth != nil, !destination.isEmpty, let identity = caller.verifiedIdentity {
+           auth != nil, !destination.isEmpty, let identity = caller.verifiedIdentity
+        {
             cacheKey = CacheKey(keyID: matched.id, callerPath: caller.executablePath, identity: identity, destination: destination)
         }
 
@@ -479,10 +488,12 @@ public actor SSHAgentCoordinator {
         } else if decision != .approvedOnce && decision != .approvedCached && decision != .approvedAuto {
             refusal = decision
         } else if let cert = matched.certificate, cert.rawCertBlob == keyBlob,
-                  cert.isExpired() || cert.isNotYetValid() {
+                  cert.isExpired() || cert.isNotYetValid()
+        {
             refusal = .failed
         } else if !enrichedCaller.isForwarded, let currentRoute = matchedGitRoute(for: enrichedCaller),
-                  !currentRoute.isHostDefault, currentRoute.keyID != matched.id {
+                  !currentRoute.isHostDefault, currentRoute.keyID != matched.id
+        {
             refusal = .deniedPolicyChanged
         } else {
             refusal = nil
@@ -505,6 +516,14 @@ public actor SSHAgentCoordinator {
                     processName: enrichedCaller.processName,
                     target: enrichedCaller.targetHost.isEmpty ? cacheKey.destination : enrichedCaller.targetHost
                 )
+                if approvalCache.count > Self.maxApprovalCacheEntries {
+                    let excess = approvalCache.count - Self.maxApprovalCacheEntries
+                    let toRemove = approvalCache
+                        .sorted { $0.value.expiry < $1.value.expiry }
+                        .prefix(excess)
+                        .map(\.key)
+                    for key in toRemove { approvalCache.removeValue(forKey: key) }
+                }
             }
             await emitAudit(
                 keyID: matched.id,
@@ -564,8 +583,8 @@ public actor SSHAgentCoordinator {
               (try? reader.readData()) != nil,
               let algorithm = try? reader.readString(),
               let hash = try? reader.readData(),
-              reader.remaining == 0 else { return .other }
-        guard (algorithm == "sha256" && hash.count == 32) || (algorithm == "sha512" && hash.count == 64) else { return .other }
+              reader.remaining == 0,
+              (algorithm == "sha256" && hash.count == 32) || (algorithm == "sha512" && hash.count == 64) else { return .other }
         return namespace == "git" ? .gitSignature : .fileSignature
     }
 
@@ -632,9 +651,9 @@ public actor SSHAgentCoordinator {
             return ApprovalResolution(decision: .timedOut, ownsPrompt: ownsPrompt)
         case .approveOnce:
             return ApprovalResolution(decision: .approvedOnce, ownsPrompt: ownsPrompt)
-        case .approveForMinutes(let requested):
+        case let .approveForMinutes(requested):
             var duration: Duration?
-            if ownsPrompt, case .approveForMinutes(let allowed) = key.approvalPolicy, requested > 0, allowed > 0 {
+            if ownsPrompt, case let .approveForMinutes(allowed) = key.approvalPolicy, requested > 0, allowed > 0 {
                 duration = .seconds(Double(min(requested, allowed)) * 60)
             }
             return ApprovalResolution(decision: .approvedOnce, ownsPrompt: ownsPrompt, rememberFor: duration)
@@ -655,10 +674,11 @@ public actor SSHAgentCoordinator {
     }
 }
 
-extension SigningAuditEntry {
+public extension SigningAuditEntry {
     /// Records what the agent knew about `caller` when it decided on a signing request.
-    public init(caller: AgentCallerInfo, keyID: UUID?, keyName: String, keyFingerprint: String,
-                decision: SigningDecision, timestamp: Date = Date()) {
+    init(caller: AgentCallerInfo, keyID: UUID?, keyName: String, keyFingerprint: String,
+         decision: SigningDecision, timestamp: Date = Date())
+    {
         let isLogin = caller.signingPurpose == .sshLogin
         let targetHost = isLogin && !caller.targetHost.isEmpty ? caller.targetHost : nil
         let targetDetail = isLogin && !caller.targetDetail.isEmpty ? caller.targetDetail : nil
@@ -759,7 +779,7 @@ public final class SSHAgentServer: @unchecked Sendable {
 
         let dir = socketURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
 
         let path = socketURL.path
         var addr = sockaddr_un()
@@ -774,6 +794,11 @@ public final class SSHAgentServer: @unchecked Sendable {
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw SSHAgentError.socketCreateFailed(errno) }
+        guard Self.setCloseOnExec(fd) else {
+            let code = errno
+            close(fd)
+            throw SSHAgentError.socketCreateFailed(code)
+        }
 
         withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
             for (i, b) in pathBytes.enumerated() {
@@ -799,7 +824,8 @@ public final class SSHAgentServer: @unchecked Sendable {
             close(probe)
             var current = stat()
             guard rc < 0, code == ECONNREFUSED, lstat(path, &current) == 0,
-                  current.st_dev == existing.st_dev, current.st_ino == existing.st_ino, unlink(path) == 0 else {
+                  current.st_dev == existing.st_dev, current.st_ino == existing.st_ino, unlink(path) == 0
+            else {
                 close(fd)
                 throw VaultError.inUse
             }
@@ -816,8 +842,13 @@ public final class SSHAgentServer: @unchecked Sendable {
             throw SSHAgentError.socketBindFailed(err)
         }
 
-        // Restrict socket strictly to current user (0600)
-        chmod(path, 0o600)
+        // Restrict socket strictly to current user (0600); fail closed if the mode cannot be enforced.
+        guard chmod(path, 0o600) == 0 else {
+            let err = errno
+            close(fd)
+            unlink(path)
+            throw SSHAgentError.socketBindFailed(err)
+        }
 
         guard listen(fd, 64) == 0 else {
             let err = errno
@@ -861,7 +892,8 @@ public final class SSHAgentServer: @unchecked Sendable {
             for fd in activeClientFDs { _ = Darwin.shutdown(fd, SHUT_RDWR) }
             var current = stat()
             if let ownedSocket, lstat(socketURL.path, &current) == 0,
-               current.st_dev == ownedSocket.st_dev, current.st_ino == ownedSocket.st_ino {
+               current.st_dev == ownedSocket.st_dev, current.st_ino == ownedSocket.st_ino
+            {
                 unlink(socketURL.path)
             }
             ownedSocket = nil
@@ -898,6 +930,11 @@ public final class SSHAgentServer: @unchecked Sendable {
                 break
             }
 
+            guard Self.setCloseOnExec(clientFD) else {
+                close(clientFD)
+                continue
+            }
+
             // Ensure client socket is blocking (the listener is O_NONBLOCK) and never emits SIGPIPE.
             let cFlags = fcntl(clientFD, F_GETFL, 0)
             if cFlags >= 0 && (cFlags & O_NONBLOCK) != 0 {
@@ -928,7 +965,7 @@ public final class SSHAgentServer: @unchecked Sendable {
             }
 
             let caller = ProcessInspector.inspect(socketFD: clientFD)
-            let coord = self.coordinator
+            let coord = coordinator
             // One dedicated OS thread per client: the protocol loop blocks in read(), and clients may stay
             // connected indefinitely (ControlMaster, ForwardAgent, idle sockets). Running this on the Swift
             // cooperative pool (only ~CPU-count threads) would let a handful of idle clients starve every
@@ -953,6 +990,12 @@ public final class SSHAgentServer: @unchecked Sendable {
         }
     }
 
+    private static func setCloseOnExec(_ fd: Int32) -> Bool {
+        let flags = fcntl(fd, F_GETFD, 0)
+        guard flags >= 0 else { return false }
+        return fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0
+    }
+
     private static func serveClient(fd: Int32, caller: AgentCallerInfo, coordinator: SSHAgentCoordinator) {
         // Session bindings are per connection: OpenSSH binds each agent connection before using it.
         var bindings: [SessionBinding] = []
@@ -962,8 +1005,7 @@ public final class SSHAgentServer: @unchecked Sendable {
                 | (UInt32(lenBytes[1]) << 16)
                 | (UInt32(lenBytes[2]) << 8)
                 | UInt32(lenBytes[3])
-            guard msgLen >= 1, msgLen <= 1_048_576 else { break }
-            guard let body = readExact(fd: fd, count: Int(msgLen)) else { break }
+            guard msgLen >= 1, msgLen <= 1_048_576, let body = readExact(fd: fd, count: Int(msgLen)) else { break }
 
             let msgType = body[0]
             let payload = Data(body.dropFirst())
@@ -1000,7 +1042,8 @@ public final class SSHAgentServer: @unchecked Sendable {
                            caller: caller,
                            bindings: currentBindings
                        )
-                   }) {
+                   })
+                {
                     var w = SSHWireWriter()
                     w.writeByte(msgSignResponse)
                     w.writeData(sigBlob)
@@ -1017,7 +1060,8 @@ public final class SSHAgentServer: @unchecked Sendable {
                 if !alreadyBoundNonForwarding,
                    (try? r.readString()) == SessionBinding.extensionName,
                    bindings.count < SessionBinding.maxBindingsPerConnection,
-                   let binding = SessionBinding.parseAndVerify(&r) {
+                   let binding = SessionBinding.parseAndVerify(&r)
+                {
                     bindings.append(binding)
                     response = Data([msgSuccess])
                 } else {
@@ -1088,7 +1132,7 @@ public final class SSHAgentServer: @unchecked Sendable {
                 return Darwin.read(fd, base.advanced(by: total), count - total)
             }
             if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
+                if n < 0, errno == EINTR { continue }
                 return nil
             }
             total += n

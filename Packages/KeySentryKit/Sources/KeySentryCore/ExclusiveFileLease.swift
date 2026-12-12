@@ -8,7 +8,7 @@ public final class ExclusiveFileLease: Sendable {
     public init(for resource: URL) throws {
         let lockURL = Self.lockURL(for: resource)
         try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                               attributes: [.posixPermissions: 0o700])
+                                                attributes: [.posixPermissions: 0o700])
         let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {

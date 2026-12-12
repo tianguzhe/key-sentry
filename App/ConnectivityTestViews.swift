@@ -86,7 +86,8 @@ struct ConnectivityTestSheet: View {
                     if let reason = result.failureReason, reason.involvesHostIdentity, let target = connectionTarget {
                         HostFingerprintCheckButton(endpoint: KnownHostEndpoint(host: target.hostName, port: target.port), reason: reason)
                     } else if result.failureReason == .publicKeyRejected,
-                              let key = appState.payload.keys.first(where: { $0.id == selectedKeyID }) {
+                              let key = appState.payload.keys.first(where: { $0.id == selectedKeyID })
+                    {
                         Button("部署「\(key.name)」到此主机…", systemImage: "square.and.arrow.up") { deployKey = key }
                             .buttonStyle(WorkspaceButtonStyle())
                     }
@@ -109,7 +110,8 @@ struct ConnectivityTestSheet: View {
             }
 
             if let target = connectionTarget, lastResult?.succeeded == true,
-               appState.payload.matchingHosts(for: target).count > 1, chosenHost?.alias == nil {
+               appState.payload.matchingHosts(for: target).count > 1, chosenHost?.alias == nil
+            {
                 Picker("接管别名", selection: $selectedAlias) {
                     Text("请选择…").tag(String?.none)
                     ForEach(appState.payload.matchingHosts(for: target)) { host in
@@ -121,7 +123,8 @@ struct ConnectivityTestSheet: View {
 
             WorkspaceSheetFooter {
                 if let result = lastResult, result.succeeded,
-                   let keyID = result.matchedKeyID, let target = connectionTarget {
+                   let keyID = result.matchedKeyID, let target = connectionTarget
+                {
                     let alias = chosenHost?.alias ?? selectedAlias
                     let resolved = try? appState.payload.takeoverHost(for: target, selectedAlias: alias)
                     Button(pendingConfigSync ? "重试同步" : (savedTakeover ? "已启用接管" : "为「\(resolved?.alias ?? alias ?? target.alias)」启用接管")) {
@@ -214,10 +217,10 @@ struct ConnectivityTestSheet: View {
         appState.performWorkspaceTask {
             switch await appState.upsertHost(savedHost, enableTakeover: true) {
             case .saved: savedTakeover = true
-            case .savedPendingSync(let reason):
+            case let .savedPendingSync(reason):
                 pendingConfigSync = true
                 localError = "主机已保存到保险库。\(reason)"
-            case .failed(let message): localError = message
+            case let .failed(message): localError = message
             }
         }
     }
@@ -231,9 +234,10 @@ struct ConnectivityTestSheet: View {
         lastResult = nil
         appState.performWorkspaceTask {
             let res = await appState.testKeyConnectivity(key: key, user: target.user, host: target.hostName,
-                                                        port: target.port, isGitService: isGit, configurationAlias: alias)
-            if res.target == connectionTarget.map({ "\($0.user)@\($0.hostName):\($0.port)" })
-                && key?.id == selectedKeyID {
+                                                         port: target.port, isGitService: isGit, configurationAlias: alias)
+            if res.target == connectionTarget.map({ "\($0.user)@\($0.hostName):\($0.port)" }),
+               key?.id == selectedKeyID
+            {
                 lastResult = res
             }
             isTesting = false

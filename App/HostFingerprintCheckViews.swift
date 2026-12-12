@@ -186,7 +186,7 @@ private struct KnownHostComparisonSheet: View {
         do {
             check = try await Task.detached(priority: .utility) {
                 let file = try KnownHostsFile.load()
-                return Check(file: file, comparison: try RemoteSSHTools.compareKnownHostKeys(at: endpoint, in: file))
+                return try Check(file: file, comparison: RemoteSSHTools.compareKnownHostKeys(at: endpoint, in: file))
             }.value
         } catch {
             errorMessage = error.localizedDescription

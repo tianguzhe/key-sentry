@@ -140,7 +140,7 @@ public struct SecurityScanReport: Sendable, Equatable {
             case .safe: return sum
             }
         }
-        self.score = hasScanned && !findings.contains(where: { $0.category == .uncheckedFile }) ? max(0, 100 - penalty) : nil
+        score = hasScanned && !findings.contains(where: { $0.category == .uncheckedFile }) ? max(0, 100 - penalty) : nil
     }
 }
 
@@ -222,7 +222,8 @@ public enum RiskScanner {
                 if name.hasSuffix(".pub") {
                     guard let text = String(data: file.data, encoding: .utf8) else { continue }
                     if text.contains("-cert-v01@openssh.com"),
-                       let parsed = try? OpenSSHKeyCodec.parseCertificateLine(text) {
+                       let parsed = try? OpenSSHKeyCodec.parseCertificateLine(text)
+                    {
                         if parsed.info.isExpired(at: now) {
                             findings.append(RiskFinding(
                                 severity: .critical,
@@ -234,9 +235,9 @@ public enum RiskScanner {
                             ))
                         } else if parsed.info.isNotYetValid(at: now) {
                             findings.append(RiskFinding(severity: .warning, category: .pendingCertificate,
-                                title: "证书尚未生效：\(name)",
-                                detail: "本地生效时间：\(parsed.info.validAfter.formatted())",
-                                recommendation: "生效后再使用此证书登录。", targetPath: url.path))
+                                                        title: "证书尚未生效：\(name)",
+                                                        detail: "本地生效时间：\(parsed.info.validAfter.formatted())",
+                                                        recommendation: "生效后再使用此证书登录。", targetPath: url.path))
                         } else if parsed.info.isExpiringSoon(withinDays: 7, at: now) {
                             findings.append(RiskFinding(
                                 severity: .warning,
@@ -383,9 +384,9 @@ public enum RiskScanner {
                         ))
                     } else if cert.isNotYetValid(at: now) {
                         findings.append(RiskFinding(severity: .warning, category: .pendingCertificate,
-                            title: "证书尚未生效：\(key.name)",
-                            detail: "本地生效时间：\(cert.validAfter.formatted())",
-                            recommendation: "生效后再使用此证书登录。", keyID: key.id))
+                                                    title: "证书尚未生效：\(key.name)",
+                                                    detail: "本地生效时间：\(cert.validAfter.formatted())",
+                                                    recommendation: "生效后再使用此证书登录。", keyID: key.id))
                     } else if cert.isExpiringSoon(withinDays: 7, at: now) {
                         findings.append(RiskFinding(
                             severity: .warning,
@@ -410,7 +411,7 @@ public enum RiskScanner {
                     ))
                 }
 
-                let ageDays = Int(now.timeIntervalSince(key.createdAt) / 86_400)
+                let ageDays = Int(now.timeIntervalSince(key.createdAt) / 86400)
                 if ageDays > 365 {
                     findings.append(RiskFinding(
                         severity: .info,

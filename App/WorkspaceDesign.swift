@@ -3,9 +3,9 @@ import KeySentryAgent
 import KeySentryCore
 import SwiftUI
 
-// "Key cabinet" palette: cool brushed-steel chrome, a dark blued-steel sidebar, and brass as the only brand hue.
-// Brass is kept olive-yellow (hue ~41°) so it never reads as the orange warning (hue ~24°) or the red danger state;
-// status colors (success/warning/danger/info) stay the only other chromatic colors in the UI.
+/// "Key cabinet" palette: cool brushed-steel chrome, a dark blued-steel sidebar, and brass as the only brand hue.
+/// Brass is kept olive-yellow (hue ~41°) so it never reads as the orange warning (hue ~24°) or the red danger state;
+/// status colors (success/warning/danger/info) stay the only other chromatic colors in the UI.
 extension Color {
     static let ksCanvas = adaptive(0xE8EBED, 0x111417)
     static let ksSurface = adaptive(0xFAFBFB, 0x1A1E22)
@@ -42,9 +42,9 @@ extension Color {
             default: hex = light
             }
             return NSColor(
-                srgbRed: Double((hex >> 16) & 0xff) / 255,
-                green: Double((hex >> 8) & 0xff) / 255,
-                blue: Double(hex & 0xff) / 255,
+                srgbRed: Double((hex >> 16) & 0xFF) / 255,
+                green: Double((hex >> 8) & 0xFF) / 255,
+                blue: Double(hex & 0xFF) / 255,
                 alpha: 1
             )
         })
@@ -486,7 +486,7 @@ struct KeyBitting: View {
         // Fall back to the raw characters for malformed input so every key still gets a stable shape.
         let bytes = Data(base64Encoded: encoded).map(Array.init) ?? Array(fingerprint.utf8)
         guard !bytes.isEmpty else { return Array(repeating: 2, count: cutCount) }
-        return (0..<cutCount).map { Int(bytes[$0 % bytes.count]) % depthLevels }
+        return (0 ..< cutCount).map { Int(bytes[$0 % bytes.count]) % depthLevels }
     }
 
     static func paths(depths: [Int], in rect: CGRect) -> (blade: Path, bow: Path) {
@@ -500,8 +500,8 @@ struct KeyBitting: View {
 
         let start = h * 0.7
         let top = h * 0.32
-        let spine = h * 0.58          // bottom edge of the uncut shank
-        let shoulder = h * 1.05       // flat collar between bow and the first cut
+        let spine = h * 0.58 // bottom edge of the uncut shank
+        let shoulder = h * 1.05 // flat collar between bow and the first cut
         let cutsStart = start + shoulder
         let cutsEnd = w - h * 0.42
         let pitch = (cutsEnd - cutsStart) / CGFloat(max(depths.count, 1))

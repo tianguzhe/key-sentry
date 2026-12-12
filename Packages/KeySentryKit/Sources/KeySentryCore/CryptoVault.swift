@@ -36,9 +36,9 @@ public enum VaultError: Error, LocalizedError, Sendable, Equatable {
         case .notABackup(.vaultFile):
             return "所选文件是 KeySentry 保险库本身（vault.ks），不能直接恢复。请在原电脑的「备份与导出」中导出 .keysentry 备份后选择它"
         case .notABackup(.foreignFile): return "所选文件不是 KeySentry 迁移备份，请选择导出的 .keysentry 文件"
-        case .invalidEnvelope(let msg): return "保险库文件格式无效：\(msg)"
-        case .kdfFailed(let code): return "Argon2id 密钥派生失败（错误码 \(code)）"
-        case .ioFailed(let msg): return "文件读写失败：\(msg)"
+        case let .invalidEnvelope(msg): return "保险库文件格式无效：\(msg)"
+        case let .kdfFailed(code): return "Argon2id 密钥派生失败（错误码 \(code)）"
+        case let .ioFailed(msg): return "文件读写失败：\(msg)"
         }
     }
 }
@@ -49,13 +49,13 @@ public struct Argon2Parameters: Codable, Sendable, Equatable {
     public var parallelism: UInt32
 
     public static let standard = Argon2Parameters(
-        memoryKiB: 65_536, // 64 MiB
+        memoryKiB: 65536, // 64 MiB
         iterations: 3,
         parallelism: 1
     )
 
     public static let fastForTests = Argon2Parameters(
-        memoryKiB: 8_192,
+        memoryKiB: 8192,
         iterations: 2,
         parallelism: 1
     )
@@ -83,6 +83,19 @@ public struct VaultEnvelope: Codable, Sendable, Equatable {
 }
 
 public enum VaultCrypto {
+    public static let currentFormatVersion = 2
+    public static let maxEnvelopeBytes = 64 * 1024 * 1024
+
+    private struct AuthenticatedHeader: Codable {
+        let magic: String
+        let formatVersion: Int
+        let purpose: String
+        let vaultID: UUID
+        let kdf: Argon2Parameters
+        let salt: Data
+        let exportedAt: Date?
+    }
+
     public static func randomBytes(_ count: Int) throws -> Data {
         var data = Data(count: count)
         let status = data.withUnsafeMutableBytes { buf -> OSStatus in
@@ -96,22 +109,22 @@ public enum VaultCrypto {
     }
 
     /// Allowed bounds when opening an untrusted `.keysentry` or vault file so a crafted header cannot trigger OOM or hang.
-    public static let minMemoryKiB: UInt32 = 8_192        // 8 MiB (matches fastForTests)
-    public static let maxMemoryKiB: UInt32 = 524_288      // 512 MiB
+    public static let minMemoryKiB: UInt32 = 8192 // 8 MiB (matches fastForTests)
+    public static let maxMemoryKiB: UInt32 = 524_288 // 512 MiB
     public static let maxIterations: UInt32 = 20
     public static let maxParallelism: UInt32 = 16
 
     public static func validateKDF(_ params: Argon2Parameters, saltLength: Int) throws {
-        guard (minMemoryKiB...maxMemoryKiB).contains(params.memoryKiB) else {
+        guard (minMemoryKiB ... maxMemoryKiB).contains(params.memoryKiB) else {
             throw VaultError.invalidEnvelope("Argon2 内存参数 \(params.memoryKiB) KiB 超出允许范围（\(minMemoryKiB)–\(maxMemoryKiB)）")
         }
-        guard (1...maxIterations).contains(params.iterations) else {
+        guard (1 ... maxIterations).contains(params.iterations) else {
             throw VaultError.invalidEnvelope("Argon2 迭代次数 \(params.iterations) 超出允许范围（1–\(maxIterations)）")
         }
-        guard (1...maxParallelism).contains(params.parallelism) else {
+        guard (1 ... maxParallelism).contains(params.parallelism) else {
             throw VaultError.invalidEnvelope("Argon2 并行度 \(params.parallelism) 超出允许范围（1–\(maxParallelism)）")
         }
-        guard (8...64).contains(saltLength) else {
+        guard (8 ... 64).contains(saltLength) else {
             throw VaultError.invalidEnvelope("盐值长度 \(saltLength) 无效")
         }
     }
@@ -152,8 +165,32 @@ public enum VaultCrypto {
         return SymmetricKey(data: output)
     }
 
-    private static func aad(formatVersion: Int, purpose: String, vaultID: UUID) -> Data {
+    private static func legacyAAD(formatVersion: Int, purpose: String, vaultID: UUID) -> Data {
         Data("keysentry|\(purpose)|\(formatVersion)|\(vaultID.uuidString)".utf8)
+    }
+
+    private static func authenticatedAAD(
+        magic: String,
+        formatVersion: Int,
+        purpose: String,
+        vaultID: UUID,
+        kdf: Argon2Parameters,
+        salt: Data,
+        exportedAt: Date?
+    ) -> Data {
+        let header = AuthenticatedHeader(
+            magic: magic,
+            formatVersion: formatVersion,
+            purpose: purpose,
+            vaultID: vaultID,
+            kdf: kdf,
+            salt: salt,
+            exportedAt: exportedAt
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return try! encoder.encode(header)
     }
 
     public static func seal(
@@ -169,11 +206,21 @@ public enum VaultCrypto {
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         let plaintext = try encoder.encode(payload)
-        let authData = aad(formatVersion: 1, purpose: purpose, vaultID: vaultID)
+        let formatVersion = currentFormatVersion
+        let exportedAt = purpose == "export" ? Date() : nil
+        let authData = authenticatedAAD(
+            magic: VaultEnvelope.magicHeader,
+            formatVersion: formatVersion,
+            purpose: purpose,
+            vaultID: vaultID,
+            kdf: kdf,
+            salt: salt,
+            exportedAt: exportedAt
+        )
         let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: authData)
         return VaultEnvelope(
             magic: VaultEnvelope.magicHeader,
-            formatVersion: 1,
+            formatVersion: formatVersion,
             purpose: purpose,
             vaultID: vaultID,
             kdf: kdf,
@@ -181,7 +228,7 @@ public enum VaultCrypto {
             nonce: Data(sealed.nonce),
             ciphertext: sealed.ciphertext,
             tag: sealed.tag,
-            exportedAt: purpose == "export" ? Date() : nil
+            exportedAt: exportedAt
         )
     }
 
@@ -200,14 +247,32 @@ public enum VaultCrypto {
         password: String,
         expectedPurpose: String? = nil
     ) throws -> (payload: VaultPayload, key: SymmetricKey) {
-        guard envelope.magic == VaultEnvelope.magicHeader, envelope.formatVersion == 1 else {
+        guard envelope.magic == VaultEnvelope.magicHeader,
+              (1 ... currentFormatVersion).contains(envelope.formatVersion)
+        else {
             throw VaultError.invalidEnvelope("不兼容的文件魔数或版本")
         }
         if let expectedPurpose, envelope.purpose != expectedPurpose {
             throw VaultError.invalidEnvelope("文件用途不匹配（期望 \(expectedPurpose)，实际 \(envelope.purpose)）")
         }
         let key = try deriveKey(password: password, salt: envelope.salt, params: envelope.kdf)
-        let authData = aad(formatVersion: envelope.formatVersion, purpose: envelope.purpose, vaultID: envelope.vaultID)
+        guard envelope.nonce.count == 12, envelope.tag.count == 16 else {
+            throw VaultError.invalidEnvelope("Nonce 或认证标签长度无效")
+        }
+        let authData: Data
+        if envelope.formatVersion == 1 {
+            authData = legacyAAD(formatVersion: envelope.formatVersion, purpose: envelope.purpose, vaultID: envelope.vaultID)
+        } else {
+            authData = authenticatedAAD(
+                magic: envelope.magic,
+                formatVersion: envelope.formatVersion,
+                purpose: envelope.purpose,
+                vaultID: envelope.vaultID,
+                kdf: envelope.kdf,
+                salt: envelope.salt,
+                exportedAt: envelope.exportedAt
+            )
+        }
         let nonce: AES.GCM.Nonce
         do {
             nonce = try AES.GCM.Nonce(data: envelope.nonce)
@@ -223,7 +288,11 @@ public enum VaultCrypto {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try decoder.decode(VaultPayload.self, from: plaintext), key)
+        do {
+            return try (decoder.decode(VaultPayload.self, from: plaintext), key)
+        } catch {
+            throw VaultError.invalidPasswordOrCorrupted
+        }
     }
 
     public static func sealWithKey(
@@ -233,15 +302,25 @@ public enum VaultCrypto {
         vaultID: UUID,
         kdf: Argon2Parameters = .standard
     ) throws -> VaultEnvelope {
+        try validateKDF(kdf, saltLength: salt.count)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         let plaintext = try encoder.encode(payload)
-        let authData = aad(formatVersion: 1, purpose: "vault", vaultID: vaultID)
+        let formatVersion = currentFormatVersion
+        let authData = authenticatedAAD(
+            magic: VaultEnvelope.magicHeader,
+            formatVersion: formatVersion,
+            purpose: "vault",
+            vaultID: vaultID,
+            kdf: kdf,
+            salt: salt,
+            exportedAt: nil
+        )
         let sealed = try AES.GCM.seal(plaintext, using: symmetricKey, authenticating: authData)
         return VaultEnvelope(
             magic: VaultEnvelope.magicHeader,
-            formatVersion: 1,
+            formatVersion: formatVersion,
             purpose: "vault",
             vaultID: vaultID,
             kdf: kdf,
@@ -312,12 +391,12 @@ public actor VaultStore {
             kdf: kdfParameters
         )
         try writeEnvelope(envelope)
-        self.vaultID = id
+        vaultID = id
         self.salt = salt
-        self.activeKDF = kdfParameters
-        self.activeKey = key
-        self.writerLease = lease
-        self.payload = initial
+        activeKDF = kdfParameters
+        activeKey = key
+        writerLease = lease
+        payload = initial
         return initial
     }
 
@@ -325,20 +404,20 @@ public actor VaultStore {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         let envelope = try readEnvelope(from: vaultURL)
         let (opened, key) = try VaultCrypto.openReturningKey(envelope: envelope, password: masterPassword, expectedPurpose: "vault")
-        self.vaultID = envelope.vaultID
-        self.salt = envelope.salt
-        self.activeKDF = envelope.kdf
-        self.activeKey = key
-        self.writerLease = lease
-        self.payload = opened
+        vaultID = envelope.vaultID
+        salt = envelope.salt
+        activeKDF = envelope.kdf
+        activeKey = key
+        writerLease = lease
+        payload = opened
         return opened
     }
 
     public func lock() {
-        self.activeKDF = nil
-        self.activeKey = nil
-        self.payload = nil
-        self.writerLease = nil
+        activeKDF = nil
+        activeKey = nil
+        payload = nil
+        writerLease = nil
     }
 
     public func currentPayload() throws -> VaultPayload {
@@ -360,13 +439,14 @@ public actor VaultStore {
             kdf: activeKDF ?? kdfParameters
         )
         try writeEnvelope(envelope)
-        self.payload = current
+        payload = current
         return current
     }
 
     /// Serialize deletion with key removal and vault locking.
     public func removeMigratedFile(at url: URL, snapshot: KeyFileSnapshot, fingerprint: String,
-                                   validateConfiguration: @Sendable () throws -> Void = {}) throws {
+                                   validateConfiguration: @Sendable () throws -> Void = {}) throws
+    {
         guard let payload else { throw VaultError.locked }
         guard payload.keys.contains(where: { $0.fingerprintSHA256 == fingerprint }) else {
             throw VaultError.ioFailed("保险库中未找到对应私钥，已保留原文件")
@@ -377,7 +457,7 @@ public actor VaultStore {
 
     public func changeMasterPassword(currentPassword: String, newPassword: String) throws {
         let current = try unlock(masterPassword: currentPassword)
-        let newID = self.vaultID ?? UUID()
+        let newID = vaultID ?? UUID()
         let newSalt = try VaultCrypto.randomBytes(16)
         let newKey = try VaultCrypto.deriveKey(password: newPassword, salt: newSalt, params: kdfParameters)
         let envelope = try VaultCrypto.sealWithKey(
@@ -388,11 +468,11 @@ public actor VaultStore {
             kdf: kdfParameters
         )
         try writeEnvelope(envelope)
-        self.vaultID = newID
-        self.salt = newSalt
-        self.activeKDF = kdfParameters
-        self.activeKey = newKey
-        self.payload = current
+        vaultID = newID
+        salt = newSalt
+        activeKDF = kdfParameters
+        activeKey = newKey
+        payload = current
     }
 
     public nonisolated func validateExportDestination(_ destination: URL) throws {
@@ -402,7 +482,8 @@ public actor VaultStore {
         for protected in [vaultURL, ExclusiveFileLease.lockURL(for: vaultURL)] {
             var original = stat()
             if path == protected.path || (exists && stat(protected.path, &original) == 0
-                && original.st_dev == item.st_dev && original.st_ino == item.st_ino) {
+                && original.st_dev == item.st_dev && original.st_ino == item.st_ino)
+            {
                 throw VaultError.protectedDestination
             }
         }
@@ -457,7 +538,7 @@ public actor VaultStore {
             kdf: activeKDF ?? kdfParameters
         )
         try writeEnvelope(outEnvelope)
-        self.payload = current
+        payload = current
         return report
     }
 
@@ -505,12 +586,12 @@ public actor VaultStore {
             kdf: kdfParameters
         )
         try writeEnvelope(vaultEnv)
-        self.vaultID = id
+        vaultID = id
         self.salt = salt
-        self.activeKDF = kdfParameters
-        self.activeKey = key
-        self.writerLease = lease
-        self.payload = restored
+        activeKDF = kdfParameters
+        activeKey = key
+        writerLease = lease
+        payload = restored
         return (restored, report)
     }
 
@@ -533,14 +614,16 @@ public actor VaultStore {
             var verifiedCert: CertificateInfo?
             if let cert = rawKey.certificate,
                let parsedCert = try? OpenSSHKeyCodec.parseCertificateLine(cert.rawCertLine),
-               parsedCert.innerPublicKeyBlob == material.publicKeyBlob {
+               parsedCert.innerPublicKeyBlob == material.publicKeyBlob
+            {
                 verifiedCert = parsedCert.info
             }
-            if rawKey.certificate != nil && verifiedCert == nil { report.notes.append("证书校验失败 · " + rawKey.name) }
+            if rawKey.certificate != nil, verifiedCert == nil { report.notes.append("证书校验失败 · " + rawKey.name) }
             if let id = fingerprints[material.fingerprintSHA256] {
                 report.duplicateKeys.append(rawKey.name)
                 if let existing = current.keys.first(where: { $0.id == id }),
-                   let verifiedCert, verifiedCert.rawCertBlob != existing.certificate?.rawCertBlob {
+                   let verifiedCert, verifiedCert.rawCertBlob != existing.certificate?.rawCertBlob
+                {
                     report.notes.append("「\(existing.name)」的备份证书与本机不同，已保留本机设置。请在密钥详情的「OpenSSH CA 证书」中核对并更新。")
                 }
                 remapped[rawKey.id] = id
@@ -619,32 +702,42 @@ public actor VaultStore {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // Only tighten directory permissions on our own vault directory; never chmod user-chosen export folders (e.g. ~/Desktop).
         if url == nil || dir.standardizedFileURL == vaultURL.deletingLastPathComponent().standardizedFileURL {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         }
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(envelope)
-
-        let tmp = dir.appendingPathComponent(".\(target.lastPathComponent).tmp-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-            throw VaultError.ioFailed("无法创建临时文件（目录不可写或磁盘空间不足）：\(dir.path)")
-        }
-        do {
-            _ = try FileManager.default.replaceItemAt(target, withItemAt: tmp)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
-        } catch {
-            try? FileManager.default.removeItem(at: tmp)
-            throw VaultError.ioFailed(error.localizedDescription)
-        }
+        try AtomicFileWriter.write(data, to: target, permissions: 0o600)
     }
 
     private func readEnvelope(from url: URL) throws -> VaultEnvelope {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw VaultError.vaultNotFound
         }
-        let data = try Data(contentsOf: url)
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { throw VaultError.ioFailed("无法读取保险库文件（errno \(errno)）") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG,
+              info.st_size >= 0,
+              info.st_size <= Int64(VaultCrypto.maxEnvelopeBytes)
+        else {
+            throw VaultError.invalidEnvelope("文件类型或大小超出允许范围")
+        }
+        let expectedSize = Int(info.st_size)
+        var data = Data(capacity: expectedSize)
+        while data.count <= expectedSize {
+            let count = min(65536, expectedSize - data.count + 1)
+            guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { break }
+            data.append(chunk)
+        }
+        guard data.count == expectedSize else {
+            throw VaultError.ioFailed("保险库文件在读取期间发生变化，请重试")
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         do {
@@ -669,8 +762,8 @@ public actor VaultStore {
             throw VaultError.notABackup(envelope.purpose == "vault" ? .vaultFile : .foreignFile)
         }
         do {
-            return (try VaultCrypto.open(envelope: envelope, password: password, expectedPurpose: "export"),
-                    envelope.vaultID, envelope.exportedAt)
+            return try (VaultCrypto.open(envelope: envelope, password: password, expectedPurpose: "export"),
+                        envelope.vaultID, envelope.exportedAt)
         } catch VaultError.invalidPasswordOrCorrupted {
             throw VaultError.wrongBackupPassword
         }

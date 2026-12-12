@@ -17,7 +17,7 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
     private var windowCloseObserver: NSObjectProtocol?
     private var activityMonitor: Any?
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    func applicationDidFinishLaunching(_: Notification) {
         applyBrandIcon()
         activityMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] event in
             MainActor.assumeIsolated { self?.onUserActivity?() }
@@ -45,11 +45,11 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    func applicationWillTerminate(_: Notification) {
         if let activityMonitor { NSEvent.removeMonitor(activityMonitor) }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool {
         // Closing the main window keeps KeySentry running in the Menu Bar so SSH Agent stays alive.
         false
     }
@@ -76,7 +76,7 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
         return .terminateCancel
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
         showInDockAndOpenMainWindow()
         return true
     }
@@ -383,7 +383,8 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         }
         present(.approval(request.id), takesKeyboard: false, onClose: { resolve(.deny, request.id) }) { arrowCenterX in
             SigningApprovalModal(request: request, appState: appState, configuredHost: configuredHost,
-                                 arrowCenterX: arrowCenterX) { outcome in
+                                 arrowCenterX: arrowCenterX)
+            { outcome in
                 resolve(outcome, request.id)
             }
         }
@@ -439,14 +440,14 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         // Force initial layout so fittingSize reflects SwiftUI preferred size before positioning.
         newPanel.layoutIfNeeded()
         let initialSize = hosting.view.fittingSize
-        if initialSize.width > 0 && initialSize.height > 0 {
+        if initialSize.width > 0, initialSize.height > 0 {
             newPanel.setContentSize(initialSize)
         }
         positionUnderMenuBar(newPanel)
 
-        self.panel = newPanel
-        self.current = content
-        self.onCloseDeny = onClose
+        panel = newPanel
+        current = content
+        onCloseDeny = onClose
 
         // Subtle QuietLock-style drop-in from just beneath the menu bar.
         let targetFrame = newPanel.frame
@@ -481,7 +482,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         panel = nil
     }
 
-    func windowDidResize(_ notification: Notification) {
+    func windowDidResize(_: Notification) {
         // Keep the top edge pinned below the menu bar when "请求详情" expands/collapses.
         guard let panel, let topY = pinnedTopY else { return }
         var frame = panel.frame
@@ -494,7 +495,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    func windowWillClose(_ notification: Notification) {
+    func windowWillClose(_: Notification) {
         let deny = onCloseDeny
         onCloseDeny = nil
         current = nil
@@ -751,7 +752,7 @@ struct MenuBarContentView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Text("·")
-                            Text(timerInterval: Date.now...max(Date.now, grant.expiresAt), countsDown: true)
+                            Text(timerInterval: Date.now ... max(Date.now, grant.expiresAt), countsDown: true)
                                 .monospacedDigit()
                         }
                         .font(.ksDetail)

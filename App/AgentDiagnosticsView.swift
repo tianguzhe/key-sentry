@@ -74,7 +74,7 @@ struct AgentDiagnosticsView: View {
                     appState.refreshManagedSSHConfigStatus()
                     refreshCount += 1
                 }
-                    .buttonStyle(WorkspaceButtonStyle())
+                .buttonStyle(WorkspaceButtonStyle())
                 // Offered only when the socket is unreachable: restarting cuts every live ssh/git connection.
                 if !appState.isAgentRunning || status?.socketOK == false {
                     Button("重启 Agent") {
@@ -155,7 +155,7 @@ struct AgentDiagnosticsView: View {
                 case .keySentry: row("配置选择的 Agent", detail: "KeySentry", passed: true)
                 case .environment: row("配置选择的 Agent", detail: "由 SSH_AUTH_SOCK 决定。此处的登录测试以 KeySentry 为默认 Agent。", passed: nil)
                 case .disabled: row("配置选择的 Agent", detail: "此主机的 IdentityAgent 已关闭", passed: false)
-                case .other(let path): row("配置选择的 Agent", detail: path, passed: false)
+                case let .other(path): row("配置选择的 Agent", detail: path, passed: false)
                 case .dynamic: row("配置选择的 Agent", detail: "含运行时配置，请以下方实际登录结果为准", passed: nil)
                 }
                 if !config.identityFiles.isEmpty {
@@ -225,10 +225,10 @@ struct AgentDiagnosticsView: View {
             socket = (error.localizedDescription, false)
         }
         switch configuration {
-        case .success(let config):
+        case let .success(config):
             return LocalStatus(socket: socket.0, socketOK: socket.1, configuration: config, configurationError: nil, conflicts: conflicts,
                                misplacedIncludes: SSHConfigManager.misplacedManagedIncludes())
-        case .failure(let error):
+        case let .failure(error):
             return LocalStatus(socket: socket.0, socketOK: socket.1, configuration: nil, configurationError: error.localizedDescription, conflicts: conflicts,
                                misplacedIncludes: [])
         }

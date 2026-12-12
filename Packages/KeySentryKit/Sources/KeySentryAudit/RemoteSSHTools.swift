@@ -43,8 +43,8 @@ public enum RemoteSSHError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .commandFailed(let msg): return "远端 SSH 执行失败：\(msg)"
-        case .connectionFailed(let reason, let details, _):
+        case let .commandFailed(msg): return "远端 SSH 执行失败：\(msg)"
+        case let .connectionFailed(reason, details, _):
             return details.isEmpty ? reason.message : "\(reason.message)\n\(details)"
         case .knownHostsChanged: return "known_hosts 已发生变化，请刷新后重试。"
         case .knownHostsBusy: return "另一项 known_hosts 修改正在进行，请稍后重试。"
@@ -75,7 +75,7 @@ public enum SSHFailureReason: Sendable, Equatable {
         switch self {
         case .hostUnknown: "尚未信任此主机（首次连接），尚未尝试用户密钥"
         case .hostKeyChanged: "主机密钥与本机记录不一致，尚未尝试用户密钥"
-        case .hostKeyAlgorithmMismatch(let offers):
+        case let .hostKeyAlgorithmMismatch(offers):
             "主机密钥算法不兼容：服务器只提供 \(offers)，与本机 SSH 配置允许的算法不匹配"
         case .nameResolution: "无法解析主机名，请检查地址拼写或 DNS 设置"
         case .connectionRefused: "连接被拒绝：该端口没有开放，或服务器上的 sshd 未运行"
@@ -169,7 +169,7 @@ public struct SSHConnectivityResult: Sendable, Equatable {
 }
 
 public enum RemoteSSHTools {
-    // Use the user's existing trust records as read-only input to an SSH check.
+    /// Use the user's existing trust records as read-only input to an SSH check.
     static let readOnlyHostTrustOptions = [
         "-o", "StrictHostKeyChecking=yes",
         "-o", "UpdateHostKeys=no",
@@ -181,7 +181,7 @@ public enum RemoteSSHTools {
         at endpoint: KnownHostEndpoint, in file: KnownHostsFile
     ) throws -> KnownHostKeyComparison {
         let result = try ProcessRunner.run("/usr/bin/ssh-keyscan",
-            arguments: ["-T", "5", "-p", String(endpoint.port), "--", endpoint.host], timeout: 10)
+                                           arguments: ["-T", "5", "-p", String(endpoint.port), "--", endpoint.host], timeout: 10)
         let comparison = compareKnownHostKeys(at: endpoint, local: file.records, scanOutput: result.stdout)
         guard !comparison.remoteKeys.isEmpty else {
             let details = result.stderr.split(whereSeparator: \.isNewline)
@@ -193,7 +193,8 @@ public enum RemoteSSHTools {
     }
 
     static func compareKnownHostKeys(at endpoint: KnownHostEndpoint, local records: [KnownHostRecord],
-                                     scanOutput: String) -> KnownHostKeyComparison {
+                                     scanOutput: String) -> KnownHostKeyComparison
+    {
         let local = records.filter { $0.applies(to: endpoint) && $0.fingerprint != nil }
         var scanned = Set<String>()
         let observed = KnownHostsFile.parse(Data(scanOutput.utf8)).filter {
@@ -341,14 +342,14 @@ public enum RemoteSSHTools {
         var pubURLByID: [UUID: URL] = [:]
         for key in orderedKeys {
             let pubURL = pubDirectory.appendingPathComponent("\(key.id.uuidString).pub")
-            try Data((key.publicKeyLine + "\n").utf8).write(to: pubURL, options: .atomic)
+            try AtomicFileWriter.write(Data((key.publicKeyLine + "\n").utf8), to: pubURL, permissions: 0o644)
             pubURLByID[key.id] = pubURL
         }
 
         let batchSize = 4
         var lastErrorOutput = ""
         for start in stride(from: 0, to: orderedKeys.count, by: batchSize) {
-            let batch = Array(orderedKeys[start..<min(start + batchSize, orderedKeys.count)])
+            let batch = Array(orderedKeys[start ..< min(start + batchSize, orderedKeys.count)])
             var args = [
                 "-F", "/dev/null",
                 "-T",
@@ -452,7 +453,7 @@ public enum RemoteSSHTools {
             }
             guard line.contains("connecting to "), let open = line.lastIndex(of: "["), let close = line.lastIndex(of: "]"),
                   open < close else { return nil }
-            return String(line[line.index(after: open)..<close])
+            return String(line[line.index(after: open) ..< close])
         }
     }
 
@@ -490,7 +491,8 @@ public enum RemoteSSHTools {
             if line.hasPrefix("debug1: Server accepts key:") {
                 candidate = extractAcceptedKeyFingerprint(from: String(line))
             } else if line.hasPrefix("debug1: Offering public key:") || line.hasPrefix("sign_and_send_pubkey:")
-                        || line.hasPrefix("debug1: Authentications that can continue:") {
+                || line.hasPrefix("debug1: Authentications that can continue:")
+            {
                 candidate = nil
             }
         }
@@ -544,7 +546,7 @@ public enum RemoteSSHTools {
         let trust = try SSHConfigManager.hostTrustArguments(for: configurationAlias ?? host)
         try fm.createDirectory(at: pubDirectory, withIntermediateDirectories: true)
         let pubURL = pubDirectory.appendingPathComponent("\(key.id.uuidString).pub")
-        try Data((key.publicKeyLine + "\n").utf8).write(to: pubURL, options: .atomic)
+        try AtomicFileWriter.write(Data((key.publicKeyLine + "\n").utf8), to: pubURL, permissions: 0o644)
 
         var args = [
             "-F", "/dev/null",
@@ -570,7 +572,8 @@ public enum RemoteSSHTools {
     }
 
     static func evaluateBoundKeyAuthentication(key: ManagedSSHKey, target: String, exitCode: Int32,
-                                               stdout: String, stderr: String, isGitService: Bool) -> SSHConnectivityResult {
+                                               stdout: String, stderr: String, isGitService: Bool) -> SSHConnectivityResult
+    {
         let cleanBanner = stripSSHDebugLines(from: [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n"))
         if let failure = failureReason(in: stderr) {
             return SSHConnectivityResult(succeeded: false, target: target, keyName: key.name,
@@ -699,7 +702,8 @@ public enum RemoteSSHTools {
     private static func sanitizeSingleLinePublicKey(_ publicKeyLine: String) throws -> String {
         let trimmed = publicKeyLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              trimmed.unicodeScalars.allSatisfy({ !CharacterSet.newlines.contains($0) && !CharacterSet.controlCharacters.contains($0) }) else {
+              trimmed.unicodeScalars.allSatisfy({ !CharacterSet.newlines.contains($0) && !CharacterSet.controlCharacters.contains($0) })
+        else {
             throw RemoteSSHError.commandFailed("公钥内容为空或包含非法换行/控制字符")
         }
         return trimmed
@@ -759,7 +763,7 @@ public enum RemoteSSHTools {
         agentSocketURL: URL = KeySentryPaths.agentSocketURL
     ) async throws -> String {
         let safePub = try sanitizeSingleLinePublicKey(publicKeyLine)
-        guard (1...65_535).contains(port) else {
+        guard (1 ... 65535).contains(port) else {
             throw RemoteSSHError.commandFailed("端口号 \(port) 超出合法范围（1–65535）")
         }
         try ManagedHost(alias: host, hostName: host, user: user, port: port).validate()
@@ -854,7 +858,8 @@ public enum RemoteSSHTools {
                 candidate = line.trimmingCharacters(in: .whitespaces).hasSuffix(" agent")
                     ? extractAcceptedKeyFingerprint(from: String(line)) : nil
             } else if line.hasPrefix("debug1: Offering public key:") || line.contains("sign_and_send_pubkey:")
-                        || line.hasPrefix("debug1: Authentications that can continue:") {
+                || line.hasPrefix("debug1: Authentications that can continue:")
+            {
                 candidate = nil
             }
         }

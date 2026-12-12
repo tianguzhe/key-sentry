@@ -10,7 +10,7 @@ public enum SSHWireError: Error, LocalizedError, Sendable {
         switch self {
         case .truncated: return "SSH 二进制数据不完整"
         case .invalidUTF8: return "SSH 字段包含非法 UTF-8 编码"
-        case .invalidFormat(let msg): return "SSH 数据格式无效：\(msg)"
+        case let .invalidFormat(msg): return "SSH 数据格式无效：\(msg)"
         }
     }
 }
@@ -33,7 +33,7 @@ public struct SSHWireReader: Sendable {
 
     public mutating func readBytes(_ count: Int) throws -> Data {
         guard count >= 0, offset + count <= data.count else { throw SSHWireError.truncated }
-        let slice = data[(data.startIndex + offset)..<(data.startIndex + offset + count)]
+        let slice = data[(data.startIndex + offset) ..< (data.startIndex + offset + count)]
         offset += count
         return Data(slice)
     }
@@ -44,13 +44,13 @@ public struct SSHWireReader: Sendable {
     }
 
     public mutating func readUInt64() throws -> UInt64 {
-        let hi = UInt64(try readUInt32())
-        let lo = UInt64(try readUInt32())
+        let hi = try UInt64(readUInt32())
+        let lo = try UInt64(readUInt32())
         return (hi << 32) | lo
     }
 
     public mutating func readData() throws -> Data {
-        let len = Int(try readUInt32())
+        let len = try Int(readUInt32())
         guard len >= 0, len <= remaining else { throw SSHWireError.truncated }
         return try readBytes(len)
     }
@@ -98,10 +98,10 @@ public struct SSHWireWriter: Sendable {
     }
 
     public mutating func writeUInt32(_ value: UInt32) {
-        data.append(UInt8((value >> 24) & 0xff))
-        data.append(UInt8((value >> 16) & 0xff))
-        data.append(UInt8((value >> 8) & 0xff))
-        data.append(UInt8(value & 0xff))
+        data.append(UInt8((value >> 24) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8(value & 0xFF))
     }
 
     public mutating func writeData(_ value: Data) {

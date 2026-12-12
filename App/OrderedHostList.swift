@@ -67,9 +67,9 @@ struct OrderedHostList: NSViewRepresentable {
             renderedSelection = view.selection
         }
 
-        func numberOfRows(in tableView: NSTableView) -> Int { parent.hosts.count }
+        func numberOfRows(in _: NSTableView) -> Int { parent.hosts.count }
 
-        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        func tableView(_ tableView: NSTableView, viewFor _: NSTableColumn?, row: Int) -> NSView? {
             let host = parent.hosts[row]
             let root = HostRow(host: host, selected: parent.selection == host.id)
             let identifier = NSUserInterfaceItemIdentifier("host-row")
@@ -82,7 +82,7 @@ struct OrderedHostList: NSViewRepresentable {
             return view
         }
 
-        func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        func tableView(_: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
             let host = parent.hosts[row]
             rowView.setAccessibilityLabel("\(host.alias)，\(host.user)@\(host.hostName):\(host.port)")
         }
@@ -93,14 +93,15 @@ struct OrderedHostList: NSViewRepresentable {
             parent.selection = parent.hosts[table.selectedRow].id
         }
 
-        func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        func tableView(_: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
             let item = NSPasteboardItem()
             item.setString(parent.hosts[row].id.uuidString, forType: Self.pasteboardType)
             return item
         }
 
         func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
-                       proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
+                       proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation
+        {
             guard info.draggingSource as? NSTableView === tableView else { return [] }
             if operation == .on, parent.hosts.indices.contains(row) {
                 let point = tableView.convert(info.draggingLocation, from: nil)
@@ -110,11 +111,12 @@ struct OrderedHostList: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
-                       dropOperation: NSTableView.DropOperation) -> Bool {
+                       dropOperation: NSTableView.DropOperation) -> Bool
+        {
             let hosts = parent.hosts
             guard info.draggingSource as? NSTableView === tableView, dropOperation == .above,
                   let raw = info.draggingPasteboard.string(forType: Self.pasteboardType), let id = UUID(uuidString: raw),
-                  let source = hosts.firstIndex(where: { $0.id == id }), (0...hosts.count).contains(row) else { return false }
+                  let source = hosts.firstIndex(where: { $0.id == id }), (0 ... hosts.count).contains(row) else { return false }
             guard row != source, row != source + 1 else { return true }
             let atEnd = row == hosts.count
             let target = hosts[atEnd ? row - 1 : row]
@@ -138,6 +140,6 @@ private struct HostRow: View {
 }
 
 private final class RowView: NSHostingView<HostRow> {
-    // Route mouse tracking to the table, including drags starting over a label.
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    /// Route mouse tracking to the table, including drags starting over a label.
+    override func hitTest(_: NSPoint) -> NSView? { nil }
 }

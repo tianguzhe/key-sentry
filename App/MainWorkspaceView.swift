@@ -46,9 +46,9 @@ struct MainWorkspaceView: View {
                         .foregroundStyle(Color.ksWarning)
                         .accessibilityHidden(true)
                     // One interpolated Text so the sentence wraps and is read by VoiceOver as a whole.
-                    Text("保险库将在 \(Text(timerInterval: Date.now...max(Date.now, deadline), countsDown: true).monospacedDigit()) 后因空闲自动锁定，未保存的编辑会丢失。")
-                    .foregroundStyle(Color.ksInk)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("保险库将在 \(Text(timerInterval: Date.now ... max(Date.now, deadline), countsDown: true).monospacedDigit()) 后因空闲自动锁定，未保存的编辑会丢失。")
+                        .foregroundStyle(Color.ksInk)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     // Any click already counts as activity; the button makes the way out explicit.
                     Button("保持解锁") { appState.noteVaultActivity() }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))

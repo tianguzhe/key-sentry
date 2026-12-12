@@ -1,5 +1,5 @@
-import Darwin
 import CryptoKit
+import Darwin
 import Foundation
 import KeySentryCore
 
@@ -54,6 +54,7 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
     public enum ManagedFile: Sendable, Equatable {
         case missing, owned, foreign
     }
+
     public enum Selection: Sendable, Equatable {
         case keySentry, environment, disabled, other(String), dynamic
     }
@@ -67,6 +68,7 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
 
 /// Generates KeySentry's configuration and public selectors. The user controls inclusion in their SSH config.
 public enum SSHConfigManager {
+    private static let maxConfigFileBytes = 1_048_576
     private static let managedHeader = "# Managed by KeySentry — 请勿手工修改本文件（卸载时直接删除即可）"
 
     public static func parseExistingHosts(from configURL: URL = KeySentryPaths.sshConfigURL) -> [ParsedSSHHostEntry] {
@@ -139,20 +141,21 @@ public enum SSHConfigManager {
     /// A display hint only. Leave the endpoint unknown if runtime rules can change the destination.
     public static func approvalHost(for alias: String, from configURL: URL = KeySentryPaths.sshConfigURL,
                                     systemConfig: URL? = URL(fileURLWithPath: "/etc/ssh/ssh_config"),
-                                    allowLiteralDestination: Bool = false) -> ParsedSSHHostEntry? {
+                                    allowLiteralDestination: Bool = false) -> ParsedSSHHostEntry?
+    {
         do {
             var records = try configRecords(from: configURL, includeManaged: true)
             if let systemConfig { records += try configRecords(from: systemConfig, includeManaged: true) }
             for record in records {
                 let possible = ConfigRecord(keyword: record.keyword, values: record.values, scopes: record.scopes.filter { !$0.isEmpty })
                 guard possible.applies(to: alias) else { continue }
-                if record.keyword == "include" && record.values.contains(where: { $0.contains("%") || $0.contains("$") }) { return nil }
+                if record.keyword == "include", record.values.contains(where: { $0.contains("%") || $0.contains("$") }) { return nil }
                 if record.keyword == "canonicalizehostname", record.values.first?.lowercased() != "no" { return nil }
                 if ["hostname", "user", "port"].contains(record.keyword), record.scopes.contains([]) { return nil }
             }
             let declared = parsedHosts(records).first { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }
             guard let entry = declared ?? (allowLiteralDestination ? parsedHost(alias, active: records.filter { $0.applies(to: alias) }) : nil),
-                  !entry.hostName.contains("%"), !entry.hostName.contains("$"), (1...65535).contains(entry.port) else { return nil }
+                  !entry.hostName.contains("%"), !entry.hostName.contains("$"), (1 ... 65535).contains(entry.port) else { return nil }
             return entry
         } catch { return nil }
     }
@@ -210,14 +213,15 @@ public enum SSHConfigManager {
     }
 
     private static func configRecords(from url: URL, includeManaged: Bool,
-                                      onRead: (URL, [[String]]) -> Void = { _, _ in }) throws -> [ConfigRecord] {
+                                      onRead: (URL, [[String]]) -> Void = { _, _ in }) throws -> [ConfigRecord]
+    {
         let directory = url.deletingLastPathComponent()
         let managed = directory.appendingPathComponent("config.d/keysentry.conf").resolvingSymlinksInPath().path
         var records: [ConfigRecord] = []
         var stack = Set<String>()
         func read(_ file: URL, enclosing: [[String]]) throws {
             let path = file.resolvingSymlinksInPath().path
-            guard (includeManaged || path != managed), stack.count < 16, stack.insert(path).inserted else { return }
+            guard includeManaged || path != managed, stack.count < 16, stack.insert(path).inserted else { return }
             defer { stack.remove(path) }
             var scopes = enclosing
             let contents = try readMainConfig(file)
@@ -233,7 +237,7 @@ public enum SSHConfigManager {
                     scopes = enclosing + [values]
                 case "match":
                     // Conditional runtime settings are left to OpenSSH when the host is taken over.
-                    scopes = values.map({ $0.lowercased() }) == ["all"] ? enclosing : enclosing + [[]]
+                    scopes = values.map { $0.lowercased() } == ["all"] ? enclosing : enclosing + [[]]
                 case "include":
                     for token in values {
                         let expanded = expandTilde(token)
@@ -250,9 +254,9 @@ public enum SSHConfigManager {
     }
 
     static func weakAlgorithmFindings(from config: URL) throws -> [RiskFinding] {
-        let signatureOptions: Set<String> = ["hostkeyalgorithms", "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes",
-                                              "hostbasedacceptedalgorithms", "hostbasedkeytypes", "casignaturealgorithms"]
-        let signatureAlgorithms: Set<String> = ["ssh-rsa", "ssh-dss", "ssh-rsa-cert-v01@openssh.com", "ssh-dss-cert-v01@openssh.com"]
+        let signatureOptions: Set = ["hostkeyalgorithms", "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes",
+                                     "hostbasedacceptedalgorithms", "hostbasedkeytypes", "casignaturealgorithms"]
+        let signatureAlgorithms: Set = ["ssh-rsa", "ssh-dss", "ssh-rsa-cert-v01@openssh.com", "ssh-dss-cert-v01@openssh.com"]
         return try configRecords(from: config, includeManaged: true).compactMap { record in
             let weak: Set<String>
             if signatureOptions.contains(record.keyword) { weak = signatureAlgorithms }
@@ -337,7 +341,8 @@ public enum SSHConfigManager {
     /// Directives in the user's or system ssh config that would override per-route key selection, keyed by host,
     /// so the UI can point at the exact file and line to change.
     public static func gitRoutingConflicts(hosts: Set<String>,
-                                           configURL: URL = KeySentryPaths.sshConfigURL) throws -> [String: [AgentConflict]] {
+                                           configURL: URL = KeySentryPaths.sshConfigURL) throws -> [String: [AgentConflict]]
+    {
         guard !hosts.isEmpty else { return [:] }
         let records = try userAndSystemRecords(from: configURL)
         let home = KeySentryPaths.homeDirectory.path
@@ -369,7 +374,8 @@ public enum SSHConfigManager {
             }
             if let sourcePath, record.keyword == "identityfile", let token = record.values.first,
                token.contains("%") || token.contains("$") ||
-                URL(fileURLWithPath: expandTilde(token)).resolvingSymlinksInPath().path == sourcePath {
+               URL(fileURLWithPath: expandTilde(token)).resolvingSymlinksInPath().path == sourcePath
+            {
                 throw VaultError.ioFailed("SSH 配置仍可能引用此私钥。请先更新对应的 IdentityFile。")
             }
         }
@@ -391,13 +397,14 @@ public enum SSHConfigManager {
         guard !records.contains(where: {
             $0.possiblyApplies(to: alias) &&
                 ((relevant.contains($0.keyword) && $0.scopes.contains([])) ||
-                 ($0.keyword == "include" && $0.values.contains { $0.contains("%") || $0.contains("$") }))
+                    ($0.keyword == "include" && $0.values.contains { $0.contains("%") || $0.contains("$") }))
         }) else {
             throw VaultError.ioFailed("主机信任来源依赖动态 SSH 配置，请使用「测试当前 SSH 配置」。")
         }
         let active = records.filter { $0.applies(to: alias) }
         if let command = active.first(where: { $0.keyword == "knownhostscommand" }),
-           command.values.first?.lowercased() != "none" {
+           command.values.first?.lowercased() != "none"
+        {
             throw VaultError.ioFailed("此主机使用 KnownHostsCommand，请使用「测试当前 SSH 配置」。")
         }
         return ["userknownhostsfile", "globalknownhostsfile", "hostkeyalias"].flatMap { keyword -> [String] in
@@ -475,7 +482,8 @@ public enum SSHConfigManager {
             record.keyword == "include" && record.values.contains { $0.contains("%") || $0.contains("$") }
         }
         if enableGlobalIdentityAgent,
-           !dynamicIncludes.isEmpty || userRecords.contains(where: { $0.keyword == "identityagent" && $0.scopes.contains([]) }) {
+           !dynamicIncludes.isEmpty || userRecords.contains(where: { $0.keyword == "identityagent" && $0.scopes.contains([]) })
+        {
             throw VaultError.ioFailed("现有 SSH 配置含运行时 Agent 规则，无法安全设置默认 Agent。")
         }
         let sourceAliases = Set(parsedHosts(userRecords).map { $0.alias.lowercased() })
@@ -498,7 +506,7 @@ public enum SSHConfigManager {
         try fm.createDirectory(at: sshDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(at: configDDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(at: pubDirectory, withIntermediateDirectories: true)
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: pubDirectory.path)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: pubDirectory.path)
 
         // 1. Sync public key files ONLY (never any private key!)
         let now = Date()
@@ -509,8 +517,7 @@ public enum SSHConfigManager {
             let pubName = "\(key.id.uuidString).pub"
             let pubURL = pubDirectory.appendingPathComponent(pubName)
             let safePubLine = OpenSSHKeyCodec.sanitizePublicKeyComment(key.publicKeyLine)
-            try Data((safePubLine + "\n").utf8).write(to: pubURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: pubURL.path)
+            try AtomicFileWriter.write(Data((safePubLine + "\n").utf8), to: pubURL, permissions: 0o644)
             pubPathByKeyID[key.id] = pubURL
             expectedPubFiles.insert(pubName)
 
@@ -518,15 +525,15 @@ public enum SSHConfigManager {
                 let certName = "\(key.id.uuidString)-cert.pub"
                 let certURL = pubDirectory.appendingPathComponent(certName)
                 let safeCertLine = OpenSSHKeyCodec.sanitizePublicKeyComment(cert.rawCertLine)
-                try Data((safeCertLine + "\n").utf8).write(to: certURL, options: .atomic)
-                try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: certURL.path)
+                try AtomicFileWriter.write(Data((safeCertLine + "\n").utf8), to: certURL, permissions: 0o644)
                 certPathByKeyID[key.id] = certURL
                 expectedPubFiles.insert(certName)
             }
         }
         // Only prune our generated filenames. A user-owned config can still point at a former managed public key.
         if let existing = try? fm.contentsOfDirectory(at: pubDirectory, includingPropertiesForKeys: [.isRegularFileKey]),
-           let referenced = try? identityReferences(from: sshDirectory.appendingPathComponent("config"), includeManaged: false) {
+           let referenced = try? identityReferences(from: sshDirectory.appendingPathComponent("config"), includeManaged: false)
+        {
             for file in existing where !expectedPubFiles.contains(file.lastPathComponent) {
                 let name = file.lastPathComponent
                 let suffix = name.hasSuffix("-cert.pub") ? "-cert.pub" : ".pub"
@@ -591,7 +598,7 @@ public enum SSHConfigManager {
             }
             if !settings.contains("hostname") { lines.append("    HostName \(host.hostName)") }
             if !settings.contains("user") { lines.append("    User \(host.user)") }
-            if host.port != 22 && !settings.contains("port") {
+            if host.port != 22, !settings.contains("port") {
                 lines.append("    Port \(host.port)")
             }
             if routedHosts.contains(host.alias.lowercased()) {
@@ -646,8 +653,7 @@ public enum SSHConfigManager {
         let rendered = lines.joined(separator: "\n")
         try validateManagedDirectory(configDDir)
         _ = try ownedManagedConfig(at: managedConfURL)
-        try Data(rendered.utf8).write(to: managedConfURL, options: .atomic)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: managedConfURL.path)
+        try AtomicFileWriter.write(Data(rendered.utf8), to: managedConfURL, permissions: 0o600)
     }
 
     public static func isTakeoverEnabled(sshDirectory: URL = KeySentryPaths.sshDirectory) -> Bool {
@@ -670,7 +676,7 @@ public enum SSHConfigManager {
 
     private static func readMainConfig(_ url: URL) throws -> String {
         do {
-            let file = try KeyFileSnapshot.read(at: url)
+            let file = try KeyFileSnapshot.read(at: url, limit: maxConfigFileBytes)
             guard let text = String(data: file.data, encoding: .utf8) else {
                 throw CocoaError(.fileReadInapplicableStringEncoding)
             }
@@ -701,7 +707,8 @@ public enum SSHConfigManager {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
-              (try? readMainConfig(url).split(whereSeparator: \.isNewline).first) == Substring(managedHeader) else {
+              (try? readMainConfig(url).split(whereSeparator: \.isNewline).first) == Substring(managedHeader)
+        else {
             throw VaultError.ioFailed("此文件不属于 KeySentry，已保留：\(url.path)")
         }
         return true
@@ -749,8 +756,9 @@ public enum SSHConfigManager {
 
         func scanConfig(_ url: URL, depth: Int) {
             let path = url.resolvingSymlinksInPath().path
-            guard depth <= 4, path != managedConf, visited.insert(path).inserted,
-                  let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+            guard depth <= 4, visited.count < 128, path != managedConf, visited.insert(path).inserted,
+                  let data = try? KeyFileSnapshot.read(at: URL(fileURLWithPath: path), limit: maxConfigFileBytes).data,
+                  let text = String(data: data, encoding: .utf8) else { return }
             var block: String?
             for (index, rawLine) in text.components(separatedBy: .newlines).enumerated() {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -795,7 +803,8 @@ public enum SSHConfigManager {
 
         for file in shellStartupFiles {
             let url = homeDirectory.appendingPathComponent(file)
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            guard let data = try? KeyFileSnapshot.read(at: url, limit: maxConfigFileBytes).data,
+                  let text = String(data: data, encoding: .utf8) else { continue }
             for (index, rawLine) in text.components(separatedBy: .newlines).enumerated() {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
                 guard isSSHAuthSockAssignment(line) else { continue }
@@ -817,8 +826,9 @@ public enum SSHConfigManager {
         guard let first = tokens.first else { return false }
         // POSIX/zsh/bash: `SSH_AUTH_SOCK=...` or `export SSH_AUTH_SOCK=...` or `typeset -x SSH_AUTH_SOCK=...`
         if first.hasPrefix("SSH_AUTH_SOCK=") { return true }
-        if (first == "export" || first == "typeset" || first == "declare"),
-           tokens.dropFirst().contains(where: { $0.hasPrefix("SSH_AUTH_SOCK=") }) {
+        if first == "export" || first == "typeset" || first == "declare",
+           tokens.dropFirst().contains(where: { $0.hasPrefix("SSH_AUTH_SOCK=") })
+        {
             return true
         }
         // fish: `set -gx SSH_AUTH_SOCK ...` / csh: `setenv SSH_AUTH_SOCK ...`
@@ -843,7 +853,7 @@ public enum SSHConfigManager {
                 rest = rest.dropFirst()
                 if ch == quote {
                     quote = nil
-                } else if quote == nil && (ch == "\"" || ch == "'") {
+                } else if quote == nil, ch == "\"" || ch == "'" {
                     quote = ch
                 } else if ch == "\\", let escaped = rest.first, ["\"", "'", "\\"].contains(escaped) {
                     value.append(escaped)
@@ -853,7 +863,7 @@ public enum SSHConfigManager {
                 }
             }
             guard quote == nil else { return [] }
-            tokens.append((value, start..<rest.startIndex))
+            tokens.append((value, start ..< rest.startIndex))
         }
     }
 
@@ -869,7 +879,7 @@ public enum SSHConfigManager {
         var result = glob_t()
         defer { globfree(&result) }
         guard glob(pattern, 0, nil, &result) == 0 else { return [] }
-        return (0..<Int(result.gl_pathc)).compactMap { i in
+        return (0 ..< Int(result.gl_pathc)).compactMap { i in
             result.gl_pathv[i].flatMap { String(cString: $0) }
         }
     }

@@ -17,14 +17,14 @@ public enum SSHKeyCodecError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .invalidPEM: return "无法识别的 SSH 密钥或证书格式"
-        case .notAPrivateKey(let hint): return hint
+        case let .notAPrivateKey(hint): return hint
         case .passphraseRequired: return "该私钥已设置口令，需要输入口令后才能导入保险库"
         case .wrongPassphrase: return "私钥口令不正确"
-        case .unsupportedKeyType(let t): return "暂不支持的密钥类型：\(t)"
-        case .corruptedKey(let msg): return "密钥解析失败：\(msg)"
+        case let .unsupportedKeyType(t): return "暂不支持的密钥类型：\(t)"
+        case let .corruptedKey(msg): return "密钥解析失败：\(msg)"
         case .certificateMismatch: return "证书内的公钥与当前密钥不匹配"
-        case .signingFailed(let msg): return "SSH 签名失败：\(msg)"
-        case .exportFailed(let msg): return "高强度导出失败：\(msg)"
+        case let .signingFailed(msg): return "SSH 签名失败：\(msg)"
+        case let .exportFailed(msg): return "高强度导出失败：\(msg)"
         }
     }
 }
@@ -98,7 +98,8 @@ public enum OpenSSHKeyCodec {
         }
         let publicKeyHint = "这是公钥，不是私钥。请选择对应的私钥文件（通常是同名但不带 .pub 的文件）。"
         if ["---- BEGIN SSH2 PUBLIC KEY ----", "-----BEGIN PUBLIC KEY-----", "-----BEGIN RSA PUBLIC KEY-----"]
-            .contains(where: trimmed.contains) {
+            .contains(where: trimmed.contains)
+        {
             return publicKeyHint
         }
         // authorized_keys lines may carry options before the key type, so look at the first two fields.
@@ -184,7 +185,8 @@ public enum OpenSSHKeyCodec {
         if text.contains("BEGIN RSA PRIVATE KEY") {
             if !isEncrypted,
                let body = try? extractPEMBody(text, beginMarker: "-----BEGIN RSA PRIVATE KEY-----", endMarker: "-----END RSA PRIVATE KEY-----"),
-               let parsedBits = parsePKCS1RSAModulusBits(body), parsedBits > 0 {
+               let parsedBits = parsePKCS1RSAModulusBits(body), parsedBits > 0
+            {
                 return InspectedPrivateKeyMetadata(
                     algorithm: .rsa(bits: parsedBits),
                     isEncrypted: false,
@@ -355,7 +357,7 @@ public enum OpenSSHKeyCodec {
         var pr = SSHWireReader(principalsData)
         var principals: [String] = []
         while pr.remaining > 0 {
-            principals.append(try pr.readString())
+            try principals.append(pr.readString())
         }
 
         let validAfterRaw = try r.readUInt64()
@@ -374,6 +376,9 @@ public enum OpenSSHKeyCodec {
         _ = try r.readData() // reserved
         let caKeyBlob = try r.readData()
         _ = try r.readData() // signature
+        guard r.remaining == 0 else {
+            throw SSHKeyCodecError.corruptedKey("证书包含多余数据")
+        }
 
         let validAfter = Date(timeIntervalSince1970: TimeInterval(min(validAfterRaw, UInt64(Int64.max))))
         let validBefore = validBeforeRaw == UInt64.max
@@ -447,7 +452,7 @@ public enum OpenSSHKeyCodec {
         case "ecdsa-sha2-nistp256":
             _ = try pr.readString() // curve
             _ = try pr.readData() // Q
-            let d = try leftPadStrict(try pr.readMPIntMagnitude(), to: 32)
+            let d = try leftPadStrict(pr.readMPIntMagnitude(), to: 32)
             let key = try P256.Signing.PrivateKey(rawRepresentation: d)
             let sig = try key.signature(for: dataToSign)
             return encodeECDSASignature(alg: keyType, rawSig: sig.rawRepresentation, halfLen: 32)
@@ -455,7 +460,7 @@ public enum OpenSSHKeyCodec {
         case "ecdsa-sha2-nistp384":
             _ = try pr.readString()
             _ = try pr.readData()
-            let d = try leftPadStrict(try pr.readMPIntMagnitude(), to: 48)
+            let d = try leftPadStrict(pr.readMPIntMagnitude(), to: 48)
             let key = try P384.Signing.PrivateKey(rawRepresentation: d)
             let sig = try key.signature(for: dataToSign)
             return encodeECDSASignature(alg: keyType, rawSig: sig.rawRepresentation, halfLen: 48)
@@ -463,7 +468,7 @@ public enum OpenSSHKeyCodec {
         case "ecdsa-sha2-nistp521":
             _ = try pr.readString()
             _ = try pr.readData()
-            let d = try leftPadStrict(try pr.readMPIntMagnitude(), to: 66)
+            let d = try leftPadStrict(pr.readMPIntMagnitude(), to: 66)
             let key = try P521.Signing.PrivateKey(rawRepresentation: d)
             let sig = try key.signature(for: dataToSign)
             return encodeECDSASignature(alg: keyType, rawSig: sig.rawRepresentation, halfLen: 66)
@@ -558,9 +563,9 @@ public enum OpenSSHKeyCodec {
             _ = try r.readData()
             _ = try r.readData()
         case "ssh-rsa":
-            for _ in 0..<6 { _ = try r.readData() }
+            for _ in 0 ..< 6 { _ = try r.readData() }
         case "ssh-dss":
-            for _ in 0..<5 { _ = try r.readData() }
+            for _ in 0 ..< 5 { _ = try r.readData() }
         default:
             throw SSHKeyCodecError.unsupportedKeyType(keyType)
         }
@@ -570,7 +575,7 @@ public enum OpenSSHKeyCodec {
         if r.remaining > 0 {
             let padding = try r.readBytes(r.remaining)
             for (i, byte) in padding.enumerated() {
-                guard byte == UInt8((i + 1) & 0xff) else {
+                guard byte == UInt8((i + 1) & 0xFF) else {
                     throw SSHKeyCodecError.corruptedKey("私钥填充字节校验失败")
                 }
             }
@@ -593,11 +598,11 @@ public enum OpenSSHKeyCodec {
     /// Base64-armors a binary "openssh-key-v1" blob with 70-column lines, like ssh-keygen.
     static func armorOpenSSHPrivateKey(_ binary: Data) -> Data {
         let b64 = binary.base64EncodedString()
-        var lines: [String] = ["-----BEGIN OPENSSH PRIVATE KEY-----"]
+        var lines = ["-----BEGIN OPENSSH PRIVATE KEY-----"]
         var idx = b64.startIndex
         while idx < b64.endIndex {
             let next = b64.index(idx, offsetBy: 70, limitedBy: b64.endIndex) ?? b64.endIndex
-            lines.append(String(b64[idx..<next]))
+            lines.append(String(b64[idx ..< next]))
             idx = next
         }
         lines.append("-----END OPENSSH PRIVATE KEY-----")
@@ -608,7 +613,7 @@ public enum OpenSSHKeyCodec {
         let remainder = writer.data.count % blockSize
         if remainder != 0 {
             let needed = blockSize - remainder
-            for i in 1...needed {
+            for i in 1 ... needed {
                 writer.writeByte(UInt8(i))
             }
         }
@@ -631,10 +636,11 @@ public enum OpenSSHKeyCodec {
 
     static func extractPEMBody(_ text: String, beginMarker: String, endMarker: String) throws -> Data {
         guard let startRange = text.range(of: beginMarker),
-              let endRange = text.range(of: endMarker, range: startRange.upperBound..<text.endIndex) else {
+              let endRange = text.range(of: endMarker, range: startRange.upperBound ..< text.endIndex)
+        else {
             throw SSHKeyCodecError.invalidPEM
         }
-        let body = text[startRange.upperBound..<endRange.lowerBound]
+        let body = text[startRange.upperBound ..< endRange.lowerBound]
             .components(separatedBy: .newlines)
             .filter { !$0.contains(":") }
             .joined()
@@ -748,10 +754,10 @@ public enum OpenSSHKeyCodec {
             guard idx < der.count else { return nil }
             let first = Int(der[idx]); idx += 1
             if (first & 0x80) == 0 { return first }
-            let count = first & 0x7f
+            let count = first & 0x7F
             guard count > 0, count <= 4, idx + count <= der.count else { return nil }
             var len = 0
-            for _ in 0..<count {
+            for _ in 0 ..< count {
                 len = (len << 8) | Int(der[idx]); idx += 1
             }
             return len
@@ -768,7 +774,7 @@ public enum OpenSSHKeyCodec {
         guard idx < der.count, der[idx] == 0x02 else { return nil }
         idx += 1
         guard let nLen = readLength(), idx + nLen <= der.count else { return nil }
-        let nData = der[idx..<(idx + nLen)]
+        let nData = der[idx ..< (idx + nLen)]
         return SSHWireReader.bitLength(ofMagnitude: Data(nData))
     }
 
@@ -820,7 +826,7 @@ private enum BigUInt {
                 b[i] -= 1
                 break
             } else {
-                b[i] = 0xff
+                b[i] = 0xFF
                 i -= 1
             }
         }
@@ -873,7 +879,7 @@ private enum BigUInt {
     private static func subtract(_ a: Data, _ b: Data) -> Data {
         let ta = Array(trim(a)), tb = Array(trim(b))
         var out = ta
-        var borrow: Int = 0
+        var borrow = 0
         let diff = ta.count - tb.count
         for i in stride(from: ta.count - 1, through: 0, by: -1) {
             let bv = i >= diff ? Int(tb[i - diff]) : 0
@@ -917,7 +923,7 @@ enum DEREncoder {
             var lenBytes: [UInt8] = []
             var rem = len
             while rem > 0 {
-                lenBytes.insert(UInt8(rem & 0xff), at: 0)
+                lenBytes.insert(UInt8(rem & 0xFF), at: 0)
                 rem >>= 8
             }
             out.append(UInt8(0x80 | lenBytes.count))

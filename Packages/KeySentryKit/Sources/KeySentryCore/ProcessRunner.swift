@@ -2,10 +2,12 @@ import Foundation
 
 public enum ProcessRunnerError: Error, LocalizedError, Sendable, Equatable {
     case timedOut(seconds: TimeInterval)
+    case outputLimitExceeded(bytes: Int)
 
     public var errorDescription: String? {
         switch self {
-        case .timedOut(let seconds): return "外部命令执行超时（\(Int(seconds.rounded(.up))) 秒），已强制终止"
+        case let .timedOut(seconds): return "外部命令执行超时（\(Int(seconds.rounded(.up))) 秒），已强制终止"
+        case let .outputLimitExceeded(bytes): return "外部命令输出超过限制（\(bytes) 字节）"
         }
     }
 }
@@ -31,8 +33,10 @@ public enum ProcessRunner {
         arguments: [String],
         environment: [String: String]? = nil,
         timeout: TimeInterval,
+        maxOutputBytes: Int = 4 * 1024 * 1024,
         onLaunch: (@Sendable (Int32) -> Void)? = nil
     ) throws -> Output {
+        guard maxOutputBytes > 0 else { throw ProcessRunnerError.outputLimitExceeded(bytes: maxOutputBytes) }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -52,10 +56,10 @@ public enum ProcessRunner {
         let errBox = DataBox()
         let readers = DispatchGroup()
         DispatchQueue.global(qos: .userInitiated).async(group: readers) {
-            outBox.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+            outBox.read(from: outPipe.fileHandleForReading, limit: maxOutputBytes)
         }
         DispatchQueue.global(qos: .userInitiated).async(group: readers) {
-            errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+            errBox.read(from: errPipe.fileHandleForReading, limit: maxOutputBytes)
         }
 
         if exited.wait(timeout: .now() + timeout) == .timedOut {
@@ -64,11 +68,16 @@ public enum ProcessRunner {
                 kill(proc.processIdentifier, SIGKILL)
                 exited.wait()
             }
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             // Grandchildren (e.g. a ProxyCommand) may still hold the pipes open; don't wait for them forever.
             _ = readers.wait(timeout: .now() + 2)
             throw ProcessRunnerError.timedOut(seconds: timeout)
         }
         _ = readers.wait(timeout: .now() + 5)
+        if outBox.wasTruncated || errBox.wasTruncated {
+            throw ProcessRunnerError.outputLimitExceeded(bytes: maxOutputBytes)
+        }
         return Output(
             exitCode: proc.terminationStatus,
             stdout: String(decoding: outBox.get(), as: UTF8.self),
@@ -80,7 +89,26 @@ public enum ProcessRunner {
 private final class DataBox: @unchecked Sendable {
     private let lock = NSLock()
     private var data = Data()
+    private(set) var wasTruncated = false
 
     func set(_ newValue: Data) { lock.withLock { data = newValue } }
     func get() -> Data { lock.withLock { data } }
+
+    func read(from handle: FileHandle, limit: Int) {
+        var collected = Data()
+        do {
+            while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                if collected.count < limit {
+                    let remaining = limit - collected.count
+                    collected.append(chunk.prefix(remaining))
+                    if chunk.count > remaining { wasTruncated = true }
+                } else {
+                    wasTruncated = true
+                }
+            }
+        } catch {
+            // The timeout path closes the handles to release readers held by grandchildren.
+        }
+        set(collected)
+    }
 }

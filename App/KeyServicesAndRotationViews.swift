@@ -130,7 +130,8 @@ struct KeyBoundServicesSection: View {
         }
         .confirmationDialog("删除「\(deletingGitRoute?.displayPattern ?? "")」？",
                             isPresented: Binding(isPresent: $deletingGitRoute),
-                            presenting: deletingGitRoute) { route in
+                            presenting: deletingGitRoute)
+        { route in
             Button("删除规则", role: .destructive) {
                 appState.performWorkspaceTask { await appState.deleteGitRoute(route.id) }
             }
@@ -462,7 +463,8 @@ struct KeyRotationProgressCard: View {
         } else if !host.isEmpty, let user = target.testUser, !user.isEmpty {
             Button("复制撤销命令", systemImage: "terminal") {
                 WorkspaceClipboard.copy(RemoteSSHTools.revokeCommandSnippet(
-                    publicKeyLine: oldKey.publicKeyLine, user: user, host: host, port: target.testPort))
+                    publicKeyLine: oldKey.publicKeyLine, user: user, host: host, port: target.testPort
+                ))
                 appState.statusBanner = "已复制撤销命令：在终端执行，将从 \(user)@\(host) 移除旧公钥"
             }
             .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
@@ -694,7 +696,7 @@ struct AddRotationTargetSheet: View {
                     let portTrimmed = testPort.trimmingCharacters(in: .whitespacesAndNewlines)
                     var portNum = 22
                     if kind != .other && !cleanHost.isEmpty {
-                        guard let parsedPort = Int(portTrimmed), (1...65535).contains(parsedPort) else {
+                        guard let parsedPort = Int(portTrimmed), (1 ... 65535).contains(parsedPort) else {
                             localError = "端口必须是 1–65535 的数字"
                             return
                         }

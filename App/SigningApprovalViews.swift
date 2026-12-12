@@ -90,7 +90,7 @@ struct SigningApprovalModal: View {
 
                 Spacer(minLength: 8)
 
-                if case .approveForMinutes(let minutes) = request.policy {
+                if case let .approveForMinutes(minutes) = request.policy {
                     Button("放行 \(minutes) 分钟") { onResolve(.approveForMinutes(minutes)) }
                         .buttonStyle(WorkspaceButtonStyle())
                 }
@@ -175,8 +175,8 @@ struct SigningApprovalModal: View {
                         Label("会话已绑定主机密钥", systemImage: "checkmark.shield")
                         Text(verbatim: caller.boundHostKeyFingerprint).font(.ksMono).textSelection(.enabled)
                     }
-                        .font(.ksBody)
-                        .foregroundStyle(Color.ksSuccess)
+                    .font(.ksBody)
+                    .foregroundStyle(Color.ksSuccess)
                 }
             }
         }
@@ -306,7 +306,7 @@ struct AgentUnlockPrompt: View {
 
     /// Read live: the panel is reused when the waiting client goes away, so `request` alone would go stale.
     private var endedRequest: AgentUnlockRequest? {
-        if case .ended(let request) = appState.unlockPrompt { return request }
+        if case let .ended(request) = appState.unlockPrompt { return request }
         return nil
     }
 
@@ -370,9 +370,9 @@ struct AgentUnlockPrompt: View {
                         Text(appState.isBusy ? "正在解锁…" : "解锁")
                     }
                 }
-                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(password.isEmpty || appState.isBusy)
+                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
+                .disabled(password.isEmpty || appState.isBusy)
             }
         }
         .padding(18)

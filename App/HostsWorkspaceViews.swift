@@ -68,7 +68,8 @@ struct HostsWorkspaceView: View {
                 } else if appState.payload.hosts.isEmpty {
                     WorkspaceEmptyState(title: "还没有受管主机",
                                         detail: "添加常用服务器，或从本机 SSH 配置迁入已有主机；多账号 Git 仓库可直接切到「Git 路径路由」免别名自动选键。",
-                                        icon: "server.rack") {
+                                        icon: "server.rack")
+                    {
                         HStack(spacing: 8) {
                             Button("配置 Git 路径路由") { appState.selectedHostsTab = .gitRoutes }
                                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
@@ -207,7 +208,8 @@ struct HostDetailInspector: View {
                             if let reason = check.failureReason, reason.involvesHostIdentity {
                                 HostFingerprintCheckButton(endpoint: check.hostKeyEndpoint, reason: reason)
                             } else if check.failureReason == .publicKeyRejected,
-                                      let key = appState.payload.keys.first(where: { $0.id == host.keyID }) {
+                                      let key = appState.payload.keys.first(where: { $0.id == host.keyID })
+                            {
                                 Button("部署「\(key.name)」到此主机…", systemImage: "square.and.arrow.up") { deployKey = key }
                                     .buttonStyle(WorkspaceButtonStyle())
                             }
@@ -294,7 +296,7 @@ struct HostDetailInspector: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
                             }
                         }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -437,7 +439,8 @@ struct EditHostSheet: View {
                         host.inheritsSSHConfig = false
                     }
                     if let sourceEntry, sourceEntry.alias.caseInsensitiveCompare(host.alias) == .orderedSame,
-                       sourceEntry.hostName == host.hostName, sourceEntry.user == host.user, sourceEntry.port == host.port {
+                       sourceEntry.hostName == host.hostName, sourceEntry.user == host.user, sourceEntry.port == host.port
+                    {
                         host.inheritsSSHConfig = true
                     }
                     do {
@@ -452,7 +455,7 @@ struct EditHostSheet: View {
                         saving = false
                         switch saved {
                         case .saved, .savedPendingSync: dismiss()
-                        case .failed(let message): localError = message
+                        case let .failed(message): localError = message
                         }
                     }
                 }

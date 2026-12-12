@@ -364,7 +364,8 @@ public enum ProcessInspector {
         if lowerChain.contains(where: { $0.contains("scp") || $0.contains("sftp") || $0.contains("rsync") })
             || lowerCmd.contains("sftp")
             || lowerCmd.contains("scp ")
-            || lowerCmd.contains("rsync ") {
+            || lowerCmd.contains("rsync ")
+        {
             return request(.transfer, "文件传输（SCP / SFTP / rsync）", remoteCmd)
         }
 
@@ -398,7 +399,7 @@ public enum ProcessInspector {
             rest = String(rest[rest.index(after: atIdx)...])
         }
         if rest.hasPrefix("["), let close = rest.firstIndex(of: "]") {
-            let host = String(rest[rest.index(after: rest.startIndex)..<close])
+            let host = String(rest[rest.index(after: rest.startIndex) ..< close])
             let after = rest[rest.index(after: close)...]
             if after.hasPrefix(":"), let p = Int(after.dropFirst()) {
                 return (host, p)
@@ -451,8 +452,11 @@ public enum ProcessInspector {
     /// Reads full argv array of a local process via Darwin `KERN_PROCARGS2` sysctl.
     private static func processArguments(for pid: Int32) -> [String] {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size: Int = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size,
+              size <= 1_048_576
+        else {
             return []
         }
         var buffer = [UInt8](repeating: 0, count: size)
@@ -465,16 +469,16 @@ public enum ProcessInspector {
 
         var idx = MemoryLayout<Int32>.size
         // Skip exec_path (NUL-terminated)
-        while idx < size && buffer[idx] != 0 { idx += 1 }
+        while idx < size, buffer[idx] != 0 { idx += 1 }
         // Skip trailing NUL padding after exec_path
-        while idx < size && buffer[idx] == 0 { idx += 1 }
+        while idx < size, buffer[idx] == 0 { idx += 1 }
 
         var args: [String] = []
         args.reserveCapacity(Int(argc))
-        while idx < size && args.count < Int(argc) {
+        while idx < size, args.count < Int(argc) {
             let start = idx
             while idx < size && buffer[idx] != 0 { idx += 1 }
-            let slice = buffer[start..<idx]
+            let slice = buffer[start ..< idx]
             if let str = String(bytes: slice, encoding: .utf8) {
                 args.append(str)
             }

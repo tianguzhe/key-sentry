@@ -18,25 +18,25 @@ public enum SSHSignatureVerifier {
 
         switch (keyType, sigAlg) {
         case ("ssh-ed25519", "ssh-ed25519"):
-            let key = try Curve25519.Signing.PublicKey(rawRepresentation: try keyReader.readData())
+            let key = try Curve25519.Signing.PublicKey(rawRepresentation: keyReader.readData())
             return key.isValidSignature(sigBytes, for: message)
 
         case ("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256"):
             _ = try keyReader.readString() // curve name
-            let key = try P256.Signing.PublicKey(x963Representation: try keyReader.readData())
-            let sig = try P256.Signing.ECDSASignature(rawRepresentation: try rawECDSASignature(sigBytes, halfLength: 32))
+            let key = try P256.Signing.PublicKey(x963Representation: keyReader.readData())
+            let sig = try P256.Signing.ECDSASignature(rawRepresentation: rawECDSASignature(sigBytes, halfLength: 32))
             return key.isValidSignature(sig, for: message)
 
         case ("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384"):
             _ = try keyReader.readString()
-            let key = try P384.Signing.PublicKey(x963Representation: try keyReader.readData())
-            let sig = try P384.Signing.ECDSASignature(rawRepresentation: try rawECDSASignature(sigBytes, halfLength: 48))
+            let key = try P384.Signing.PublicKey(x963Representation: keyReader.readData())
+            let sig = try P384.Signing.ECDSASignature(rawRepresentation: rawECDSASignature(sigBytes, halfLength: 48))
             return key.isValidSignature(sig, for: message)
 
         case ("ecdsa-sha2-nistp521", "ecdsa-sha2-nistp521"):
             _ = try keyReader.readString()
-            let key = try P521.Signing.PublicKey(x963Representation: try keyReader.readData())
-            let sig = try P521.Signing.ECDSASignature(rawRepresentation: try rawECDSASignature(sigBytes, halfLength: 66))
+            let key = try P521.Signing.PublicKey(x963Representation: keyReader.readData())
+            let sig = try P521.Signing.ECDSASignature(rawRepresentation: rawECDSASignature(sigBytes, halfLength: 66))
             return key.isValidSignature(sig, for: message)
 
         // SHA-1 "ssh-rsa" signatures are deliberately not accepted.

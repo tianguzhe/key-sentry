@@ -36,7 +36,8 @@ struct GitRoutesWorkspacePane: View {
             if appState.payload.gitRoutes.isEmpty {
                 WorkspaceEmptyState(title: "还没有 Git 路由规则",
                                     detail: appState.payload.keys.isEmpty ? "先生成或导入一把 SSH 密钥，再为仓库分配密钥。" : "为工作组织和个人仓库分别指定密钥，Git 可继续使用原来的 SSH 地址。",
-                                    icon: "arrow.triangle.branch") {
+                                    icon: "arrow.triangle.branch")
+                {
                     if appState.payload.keys.isEmpty {
                         Button("前往密钥与证书") { appState.selectedSection = .keys }
                             .buttonStyle(WorkspaceButtonStyle())
@@ -62,7 +63,8 @@ struct GitRoutesWorkspacePane: View {
         .background(Color.ksSurface)
         .confirmationDialog("删除「\(deletingRoute?.displayPattern ?? "")」？",
                             isPresented: Binding(isPresent: $deletingRoute),
-                            presenting: deletingRoute) { route in
+                            presenting: deletingRoute)
+        { route in
             Button("删除规则", role: .destructive) {
                 appState.performWorkspaceTask { await appState.deleteGitRoute(route.id) }
             }
@@ -116,7 +118,7 @@ struct GitRoutesWorkspacePane: View {
                         appState.payload.gitRoutes.contains { $0.normalizedHost == res.host && $0.keyID == key.id }
                     }.map(\.name)
                     Text(names.isEmpty ? "\(res.host) 未配置规则，将使用 Agent 的密钥列表。" :
-                            "未命中规则，将在 \(res.host) 关联的密钥中尝试：\(names.joined(separator: "、"))。")
+                        "未命中规则，将在 \(res.host) 关联的密钥中尝试：\(names.joined(separator: "、"))。")
                         .font(.ksDetail).foregroundStyle(Color.ksMuted)
                 }
                 if let port = GitIdentityRoute.explicitPort(in: probeInput) {
@@ -268,7 +270,7 @@ struct EditGitRouteSheet: View {
             if let route = draft, !route.host.isEmpty, hostDefault || !route.pathPrefix.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(hostDefault ? "未命中路径规则时，\(route.host) 使用此密钥。" :
-                            "匹配 \(route.host)/\(route.pathPrefix) 及其子路径。")
+                        "匹配 \(route.host)/\(route.pathPrefix) 及其子路径。")
                     if let port = pastedPort {
                         Text("地址指定了端口 \(port)。此规则匹配该域名的所有端口。")
                     }
@@ -290,7 +292,7 @@ struct EditGitRouteSheet: View {
                         saving = false
                         switch result {
                         case .saved, .savedPendingSync: dismiss()
-                        case .failed(let message): localError = message
+                        case let .failed(message): localError = message
                         }
                     }
                 }

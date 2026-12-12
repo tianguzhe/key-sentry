@@ -165,7 +165,8 @@ struct SigningAuditLogView: View {
                                         detail: notRouted
                                             ? "SSH 还没有使用 KeySentry，所以不会产生签名记录。生成托管配置，并把 Include 粘贴到 ~/.ssh/config 的第一行后，签名会显示在这里。"
                                             : (empty ? "SSH 或 Git 通过 KeySentry Agent 签名后，结果会显示在这里。" : "可以清除搜索词或切换结果筛选。"),
-                                        icon: "list.bullet.rectangle") {
+                                        icon: "list.bullet.rectangle")
+                    {
                         if notRouted {
                             if appState.hasManagedSSHConfig {
                                 Button("复制 Include") { appState.copyManagedSSHInclude() }
@@ -719,7 +720,7 @@ private struct AuditTagFlowLayout: Layout {
     var spacing: CGFloat = 6
     var lineSpacing: CGFloat = 6
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
         var x: CGFloat = 0
         var y: CGFloat = 0
@@ -740,14 +741,14 @@ private struct AuditTagFlowLayout: Layout {
         return CGSize(width: usedWidth, height: y + rowHeight)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
         var x = bounds.minX
         var y = bounds.minY
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
             let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
+            if x > bounds.minX, x + size.width > bounds.maxX {
                 x = bounds.minX
                 y += rowHeight + lineSpacing
                 rowHeight = 0

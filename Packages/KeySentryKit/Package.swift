@@ -35,7 +35,7 @@ let package = Package(
         ),
         .target(
             name: "KeySentryAudit",
-            dependencies: ["KeySentryCore", "KeySentryAgent"]
+            dependencies: ["KeySentryCore"]
         ),
         .testTarget(
             name: "KeySentryKitTests",

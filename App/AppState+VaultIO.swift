@@ -1,0 +1,98 @@
+import AppKit
+import Foundation
+import KeySentryAgent
+import KeySentryAudit
+import KeySentryCore
+import Observation
+import ServiceManagement
+import SwiftUI
+import UserNotifications
+
+@MainActor
+public extension AppState {
+    // MARK: - Dual-Mode High-Strength Export & Import
+
+    internal func exportSigningAudit(_ entries: [SigningAuditEntry], as format: SigningAuditExport, to url: URL) throws {
+        guard isUnlocked else { throw VaultError.locked }
+        try store.validateExportDestination(url)
+        let data = try format.encode(entries)
+        try store.validateExportDestination(url)
+        try AtomicFileWriter.write(data, to: url, permissions: 0o600)
+    }
+
+    func exportEncryptedVault(to url: URL, password: String) async {
+        clearBanners()
+        guard password.count >= 8 else {
+            errorBanner = "导出密码至少需要 8 位"
+            return
+        }
+        await withBusy {
+            guard await flushPendingAuditNow() else {
+                errorBanner = "签名审计保存失败，暂不能导出保险库。"
+                return
+            }
+            do {
+                try await store.exportEncryptedBundle(to: url, exportPassword: password)
+            } catch {
+                errorBanner = error.localizedDescription
+                return
+            }
+            // The bundle is already written; failing to note that must not read as a failed export.
+            let exportedAt = Date()
+            do {
+                try await updateVault { $0.recordBackup(at: exportedAt) }
+                statusBanner = "已导出高强度全库加密迁移包：\(url.lastPathComponent)"
+            } catch {
+                errorBanner = "备份已导出到 \(url.lastPathComponent)，但未能记录备份时间：\(error.localizedDescription)"
+            }
+            await refreshScan()
+        }
+    }
+
+    func importEncryptedVault(from url: URL, password: String) async throws {
+        clearBanners()
+        try await withBusy {
+            guard await flushPendingAuditNow() else {
+                throw VaultError.ioFailed("签名审计保存失败，暂不能合并备份")
+            }
+            let gen = vaultSessionGeneration
+            let localHosts = try await Self.localHostsForBackup()
+            guard isCurrent(gen) else { throw VaultError.locked }
+            let res = try await store.importEncryptedBundleWithReport(from: url, exportPassword: password, localSSHHosts: localHosts)
+            let latest = try await store.currentPayload()
+            guard isCurrent(gen) else { throw VaultError.locked }
+            payload = latest
+            await syncAgentIdentities()
+            guard isCurrent(gen) else { return }
+            presentBackupResult(res, action: "合并")
+            Task { [weak self] in
+                guard let self, self.isCurrent(gen) else { return }
+                _ = await self.syncManagedConfig(requested: false)
+                guard self.isCurrent(gen) else { return }
+                await self.refreshScan()
+            }
+        }
+    }
+
+    func exportHighStrengthOpenSSHKey(key: ManagedSSHKey, to url: URL, passphrase: String) async {
+        clearBanners()
+        await withBusy {
+            do {
+                try store.validateExportDestination(url)
+                let privateKey = key.privateKeyOpenSSH
+                let encrypted = try await Self.offMainActor {
+                    try OpenSSHKeyCodec.exportHighStrengthOpenSSHPrivateKey(
+                        unencryptedOpenSSHPEM: privateKey,
+                        passphrase: passphrase,
+                        bcryptRounds: 100
+                    )
+                }
+                try store.validateExportDestination(url)
+                try AtomicFileWriter.write(encrypted, to: url, permissions: 0o600)
+                statusBanner = "已导出高强度 OpenSSH 私钥（bcrypt 100 轮 + AES-256-GCM）：\(url.lastPathComponent)"
+            } catch {
+                errorBanner = error.localizedDescription
+            }
+        }
+    }
+}

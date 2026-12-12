@@ -44,9 +44,9 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
         case .ecdsaP256: return "ECDSA P-256"
         case .ecdsaP384: return "ECDSA P-384"
         case .ecdsaP521: return "ECDSA P-521"
-        case .rsa(let bits): return "RSA-\(bits)"
-        case .dsa(let bits): return bits > 0 ? "DSA-\(bits)" : "DSA"
-        case .unknown(let raw): return raw
+        case let .rsa(bits): return "RSA-\(bits)"
+        case let .dsa(bits): return bits > 0 ? "DSA-\(bits)" : "DSA"
+        case let .unknown(raw): return raw
         }
     }
 
@@ -58,7 +58,7 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
         case .ecdsaP521: return "ecdsa-sha2-nistp521"
         case .rsa: return "ssh-rsa"
         case .dsa: return "ssh-dss"
-        case .unknown(let raw): return raw
+        case let .unknown(raw): return raw
         }
     }
 
@@ -66,7 +66,7 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
         switch self {
         case .ed25519, .ecdsaP256, .ecdsaP384, .ecdsaP521:
             return .safe
-        case .rsa(let bits):
+        case let .rsa(bits):
             if bits < 2048 { return .critical }
             if bits < 3072 { return .warning }
             return .safe
@@ -85,15 +85,15 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
             return "NIST P-256 属于 256 位椭圆曲线（经典强度约 128-bit）。可按照组织的算法策略选择使用。"
         case .ecdsaP384, .ecdsaP521:
             return "NIST 高强度椭圆曲线（\(displayName)），是 KeySentry 支持的高强度算法。"
-        case .rsa(let bits) where bits < 2048:
+        case let .rsa(bits) where bits < 2048:
             return "RSA-\(bits) 密钥长度过短，已被现代密码学淘汰，极易被分解破解，建议立即轮换为 ECDSA P-384。"
-        case .rsa(let bits) where bits < 3072:
+        case let .rsa(bits) where bits < 3072:
             return "RSA-\(bits) 处于过渡强度，建议新部署升级至 ECDSA P-384 或 RSA-4096。"
-        case .rsa(let bits):
+        case let .rsa(bits):
             return "RSA-\(bits) 满足当前高强度过渡标准，且兼容性良好。"
         case .dsa:
             return "DSA 已被 OpenSSH 彻底废弃（存在随机数泄露与 1024 位上限风险），必须立即替换为 ECDSA P-384。"
-        case .unknown(let raw):
+        case let .unknown(raw):
             return "未识别的密钥类型（\(raw)），请人工核查。"
         }
     }
@@ -135,7 +135,7 @@ public enum ApprovalPolicy: Codable, Sendable, Equatable, Hashable {
     public var displayName: String {
         switch self {
         case .alwaysAsk: return "每次弹窗确认"
-        case .approveForMinutes(let m): return "批准后免确认 \(m) 分钟"
+        case let .approveForMinutes(m): return "批准后免确认 \(m) 分钟"
         case .autoWhileUnlocked: return "解锁期间自动放行"
         }
     }
@@ -207,7 +207,7 @@ public struct CertificateInfo: Codable, Sendable, Equatable, Hashable {
     }
 
     public func isExpiringSoon(withinDays days: Int = 7, at now: Date = Date()) -> Bool {
-        !isExpired(at: now) && validBefore.timeIntervalSince(now) <= Double(days) * 86_400
+        !isExpired(at: now) && validBefore.timeIntervalSince(now) <= Double(days) * 86400
     }
 }
 
@@ -378,25 +378,25 @@ public enum HostValidationError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidField(let field, let value):
+        case let .invalidField(field, value):
             return "主机字段「\(field)」不合法：\(value.debugDescription)（不能为空，不能含空白、控制字符、引号、#、通配符，不能以 - 开头）"
-        case .duplicateAlias(let alias, let destination):
+        case let .duplicateAlias(alias, destination):
             return "别名「\(alias)」已用于 \(destination)，请换一个别名"
         case .invalidPortText: return "请输入 1–65535 之间的整数端口"
-        case .invalidPort(let port):
+        case let .invalidPort(port):
             return "端口 \(port) 超出范围 1–65535"
-        case .forbiddenOption(let keyword):
+        case let .forbiddenOption(keyword):
             return "附加选项不允许使用 \(keyword)：该指令会在本机执行命令/加载代码或破坏配置结构（跳板机请改用 ProxyJump）"
-        case .userInHostName(let value):
+        case let .userInHostName(value):
             return "主机地址「\(value)」不能包含 @。请只填域名或 IP，用户名请填在「用户名」里"
         }
     }
 }
 
-extension ManagedHost {
-    public static func parsePort(_ text: String) throws -> Int {
+public extension ManagedHost {
+    static func parsePort(_ text: String) throws -> Int {
         guard let port = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { throw HostValidationError.invalidPortText }
-        guard (1...65_535).contains(port) else { throw HostValidationError.invalidPort(port) }
+        guard (1 ... 65535).contains(port) else { throw HostValidationError.invalidPort(port) }
         return port
     }
 
@@ -409,7 +409,7 @@ extension ManagedHost {
     /// (LocalForward, RemoteForward, DynamicForward, Tunnel, ControlMaster/ControlPath/ControlPersist), or
     /// disable host-key verification (UserKnownHostsFile) / run arbitrary RemoteCommand.
     /// ProxyJump stays allowed.
-    static let forbiddenExtraOptionKeywords: Set<String> = [
+    internal static let forbiddenExtraOptionKeywords: Set<String> = [
         "host", "match", "include",
         "proxycommand", "localcommand", "permitlocalcommand", "knownhostscommand",
         "pkcs11provider", "securitykeyprovider", "xauthlocation",
@@ -426,17 +426,18 @@ extension ManagedHost {
 
     /// Validates every field that is rendered into ssh_config or passed to `/usr/bin/ssh` argv.
     /// Throws `HostValidationError` on the first violation.
-    public func validate() throws {
+    func validate() throws {
         for (field, value) in [("别名", alias), ("主机地址", hostName), ("用户名", user)] {
             guard !value.isEmpty,
                   !value.hasPrefix("-"),
-                  value.unicodeScalars.allSatisfy({ !Self.forbiddenTokenCharacters.contains($0) }) else {
+                  value.unicodeScalars.allSatisfy({ !Self.forbiddenTokenCharacters.contains($0) })
+            else {
                 throw HostValidationError.invalidField(field: field, value: value)
             }
         }
         // User names may legitimately contain @ (directory accounts); a host address never does.
         if hostName.contains("@") { throw HostValidationError.userInHostName(hostName) }
-        guard (1...65_535).contains(port) else { throw HostValidationError.invalidPort(port) }
+        guard (1 ... 65535).contains(port) else { throw HostValidationError.invalidPort(port) }
 
         for rawLine in extraOptions.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -455,11 +456,11 @@ extension ManagedHost {
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                 .lowercased()
             // Allow explicitly disabling agent forwarding ("ForwardAgent no"), but reject enabling/redirecting it.
-            if lowerKeyword == "forwardagent" && value != "no" {
+            if lowerKeyword == "forwardagent", value != "no" {
                 throw HostValidationError.forbiddenOption(String(keyword))
             }
             // Reject disabling host-key verification.
-            if lowerKeyword == "stricthostkeychecking" && (value == "no" || value == "off") {
+            if lowerKeyword == "stricthostkeychecking", value == "no" || value == "off" {
                 throw HostValidationError.forbiddenOption("\(keyword) \(value)")
             }
         }
@@ -472,9 +473,9 @@ public enum GitRouteValidationError: Error, LocalizedError, Sendable, Equatable 
 
     public var errorDescription: String? {
         switch self {
-        case .invalidHost(let value):
+        case let .invalidHost(value):
             return "Git 主机「\(value)」不合法（请填写域名或 IP，如 github.com，不能含空白、路径或通配符）"
-        case .invalidPathPrefix(let value):
+        case let .invalidPathPrefix(value):
             return "仓库路径前缀「\(value)」不合法（请填写组织名或 组织/仓库，如 my-org 或 my-org/repo，留空表示该主机默认密钥）"
         }
     }
@@ -516,8 +517,8 @@ public struct GitIdentityRoute: Codable, Sendable, Identifiable, Equatable, Hash
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
-        host = Self.normalizeHost(try c.decode(String.self, forKey: .host))
-        pathPrefix = Self.normalizePathPrefix(try c.decodeIfPresent(String.self, forKey: .pathPrefix) ?? "")
+        host = try Self.normalizeHost(c.decode(String.self, forKey: .host))
+        pathPrefix = try Self.normalizePathPrefix(c.decodeIfPresent(String.self, forKey: .pathPrefix) ?? "")
         keyID = try c.decode(UUID.self, forKey: .keyID)
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
@@ -613,7 +614,7 @@ public struct GitIdentityRoute: Codable, Sendable, Identifiable, Equatable, Hash
         if let slashIdx = trimmed.firstIndex(of: "/") {
             let first = String(trimmed[..<slashIdx])
             let rest = String(trimmed[trimmed.index(after: slashIdx)...])
-            if first.contains(".") && !first.hasPrefix(".") && !first.hasSuffix(".") {
+            if first.contains("."), !first.hasPrefix("."), !first.hasSuffix(".") {
                 return (normalizeHost(first), normalizePathPrefix(rest))
             }
         }
@@ -631,7 +632,7 @@ public struct GitIdentityRoute: Codable, Sendable, Identifiable, Equatable, Hash
     private static func stripUserAndPort(from authority: String) -> String {
         let withoutUser = authority.split(separator: "@", maxSplits: 1).last.map(String.init) ?? authority
         if withoutUser.hasPrefix("["), let close = withoutUser.firstIndex(of: "]") {
-            return String(withoutUser[withoutUser.index(after: withoutUser.startIndex)..<close])
+            return String(withoutUser[withoutUser.index(after: withoutUser.startIndex) ..< close])
         }
         return withoutUser.split(separator: ":", maxSplits: 1).first.map(String.init) ?? withoutUser
     }
@@ -641,7 +642,8 @@ public struct GitIdentityRoute: Codable, Sendable, Identifiable, Equatable, Hash
         let h = normalizedHost
         guard !h.isEmpty,
               !h.hasPrefix("-"),
-              h.unicodeScalars.allSatisfy({ !Self.forbiddenHostChars.contains($0) }) else {
+              h.unicodeScalars.allSatisfy({ !Self.forbiddenHostChars.contains($0) })
+        else {
             throw GitRouteValidationError.invalidHost(host)
         }
         let p = normalizedPathPrefix
@@ -844,7 +846,8 @@ public struct SigningAuditDetail: Sendable, Equatable {
     /// Application name observed from the local bundle, with legacy records falling back to the process chain.
     public var originApp: String? {
         if let sourceApplication = sourceApplication?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !sourceApplication.isEmpty {
+           !sourceApplication.isEmpty
+        {
             return sourceApplication
         }
         guard processChain.count > 1 else { return nil }
@@ -874,7 +877,8 @@ public struct SigningAuditContext: Codable, Sendable, Equatable {
     public var processChain: [String]
 
     public init(isForwarded: Bool, actionKind: SigningAuditActionKind, intentSummary: String, repository: String?,
-                operationDetail: String?, hostKeyFingerprint: String?, processChain: [String]) {
+                operationDetail: String?, hostKeyFingerprint: String?, processChain: [String])
+    {
         self.isForwarded = isForwarded
         self.actionKind = actionKind
         self.intentSummary = intentSummary
@@ -968,7 +972,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         guard purpose == nil || purpose == .sshLogin else { return nil }
         if let raw = targetHost?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty,
-           !raw.contains("<目标主机>") {
+           !raw.contains("<目标主机>")
+        {
             return raw
         }
         for segment in callerChain.components(separatedBy: " · ") {
@@ -976,7 +981,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
             if trimmed.contains("@"),
                !trimmed.contains(" "),
                !trimmed.contains("<目标主机>"),
-               !trimmed.hasPrefix("SHA256:") {
+               !trimmed.hasPrefix("SHA256:")
+            {
                 return trimmed
             }
         }
@@ -1123,7 +1129,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
                 if targetHost == nil { targetHost = segment }
                 continue
             }
-            if context.processChain.isEmpty && segment == callerProcess {
+            if context.processChain.isEmpty, segment == callerProcess {
                 context.processChain = [segment]
                 continue
             }
@@ -1235,7 +1241,7 @@ public struct KeyRotationPlan: Codable, Sendable, Equatable, Identifiable {
         self.oldKeyID = oldKeyID
         self.newKeyID = newKeyID
         self.targets = targets
-        self.accountsReconciled = true
+        accountsReconciled = true
         self.createdAt = createdAt
         self.completedAt = completedAt
     }
@@ -1301,6 +1307,8 @@ public struct VerifiedSSHIdentity: Codable, Sendable, Equatable {
 }
 
 public struct VaultPayload: Codable, Sendable, Equatable {
+    public static let currentVersion = 1
+
     public var version: Int
     public var keys: [ManagedSSHKey]
     public var hosts: [ManagedHost]
@@ -1362,12 +1370,20 @@ public struct VaultPayload: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        let decodedVersion = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        guard (0 ... Self.currentVersion).contains(decodedVersion) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .version,
+                in: c,
+                debugDescription: "不支持的保险库数据版本 \(decodedVersion)"
+            )
+        }
+        version = max(decodedVersion, 1)
         keys = try c.decodeIfPresent([ManagedSSHKey].self, forKey: .keys) ?? []
         hosts = try c.decodeIfPresent([ManagedHost].self, forKey: .hosts) ?? []
         gitRoutes = try c.decodeIfPresent([GitIdentityRoute].self, forKey: .gitRoutes) ?? []
         auditLog = try c.decodeIfPresent([SigningAuditEntry].self, forKey: .auditLog) ?? []
-        verifiedSSHIdentities = Array((try c.decodeIfPresent([VerifiedSSHIdentity].self, forKey: .verifiedSSHIdentities) ?? []).prefix(100))
+        verifiedSSHIdentities = try Array((c.decodeIfPresent([VerifiedSSHIdentity].self, forKey: .verifiedSSHIdentities) ?? []).prefix(100))
         rotationPlans = try c.decodeIfPresent([KeyRotationPlan].self, forKey: .rotationPlans) ?? []
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         lastBackupAt = try c.decodeIfPresent(Date.self, forKey: .lastBackupAt)
@@ -1385,8 +1401,8 @@ public struct AuditHostDraft: Sendable, Identifiable {
     public let keyID: UUID
 }
 
-extension VaultPayload {
-    public func hostDraft(from entry: SigningAuditEntry, defaultUser: String) -> AuditHostDraft? {
+public extension VaultPayload {
+    func hostDraft(from entry: SigningAuditEntry, defaultUser: String) -> AuditHostDraft? {
         guard entry.purpose == .sshLogin, !entry.parsedDetail.isForwarded,
               [.approvedOnce, .approvedCached, .approvedAuto].contains(entry.decision),
               let keyID = entry.keyID, keys.contains(where: { $0.id == keyID }),
@@ -1404,8 +1420,8 @@ extension VaultPayload {
                               port: endpoint.port, keyID: keyID)
     }
 
-    public mutating func rememberVerifiedSSHIdentity(_ identity: VerifiedSSHIdentity) {
-        guard !identity.host.isEmpty, !identity.user.isEmpty, (1...65535).contains(identity.port),
+    mutating func rememberVerifiedSSHIdentity(_ identity: VerifiedSSHIdentity) {
+        guard !identity.host.isEmpty, !identity.user.isEmpty, (1 ... 65535).contains(identity.port),
               identity.hostKeyFingerprint.hasPrefix("SHA256:"),
               keys.contains(where: { $0.id == identity.keyID }) else { return }
         verifiedSSHIdentities.removeAll { $0.matches(host: identity.host, user: identity.user, port: identity.port) }
@@ -1414,13 +1430,13 @@ extension VaultPayload {
         }.prefix(99)
     }
 
-    public func gitRouteConflict(for route: GitIdentityRoute) -> String? {
+    func gitRouteConflict(for route: GitIdentityRoute) -> String? {
         guard let other = gitRoutes.first(where: { $0.id != route.id && $0.routeKey == route.routeKey }) else { return nil }
         let name = keys.first { $0.id == other.keyID }?.name ?? "已移除的密钥"
         return "「\(other.displayPattern)」已绑定「\(name)」。请改用其他路径，或编辑已有规则。"
     }
 
-    public mutating func saveGitRoute(_ route: GitIdentityRoute, editing: Bool) throws {
+    mutating func saveGitRoute(_ route: GitIdentityRoute, editing: Bool) throws {
         try route.validate()
         guard keys.contains(where: { $0.id == route.keyID }) else { throw VaultError.ioFailed("所选密钥已被删除") }
         if let conflict = gitRouteConflict(for: route) { throw VaultError.ioFailed(conflict) }
@@ -1434,7 +1450,7 @@ extension VaultPayload {
     }
 
     /// Reorder only visible rows so a filtered move preserves the positions of hidden hosts.
-    public mutating func moveHost(_ id: UUID, relativeTo anchor: UUID, after: Bool, visibleIDs: Set<UUID>) {
+    mutating func moveHost(_ id: UUID, relativeTo anchor: UUID, after: Bool, visibleIDs: Set<UUID>) {
         guard id != anchor else { return }
         let slots = hosts.indices.filter { visibleIDs.contains(hosts[$0].id) }
         var visible = slots.map { hosts[$0] }
@@ -1446,11 +1462,11 @@ extension VaultPayload {
         for (slot, host) in zip(slots, visible) { hosts[slot] = host }
     }
 
-    public func matchingHosts(for target: ManagedHost) -> [ManagedHost] {
+    func matchingHosts(for target: ManagedHost) -> [ManagedHost] {
         hosts.filter { $0.hostName.caseInsensitiveCompare(target.hostName) == .orderedSame && $0.port == target.port && $0.user == target.user }
     }
 
-    public func takeoverHost(for target: ManagedHost, selectedAlias: String?) throws -> ManagedHost {
+    func takeoverHost(for target: ManagedHost, selectedAlias: String?) throws -> ManagedHost {
         let matches = matchingHosts(for: target)
         if let selectedAlias {
             if let existing = matches.first(where: { $0.alias.caseInsensitiveCompare(selectedAlias) == .orderedSame }) { return existing }
@@ -1465,12 +1481,12 @@ extension VaultPayload {
         return host
     }
 
-    public func aliasConflict(for alias: String, excluding id: UUID?) -> HostValidationError? {
+    func aliasConflict(for alias: String, excluding id: UUID?) -> HostValidationError? {
         guard let other = hosts.first(where: { $0.id != id && $0.alias.caseInsensitiveCompare(alias) == .orderedSame }) else { return nil }
         return .duplicateAlias(alias, "\(other.user)@\(other.hostName):\(other.port)")
     }
 
-    public mutating func saveHost(_ host: ManagedHost, now: Date = Date()) throws {
+    mutating func saveHost(_ host: ManagedHost, now: Date = Date()) throws {
         try host.validate()
         if let error = aliasConflict(for: host.alias, excluding: host.id) { throw error }
         if let index = hosts.firstIndex(where: { $0.id == host.id }) { hosts[index] = host }

@@ -78,10 +78,10 @@ public struct PasswordStrength: Sendable, Equatable {
         var classes = Set<Int>()
         for scalar in password.unicodeScalars {
             switch scalar.value {
-            case 0x61...0x7A: classes.insert(0)
-            case 0x41...0x5A: classes.insert(1)
-            case 0x30...0x39: classes.insert(2)
-            case 0x20...0x7E: classes.insert(3)
+            case 0x61 ... 0x7A: classes.insert(0)
+            case 0x41 ... 0x5A: classes.insert(1)
+            case 0x30 ... 0x39: classes.insert(2)
+            case 0x20 ... 0x7E: classes.insert(3)
             default: classes.insert(4)
             }
         }

@@ -9,7 +9,7 @@ public struct KnownHostEndpoint: Sendable, Equatable {
 
     public init?(host: String, port: Int = 22) {
         let host = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard (1...65535).contains(port), !host.isEmpty, !host.hasPrefix("-") else { return nil }
+        guard (1 ... 65535).contains(port), !host.isEmpty, !host.hasPrefix("-") else { return nil }
         if host.contains(":") {
             var address = in6_addr()
             guard inet_pton(AF_INET6, host, &address) == 1 else { return nil }
@@ -29,7 +29,7 @@ public struct KnownHostEndpoint: Sendable, Equatable {
     public init?(recordHost: String) {
         if recordHost.hasPrefix("[") {
             guard let bracket = recordHost.firstIndex(of: "]") else { return nil }
-            let host = String(recordHost[recordHost.index(after: recordHost.startIndex)..<bracket])
+            let host = String(recordHost[recordHost.index(after: recordHost.startIndex) ..< bracket])
             let suffix = recordHost[recordHost.index(after: bracket)...]
             guard suffix.hasPrefix(":"), let port = Int(suffix.dropFirst()) else { return nil }
             self.init(host: host, port: port)
@@ -96,6 +96,7 @@ public struct KnownHostRecord: Sendable, Equatable, Identifiable {
 }
 
 public struct KnownHostsFile: Sendable {
+    private static let maxFileBytes = 4 * 1024 * 1024
     private let url: URL
     public let records: [KnownHostRecord]
     private let resolvedURL: URL
@@ -110,7 +111,7 @@ public struct KnownHostsFile: Sendable {
         let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
         let file: (data: Data, snapshot: KeyFileSnapshot)
         do {
-            file = try KeyFileSnapshot.read(at: url)
+            file = try KeyFileSnapshot.read(at: url, limit: maxFileBytes)
         } catch let error as POSIXError where error.code == .ENOENT {
             return Self(url: url, records: [], resolvedURL: resolvedURL, source: nil, original: Data())
         }
@@ -128,7 +129,8 @@ public struct KnownHostsFile: Sendable {
     ///   or the file changed since it was loaded; `RemoteSSHError.knownHostsBusy` while another write holds the lock.
     @discardableResult
     public func removeHost(_ endpoint: KnownHostEndpoint, fromRecords recordIDs: Set<KnownHostRecord.ID>,
-                           backupTo directory: URL = Self.backupDirectory) throws -> URL {
+                           backupTo directory: URL = Self.backupDirectory) throws -> URL
+    {
         let targets = records.filter { recordIDs.contains($0.id) && $0.kind == .hostKey && $0.namesExactly(endpoint) }
         guard let source, !recordIDs.isEmpty, targets.count == recordIDs.count else {
             throw RemoteSSHError.knownHostsChanged
@@ -144,7 +146,7 @@ public struct KnownHostsFile: Sendable {
             let line = String(decoding: bytes, as: UTF8.self)
             guard let start = line.firstIndex(where: { !$0.isWhitespace }),
                   let end = line[start...].firstIndex(where: \.isWhitespace) else { throw RemoteSSHError.knownHostsChanged }
-            let kept = line[start..<end].split(separator: ",")
+            let kept = line[start ..< end].split(separator: ",")
                 .filter { !KnownHostRecord.pattern(String($0), namesExactly: endpoint) }
             if !kept.isEmpty {
                 updated.append(Data((String(line[..<start]) + kept.joined(separator: ",") + line[end...]).utf8))
@@ -164,7 +166,8 @@ public struct KnownHostsFile: Sendable {
 
         func verifySource() throws {
             guard url.resolvingSymlinksInPath().standardizedFileURL == resolvedURL,
-                  (try? KeyFileSnapshot.read(at: url).snapshot) == source else {
+                  (try? KeyFileSnapshot.read(at: url, limit: Self.maxFileBytes).snapshot) == source
+            else {
                 throw RemoteSSHError.knownHostsChanged
             }
         }
@@ -172,13 +175,10 @@ public struct KnownHostsFile: Sendable {
 
         let name = "known_hosts-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString).bak"
         let backup = directory.appendingPathComponent(name)
-        guard FileManager.default.createFile(atPath: backup.path, contents: original,
-                                             attributes: [.posixPermissions: 0o600]) else {
-            throw VaultError.ioFailed("无法备份 known_hosts，原文件已保留。")
-        }
+        try AtomicFileWriter.write(original, to: backup, permissions: 0o600)
 
         try verifySource()
-        try Data(updated.joined(separator: [0x0A])).write(to: resolvedURL, options: .atomic)
+        try AtomicFileWriter.write(Data(updated.joined(separator: [0x0A])), to: resolvedURL, permissions: 0o600)
         return backup
     }
 

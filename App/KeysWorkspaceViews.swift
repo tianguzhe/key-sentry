@@ -15,8 +15,8 @@ struct KeysWorkspaceView: View {
     @FocusState private var gridFocused: Bool
     @State private var gridColumns = 1
 
-    private static let cardMinWidth: CGFloat = 214
-    private static let cardSpacing: CGFloat = 14
+    private nonisolated static let cardMinWidth: CGFloat = 214
+    private nonisolated static let cardSpacing: CGFloat = 14
 
     private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -66,7 +66,8 @@ struct KeysWorkspaceView: View {
             if appState.payload.keys.isEmpty {
                 WorkspaceEmptyState(title: "钥匙柜还是空的",
                                     detail: "可以生成新的 SSH 密钥，也可以把本机 ~/.ssh 里的私钥迁进来。",
-                                    icon: "key") {
+                                    icon: "key")
+                {
                     Button {
                         appState.selectedSection = .migration
                     } label: {
@@ -122,7 +123,8 @@ struct KeysWorkspaceView: View {
                         .padding(.top, 60)
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.cardMinWidth), spacing: Self.cardSpacing)],
-                              spacing: Self.cardSpacing) {
+                              spacing: Self.cardSpacing)
+                    {
                         ForEach(filteredKeys) { key in
                             let selected = appState.selectedKeyID == key.id
                             Button {
@@ -529,7 +531,7 @@ struct KeyDetailInspector: View {
                                 Text(cert.keyID.isEmpty ? cert.certType : cert.keyID)
                                     .font(.ksLabel)
                                 Spacer()
-                                TimelineView(.explicit([Date(), cert.validAfter, cert.validBefore.addingTimeInterval(-7 * 86_400), cert.validBefore].sorted())) { context in
+                                TimelineView(.explicit([Date(), cert.validAfter, cert.validBefore.addingTimeInterval(-7 * 86400), cert.validBefore].sorted())) { context in
                                     let state = cert.validity(at: context.date)
                                     WorkspacePill(title: state.rawValue, color: state == .valid ? .ksSuccess : (state == .expired ? .ksDanger : .ksWarning))
                                 }
@@ -593,7 +595,7 @@ struct KeyDetailInspector: View {
             get: {
                 switch key.approvalPolicy {
                 case .alwaysAsk: return 0
-                case .approveForMinutes(let m) where m <= 10: return 1
+                case let .approveForMinutes(m) where m <= 10: return 1
                 case .approveForMinutes: return 2
                 case .autoWhileUnlocked: return 3
                 }
@@ -681,7 +683,6 @@ private struct CopyableKeyField: View {
         .help("复制\(title)")
         .fixedSize()
     }
-
 }
 
 struct EditKeyMetadataSheet: View {
@@ -849,7 +850,7 @@ struct ImportKeySheet: View {
 
     private var sourceDescription: String {
         switch source {
-        case .file(let url): url.path
+        case let .file(url): url.path
         case .pasted: "已从剪贴板读取私钥文本"
         case nil: "未选择私钥 · 可将私钥文件拖到此处"
         }
@@ -934,7 +935,8 @@ struct ImportKeySheet: View {
     private func pasteFromClipboard() {
         let pasteboard = NSPasteboard.general
         guard let text = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              text.hasPrefix("-----BEGIN") || text.hasPrefix("PuTTY-User-Key-File") else {
+              text.hasPrefix("-----BEGIN") || text.hasPrefix("PuTTY-User-Key-File")
+        else {
             // The codec explains wrong PEM types (public key, certificate, .ppk); this only catches non-key text.
             localError = "剪贴板中没有私钥文本，私钥应以「-----BEGIN … PRIVATE KEY-----」开头。"
             return
@@ -954,11 +956,11 @@ struct ImportKeySheet: View {
                 let existingIDs = Set(appState.payload.keys.map(\.id))
                 let imported: ManagedSSHKey
                 switch source {
-                case .file(let url):
+                case let .file(url):
                     imported = try await appState.importPrivateKeyFile(
                         url: url, passphrase: pass, name: name, category: category, policy: policy
                     ).key
-                case .pasted(let text, let changeCount):
+                case let .pasted(text, changeCount):
                     imported = try await appState.importPrivateKeyText(
                         text, passphrase: pass, name: name, category: category, policy: policy
                     )
@@ -1101,8 +1103,8 @@ struct DeployKeySheet: View {
         Result {
             let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
             let login = user.trimmingCharacters(in: .whitespacesAndNewlines)
-            let target = ManagedHost(alias: alias.isEmpty ? address : alias, hostName: address,
-                                     user: login.isEmpty ? "root" : login, port: try ManagedHost.parsePort(port))
+            let target = try ManagedHost(alias: alias.isEmpty ? address : alias, hostName: address,
+                                         user: login.isEmpty ? "root" : login, port: ManagedHost.parsePort(port))
             try target.validate()
             if !alias.isEmpty, let conflict = appState.payload.aliasConflict(for: alias, excluding: nil) { throw conflict }
             return target
@@ -1155,7 +1157,7 @@ struct DeployKeySheet: View {
                         }.controlSize(.small)
                     }
                 }
-            } else if case .failure(let error) = destination, !host.isEmpty || port != "22" {
+            } else if case let .failure(error) = destination, !host.isEmpty || port != "22" {
                 Text(error.localizedDescription).font(.ksDetail).foregroundStyle(Color.ksDanger)
             }
 

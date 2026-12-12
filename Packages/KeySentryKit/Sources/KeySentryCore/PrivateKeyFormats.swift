@@ -25,7 +25,7 @@ extension OpenSSHKeyCodec {
         pub.writeString(keyType)
         publicFields(&pub)
 
-        let checkInt = UInt32.random(in: 1...UInt32.max)
+        let checkInt = UInt32.random(in: 1 ... UInt32.max)
         var priv = SSHWireWriter()
         priv.writeUInt32(checkInt)
         priv.writeUInt32(checkInt)
@@ -165,7 +165,7 @@ enum ECCurve {
     /// ECParameters ::= CHOICE { namedCurve OID, specifiedCurve SEQUENCE { version, fieldID { prime-field OID, p }, … } }
     static func from(parameters r: inout DERReader) throws -> ECCurve {
         if r.peekTag == DERReader.Tag.oid {
-            if let curve = from(oid: try r.readOID()) { return curve }
+            if let curve = try from(oid: r.readOID()) { return curve }
         } else if r.peekTag == DERReader.Tag.sequence {
             var specified = try r.readSequence()
             _ = try specified.readInteger() // version
@@ -222,7 +222,7 @@ enum OpenSSHCipher {
 
     /// Upper bound for bcrypt rounds read from a key file; a crafted file with a huge count would otherwise hang
     /// the app (each round costs roughly 5–10 ms; OpenSSH defaults to 16, careful users pick 100–500).
-    static let maxImportRounds: UInt32 = 2_048
+    static let maxImportRounds: UInt32 = 2048
 
     static func spec(_ name: String) throws -> Spec {
         let aes = CCAlgorithm(kCCAlgorithmAES)
@@ -279,7 +279,7 @@ enum OpenSSHCipher {
             guard let tag else { throw SSHKeyCodecError.corruptedKey("缺少 GCM 认证标签") }
             do {
                 let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: input, tag: tag)
-                return (try AES.GCM.open(box, using: symmetric), nil)
+                return try (AES.GCM.open(box, using: symmetric), nil)
             } catch {
                 throw SSHKeyCodecError.wrongPassphrase
             }
@@ -330,7 +330,7 @@ extension OpenSSHKeyCodec {
         guard try r.readUInt32() == 1 else { throw SSHKeyCodecError.corruptedKey("仅支持单密钥文件") }
         let publicKeyBlob = try r.readData()
         // The private section's length prefix covers only the ciphertext; an AEAD tag follows it.
-        let encryptedLength = Int(try r.readUInt32())
+        let encryptedLength = try Int(r.readUInt32())
 
         guard kdfName == "bcrypt" else { throw SSHKeyCodecError.unsupportedKeyType("密钥派生函数 \(kdfName)") }
         let spec = try OpenSSHCipher.spec(cipherName)
@@ -352,7 +352,7 @@ extension OpenSSHKeyCodec {
         let plain = try OpenSSHCipher.crypt(
             spec,
             encrypt: false,
-            key: Array(derived[0..<spec.keyLength]),
+            key: Array(derived[0 ..< spec.keyLength]),
             iv: Array(derived[spec.keyLength...]),
             input: ciphertext,
             tag: tag
@@ -377,7 +377,8 @@ extension OpenSSHKeyCodec {
         var r = SSHWireReader(raw)
         guard try r.readBytes(15) == Data("openssh-key-v1\0".utf8),
               try r.readString() == "none",
-              try r.readString() == "none" else {
+              try r.readString() == "none"
+        else {
             throw SSHKeyCodecError.exportFailed("源私钥不是未加密的 OpenSSH 格式")
         }
         _ = try r.readData() // kdfoptions
@@ -398,7 +399,7 @@ extension OpenSSHKeyCodec {
         let sealed = try OpenSSHCipher.crypt(
             spec,
             encrypt: true,
-            key: Array(derived[0..<spec.keyLength]),
+            key: Array(derived[0 ..< spec.keyLength]),
             iv: Array(derived[spec.keyLength...]),
             input: padded.data
         )
@@ -442,7 +443,7 @@ extension OpenSSHKeyCodec {
 
         case .pkcs8Encrypted:
             guard let passphrase else { throw SSHKeyCodecError.passphraseRequired }
-            return try materialFromPKCS8(try decryptPKCS8(body, passphrase: passphrase), wrongPassphraseOnParseError: true)
+            return try materialFromPKCS8(decryptPKCS8(body, passphrase: passphrase), wrongPassphraseOnParseError: true)
 
         case .pkcs8:
             return try materialFromPKCS8(body, wrongPassphraseOnParseError: false)
@@ -456,8 +457,8 @@ extension OpenSSHKeyCodec {
                 der = try decryptTraditionalPEM(body, dekInfo: dekInfo, passphrase: passphrase)
             }
             do {
-                return block.kind == .pkcs1RSA
-                    ? rsaMaterial(try RSAPrivateComponents(pkcs1DER: der), comment: "")
+                return try block.kind == .pkcs1RSA
+                    ? rsaMaterial(RSAPrivateComponents(pkcs1DER: der), comment: "")
                     : try materialFromSEC1(der, curveHint: nil)
             } catch {
                 // CBC with PKCS#7 padding passes ~1/256 wrong passphrases; the DER then fails to parse.
@@ -471,12 +472,13 @@ extension OpenSSHKeyCodec {
 
     private static func pemHeadersAndBody(_ text: String, label: String) throws -> (headers: [String: String], body: Data) {
         guard let start = text.range(of: "-----BEGIN \(label)-----"),
-              let end = text.range(of: "-----END \(label)-----", range: start.upperBound..<text.endIndex) else {
+              let end = text.range(of: "-----END \(label)-----", range: start.upperBound ..< text.endIndex)
+        else {
             throw SSHKeyCodecError.invalidPEM
         }
         var headers: [String: String] = [:]
         var base64 = ""
-        for line in text[start.upperBound..<end.lowerBound].components(separatedBy: .newlines) {
+        for line in text[start.upperBound ..< end.lowerBound].components(separatedBy: .newlines) {
             if let colon = line.firstIndex(of: ":") {
                 headers[String(line[..<colon]).trimmingCharacters(in: .whitespaces)] =
                     String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
@@ -542,7 +544,7 @@ extension OpenSSHKeyCodec {
                 }
             }
         }
-        guard (1...10_000_000).contains(iterations) else { throw SSHKeyCodecError.corruptedKey("PBKDF2 迭代次数无效") }
+        guard (1 ... 10_000_000).contains(iterations) else { throw SSHKeyCodecError.corruptedKey("PBKDF2 迭代次数无效") }
 
         var encAlg = try params.readSequence()
         let (algorithm, keyLength, blockSize): (CCAlgorithm, Int, Int)
@@ -593,13 +595,13 @@ extension OpenSSHKeyCodec {
             let privateKey = try info.readOctetString()
             switch algorithm {
             case OID.rsaEncryption:
-                return rsaMaterial(try RSAPrivateComponents(pkcs1DER: privateKey), comment: "")
+                return try rsaMaterial(RSAPrivateComponents(pkcs1DER: privateKey), comment: "")
             case OID.ecPublicKey:
                 let curve = try ECCurve.from(parameters: &algId)
                 return try materialFromSEC1(privateKey, curveHint: curve)
             case OID.ed25519:
                 // CurvePrivateKey ::= OCTET STRING (the 32-byte seed), wrapped in the PrivateKeyInfo OCTET STRING.
-                return try ed25519Material(seed: try DERReader.octetString(privateKey), comment: "")
+                return try ed25519Material(seed: DERReader.octetString(privateKey), comment: "")
             default:
                 throw SSHKeyCodecError.unsupportedKeyType("PKCS#8 算法 OID \(algorithm.map { String(format: "%02x", $0) }.joined())")
             }
@@ -653,11 +655,12 @@ extension OpenSSHKeyCodec {
         ]
         var error: Unmanaged<CFError>?
         guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error),
-              let der = SecKeyCopyExternalRepresentation(key, &error) as Data? else {
+              let der = SecKeyCopyExternalRepresentation(key, &error) as Data?
+        else {
             let msg = error?.takeRetainedValue().localizedDescription ?? "未知错误"
             throw SSHKeyCodecError.corruptedKey("RSA 密钥生成失败：\(msg)")
         }
-        return rsaMaterial(try RSAPrivateComponents(pkcs1DER: der), comment: comment)
+        return try rsaMaterial(RSAPrivateComponents(pkcs1DER: der), comment: comment)
     }
 }
 
@@ -692,7 +695,7 @@ struct DERReader {
     var isAtEnd: Bool { index >= bytes.count }
     var peekTag: UInt8? { isAtEnd ? nil : bytes[index] }
 
-    mutating func readSequence() throws -> DERReader { DERReader(try read(tag: Tag.sequence)) }
+    mutating func readSequence() throws -> DERReader { try DERReader(read(tag: Tag.sequence)) }
     mutating func readOctetString() throws -> Data { try read(tag: Tag.octetString) }
     mutating func readOID() throws -> Data { try read(tag: Tag.oid) }
 
@@ -702,7 +705,8 @@ struct DERReader {
         guard raw.first == 0 else { throw SSHKeyCodecError.corruptedKey("DER BIT STRING 格式不支持") }
         return Data(raw.dropFirst())
     }
-    mutating func readExplicit(tag: UInt8) throws -> DERReader { DERReader(try read(tag: tag)) }
+
+    mutating func readExplicit(tag: UInt8) throws -> DERReader { try DERReader(read(tag: tag)) }
 
     /// Returns the positive magnitude without the DER sign-padding zero.
     mutating func readInteger() throws -> Data {
@@ -728,12 +732,12 @@ struct DERReader {
         if length & 0x80 != 0 {
             let count = length & 0x7F
             guard count >= 1, count <= 4, index + count <= bytes.count else { throw SSHKeyCodecError.corruptedKey("DER 长度无效") }
-            length = bytes[index..<(index + count)].reduce(0) { $0 << 8 | Int($1) }
+            length = bytes[index ..< (index + count)].reduce(0) { $0 << 8 | Int($1) }
             index += count
         }
         guard length >= 0, index + length <= bytes.count else { throw SSHKeyCodecError.corruptedKey("DER 数据截断") }
         defer { index += length }
-        return Data(bytes[index..<(index + length)])
+        return Data(bytes[index ..< (index + length)])
     }
 }
 
@@ -779,7 +783,7 @@ private extension Data {
         var idx = hexString.startIndex
         while idx < hexString.endIndex {
             let next = hexString.index(idx, offsetBy: 2)
-            guard let byte = UInt8(hexString[idx..<next], radix: 16) else { return nil }
+            guard let byte = UInt8(hexString[idx ..< next], radix: 16) else { return nil }
             out.append(byte)
             idx = next
         }

@@ -24,6 +24,7 @@ struct MigrationWizardView: View {
         let entries: [ParsedSSHHostEntry]
         let keys: [DiscoveredLocalKey]
     }
+
     @State private var hostPreview: HostPreview?
     @State private var loadingHosts = false
     @State private var previewError: String?
@@ -535,7 +536,7 @@ struct RiskAuditView: View {
         case .migrateToVault:
             Button("去迁移托管") { appState.performWorkspaceTask { await appState.remediate(finding) } }
                 .buttonStyle(WorkspaceButtonStyle())
-        case .shredPlaintextFile(let item):
+        case let .shredPlaintextFile(item):
             if appState.canShredMigratedFile(item) {
                 Button("销毁磁盘明文", role: .destructive) { findingPendingShred = finding }
                     .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
@@ -654,9 +655,9 @@ struct BackupAndExportView: View {
         let missing = appState.payload.keysMissingFromBackup
         if let last = appState.payload.lastBackupAt {
             Label(missing.isEmpty
-                  ? "上次导出：\(WorkspaceFormat.relative(last))，全部密钥都已包含在备份中。"
-                  : "上次导出：\(WorkspaceFormat.relative(last))。之后新增的 \(missing.count) 把密钥尚未备份：\(missing.map(\.name).joined(separator: "、"))",
-                  systemImage: missing.isEmpty ? "checkmark.circle" : "exclamationmark.circle")
+                ? "上次导出：\(WorkspaceFormat.relative(last))，全部密钥都已包含在备份中。"
+                : "上次导出：\(WorkspaceFormat.relative(last))。之后新增的 \(missing.count) 把密钥尚未备份：\(missing.map(\.name).joined(separator: "、"))",
+                systemImage: missing.isEmpty ? "checkmark.circle" : "exclamationmark.circle")
                 .font(.ksDetail)
                 .foregroundStyle(missing.isEmpty ? Color.ksSuccess : Color.ksWarning)
         } else if !appState.payload.keys.isEmpty {
@@ -739,7 +740,7 @@ struct BackupAndExportView: View {
             }
             .buttonStyle(WorkspaceButtonStyle(kind: .primary))
             .disabled(currentMasterPassword.isEmpty || newMasterPassword.count < 8
-                      || newMasterPassword != confirmNewMasterPassword || appState.isBusy)
+                || newMasterPassword != confirmNewMasterPassword || appState.isBusy)
         }
     }
 

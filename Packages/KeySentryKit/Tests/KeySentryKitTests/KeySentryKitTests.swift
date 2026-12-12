@@ -262,8 +262,8 @@ final class KeySentryKitTests: XCTestCase {
         try Data((managed.publicKeyLine + "\n").utf8).write(to: pub)
         try Data("fixture".utf8).write(to: document)
         let signed = try ProcessRunner.run("/usr/bin/ssh-keygen",
-            arguments: ["-Y", "sign", "-f", pub.path, "-n", "git", document.path],
-            environment: env, timeout: 10)
+                                           arguments: ["-Y", "sign", "-f", pub.path, "-n", "git", document.path],
+                                           environment: env, timeout: 10)
         XCTAssertEqual(signed.exitCode, 0, signed.stderr)
         XCTAssertEqual(signingPrompts.last?.caller.signingPurpose, .gitSignature)
         XCTAssertNotNil(signingPrompts.last?.caller.verifiedIdentity)
@@ -515,8 +515,8 @@ final class KeySentryKitTests: XCTestCase {
 
         var idleClients: [Int32] = []
         defer { idleClients.forEach { close($0) } }
-        for _ in 0..<(ProcessInfo.processInfo.activeProcessorCount * 2 + 4) {
-            idleClients.append(try Self.connectUnixSocket(sockURL.path))
+        for _ in 0 ..< (ProcessInfo.processInfo.activeProcessorCount * 2 + 4) {
+            try idleClients.append(Self.connectUnixSocket(sockURL.path))
         }
         Thread.sleep(forTimeInterval: 0.3) // let the server accept all idle clients first
 
@@ -542,7 +542,7 @@ final class KeySentryKitTests: XCTestCase {
             ManagedHost(alias: "x", hostName: "h\nHost *"),
             ManagedHost(alias: "x", hostName: "h", user: "-oProxyCommand=sh"),
             ManagedHost(alias: "-x", hostName: "h"),
-            ManagedHost(alias: "x", hostName: "h", port: 70_000),
+            ManagedHost(alias: "x", hostName: "h", port: 70000),
             ManagedHost(alias: "x", hostName: "h", extraOptions: "ProxyCommand nc %h %p"),
             ManagedHost(alias: "x", hostName: "h", extraOptions: "  localcommand=open -a Calculator"),
             ManagedHost(alias: "x", hostName: "h", extraOptions: "PKCS11Provider /tmp/evil.dylib"),
@@ -633,6 +633,15 @@ final class KeySentryKitTests: XCTestCase {
             XCTAssertEqual(error as? ProcessRunnerError, .timedOut(seconds: 0.5))
         }
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+
+        XCTAssertThrowsError(try ProcessRunner.run(
+            "/bin/sh",
+            arguments: ["-c", "head -c 4096 /dev/zero"],
+            timeout: 10,
+            maxOutputBytes: 1024
+        )) { error in
+            XCTAssertEqual(error as? ProcessRunnerError, .outputLimitExceeded(bytes: 1024))
+        }
     }
 
     /// Passphrases must never appear in any process's argv or environment (both readable by same-user processes).
@@ -689,7 +698,7 @@ final class KeySentryKitTests: XCTestCase {
         await store.lock()
 
         let kdfStart = Date()
-        _ = try VaultCrypto.deriveKey(password: "x", salt: try VaultCrypto.randomBytes(16), params: .standard)
+        _ = try VaultCrypto.deriveKey(password: "x", salt: VaultCrypto.randomBytes(16), params: .standard)
         let oneDerivation = Date().timeIntervalSince(kdfStart)
 
         let unlockStart = Date()
@@ -738,7 +747,8 @@ final class KeySentryKitTests: XCTestCase {
         let pass = "Fixture#Pass-\(UUID().uuidString.prefix(6))"
         var cases: [(label: String, args: [String], encrypted: Bool)] = []
         for cipher in ["aes128-ctr", "aes192-ctr", "aes256-ctr", "aes128-cbc", "aes192-cbc", "aes256-cbc",
-                       "3des-cbc", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com"] {
+                       "3des-cbc", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com"]
+        {
             cases.append(("ed25519 \(cipher)", ["-t", "ed25519", "-Z", cipher, "-N", pass], true))
         }
         cases += [
@@ -778,7 +788,7 @@ final class KeySentryKitTests: XCTestCase {
         let chachaURL = dir.appendingPathComponent("chacha")
         _ = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-t", "ed25519", "-Z", "chacha20-poly1305@openssh.com", "-N", pass, "-f", chachaURL.path], timeout: 30)
         XCTAssertThrowsError(try OpenSSHKeyCodec.importPrivateKey(Data(contentsOf: chachaURL), passphrase: pass)) { error in
-            guard case SSHKeyCodecError.unsupportedKeyType(let msg)? = error as? SSHKeyCodecError else { return XCTFail("\(error)") }
+            guard case let SSHKeyCodecError.unsupportedKeyType(msg)? = error as? SSHKeyCodecError else { return XCTFail("\(error)") }
             XCTAssertTrue(msg.contains("aes256-ctr"), msg)
         }
     }
@@ -821,7 +831,7 @@ final class KeySentryKitTests: XCTestCase {
                 let spki = try ProcessRunner.run("/bin/sh", arguments: ["-c", "openssl pkey -in '\(ed.path)' -pubout -outform DER | base64"], timeout: 30)
                 var w = SSHWireWriter()
                 w.writeString("ssh-ed25519")
-                w.writeData(Data(base64Encoded: spki.stdout.trimmingCharacters(in: .whitespacesAndNewlines))!.suffix(32))
+                try w.writeData(XCTUnwrap(Data(base64Encoded: spki.stdout.trimmingCharacters(in: .whitespacesAndNewlines))?.suffix(32)))
                 expectedBlob = w.data
             } else {
                 let expected = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-y", "-f", f.source.path], timeout: 30)
@@ -844,10 +854,10 @@ final class KeySentryKitTests: XCTestCase {
     func testNativeExportAndRSAGenerationInteroperateWithSSHKeygen() throws {
         let dir = try makeTempDir("native-export")
         let pass = "Export#Native99"
-        for material in [
-            try OpenSSHKeyCodec.generateEd25519(comment: "x-ed"),
-            try OpenSSHKeyCodec.generateECDSAP256(comment: "x-ec"),
-            try OpenSSHKeyCodec.generateRSA(bits: 2048, comment: "x-rsa"),
+        for material in try [
+            OpenSSHKeyCodec.generateEd25519(comment: "x-ed"),
+            OpenSSHKeyCodec.generateECDSAP256(comment: "x-ec"),
+            OpenSSHKeyCodec.generateRSA(bits: 2048, comment: "x-rsa"),
         ] {
             let exported = try OpenSSHKeyCodec.exportHighStrengthOpenSSHPrivateKey(unencryptedOpenSSHPEM: material.normalizedOpenSSHPEM, passphrase: pass)
             let url = dir.appendingPathComponent(material.comment)
@@ -899,7 +909,7 @@ final class KeySentryKitTests: XCTestCase {
         // /var is a symlink to /private/var; the directory listing returns the resolved form.
         let resolvedECPath = ecURL.resolvingSymlinksInPath().path
         XCTAssertTrue(report.findings.contains {
-            if case .shredPlaintextFile(let item) = $0.action { return item.fileURL.resolvingSymlinksInPath().path == resolvedECPath }
+            if case let .shredPlaintextFile(item) = $0.action { return item.fileURL.resolvingSymlinksInPath().path == resolvedECPath }
             return false
         })
 
@@ -949,7 +959,7 @@ final class KeySentryKitTests: XCTestCase {
             ManagedHost(alias: "two", hostName: "shared.example", user: "two"),
         ]
         try SSHConfigManager.syncManagedConfig(keys: [key], hosts: [managed] + shared, sshDirectory: sshDir,
-                                              pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: socket)
+                                               pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: socket)
         let original = try Data(contentsOf: main)
         try (Data((SSHConfigManager.managedIncludeDirective(sshDirectory: sshDir) + "\n").utf8) + original).write(to: main)
         func effectiveOptions(for host: String) throws -> String {
@@ -1006,7 +1016,7 @@ final class KeySentryKitTests: XCTestCase {
         let attributes = try FileManager.default.attributesOfItem(atPath: realFile.path)
         XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
         // The write lock belongs to KeySentry's backup directory; nothing extra may appear next to known_hosts.
-        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)), ["known_hosts", "trust.txt"])
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: dir.path)), ["known_hosts", "trust.txt"])
 
         let remaining = RemoteSSHTools.discoverKnownHostTargets(sshDirectory: dir, includeConfigOnlyTargets: false)
         XCTAssertEqual(Set(remaining.map(\.address)), ["repo.example", "keep.example", "[repo.example]:443"])
@@ -1060,12 +1070,12 @@ final class KeySentryKitTests: XCTestCase {
             XCTAssertEqual(result.exitCode, 0, result.stderr)
             return Data(result.stdout.utf8)
         }
-        let cases: [(String, Data, String)] = [
-            ("public key", try Data(contentsOf: URL(fileURLWithPath: key.path + ".pub")), "公钥"),
-            ("authorized_keys line", Data("command=\"true\" \(try String(contentsOfFile: key.path + ".pub", encoding: .utf8))".utf8), "公钥"),
-            ("RFC 4716 public key", try exported("RFC4716", from: key), "公钥"),
-            ("PEM public key", try exported("PKCS8", from: ecdsa), "公钥"),
-            ("certificate", try Data(contentsOf: URL(fileURLWithPath: key.path + "-cert.pub")), "-cert.pub"),
+        let cases: [(String, Data, String)] = try [
+            ("public key", Data(contentsOf: URL(fileURLWithPath: key.path + ".pub")), "公钥"),
+            ("authorized_keys line", Data("command=\"true\" \(String(contentsOfFile: key.path + ".pub", encoding: .utf8))".utf8), "公钥"),
+            ("RFC 4716 public key", exported("RFC4716", from: key), "公钥"),
+            ("PEM public key", exported("PKCS8", from: ecdsa), "公钥"),
+            ("certificate", Data(contentsOf: URL(fileURLWithPath: key.path + "-cert.pub")), "-cert.pub"),
             ("PuTTY key", Data("PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\n".utf8), "PuTTYgen"),
             ("binary file", Data([0x30, 0x82, 0xFF, 0xFE, 0x00, 0x01]), "PEM"),
         ]
@@ -1284,10 +1294,10 @@ final class KeySentryKitTests: XCTestCase {
 
     func testInMemorySignaturesVerifyForEveryAlgorithm() throws {
         let message = Data("session-identifier".utf8)
-        let materials = [
-            try OpenSSHKeyCodec.generateEd25519(comment: "ed"),
-            try OpenSSHKeyCodec.generateECDSAP256(comment: "ec"),
-            try OpenSSHKeyCodec.generateRSA(bits: 2048, comment: "rsa"),
+        let materials = try [
+            OpenSSHKeyCodec.generateEd25519(comment: "ed"),
+            OpenSSHKeyCodec.generateECDSAP256(comment: "ec"),
+            OpenSSHKeyCodec.generateRSA(bits: 2048, comment: "rsa"),
         ]
         for material in materials {
             // RSA: 0x04 = rsa-sha2-512; ignored for other algorithms.
@@ -1415,7 +1425,7 @@ final class KeySentryKitTests: XCTestCase {
         let auth = Self.userAuthPayload(key.publicKeyBlob)
         var caller = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "git@host.example"], parentChain: ["ssh"])
         caller.verifiedIdentity = SigningCallerIdentity(identifier: "fixture.ssh", teamIdentifier: nil, codeHash: Data([1]))
-        for _ in 0..<2 {
+        for _ in 0 ..< 2 {
             let signed = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: caller)
             XCTAssertNotNil(signed)
         }
@@ -1549,7 +1559,7 @@ final class KeySentryKitTests: XCTestCase {
         let entry = SigningAuditEntry(keyID: key.id, keyName: " =name", keyFingerprint: "fp", callerProcess: "ssh",
                                       callerPath: "ssh \"host\"", callerChain: "ssh ← shell", callerPID: 1,
                                       decision: .approvedOnce, purpose: .gitSignature)
-        let csv = String(decoding: try SigningAuditExport.csv.encode([entry]), as: UTF8.self)
+        let csv = try String(decoding: SigningAuditExport.csv.encode([entry]), as: UTF8.self)
         XCTAssertTrue(csv.contains("\"' =name\""))
         XCTAssertTrue(csv.contains("\"ssh \"\"host\"\"\""))
         let decoder = JSONDecoder()
@@ -1743,14 +1753,14 @@ final class KeySentryKitTests: XCTestCase {
         let hostKeyURL = dir.appendingPathComponent("hostkey")
         _ = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-t", "ed25519", "-N", "", "-f", hostKeyURL.path], timeout: 30)
         let hostPub = try String(contentsOf: URL(fileURLWithPath: hostKeyURL.path + ".pub"), encoding: .utf8)
-        let hostFingerprint = SSHFingerprint.sha256(of: try OpenSSHKeyCodec.parsePublicKeyLine(hostPub).blob)
+        let hostFingerprint = try SSHFingerprint.sha256(of: OpenSSHKeyCodec.parsePublicKeyLine(hostPub).blob)
 
         let userKey = try OpenSSHKeyCodec.generateEd25519(comment: "e2e")
         let userPubURL = dir.appendingPathComponent("user.pub")
         try Data((userKey.publicKeyLine + "\n").utf8).write(to: userPubURL)
         try Data((userKey.publicKeyLine + "\n").utf8).write(to: dir.appendingPathComponent("authorized_keys"))
 
-        let port = Int.random(in: 30_000...60_000)
+        let port = Int.random(in: 30000 ... 60000)
         let config = """
         Port \(port)
         ListenAddress 127.0.0.1
@@ -1769,7 +1779,8 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(sshd.exitCode, 0, sshd.stderr)
         defer {
             if let pid = try? String(contentsOf: dir.appendingPathComponent("sshd.pid"), encoding: .utf8),
-               let p = Int32(pid.trimmingCharacters(in: .whitespacesAndNewlines)) {
+               let p = Int32(pid.trimmingCharacters(in: .whitespacesAndNewlines))
+            {
                 kill(p, SIGTERM)
             }
         }
@@ -1980,9 +1991,9 @@ final class KeySentryKitTests: XCTestCase {
         let sid = try VaultCrypto.randomBytes(32)
         var binds: [Data] = []
         if let hop {
-            binds.append(try bindMessage(host: hop, sessionID: try VaultCrypto.randomBytes(32), forwarding: true))
+            try binds.append(bindMessage(host: hop, sessionID: VaultCrypto.randomBytes(32), forwarding: true))
         }
-        binds.append(try bindMessage(host: host, sessionID: sid, forwarding: bindAsForwarding, corrupt: corruptBind))
+        try binds.append(bindMessage(host: host, sessionID: sid, forwarding: bindAsForwarding, corrupt: corruptBind))
 
         var userauth = SSHWireWriter()
         userauth.writeData(signedSessionID ?? sid)
@@ -2013,7 +2024,7 @@ final class KeySentryKitTests: XCTestCase {
                         let reply = try Self.agentRoundTrip(fd, bind)
                         if reply != 6 { return cont.resume(returning: reply) }
                     }
-                    cont.resume(returning: try Self.agentRoundTrip(fd, signRequest))
+                    try cont.resume(returning: Self.agentRoundTrip(fd, signRequest))
                 } catch {
                     cont.resume(throwing: error)
                 }
@@ -2078,8 +2089,8 @@ final class KeySentryKitTests: XCTestCase {
     func testVaultPreservesActiveKDFParametersAcrossUpdates() async throws {
         let dir = try makeTempDir("kdf-drift")
         let vaultURL = dir.appendingPathComponent("vault.ks")
-        let oldParams = Argon2Parameters(memoryKiB: 8_192, iterations: 2, parallelism: 1)
-        let newParams = Argon2Parameters(memoryKiB: 16_384, iterations: 3, parallelism: 1)
+        let oldParams = Argon2Parameters(memoryKiB: 8192, iterations: 2, parallelism: 1)
+        let newParams = Argon2Parameters(memoryKiB: 16384, iterations: 3, parallelism: 1)
 
         let creator = VaultStore(vaultURL: vaultURL, kdfParameters: oldParams)
         _ = try await creator.createNew(masterPassword: "Master#Password2026")
@@ -2104,6 +2115,38 @@ final class KeySentryKitTests: XCTestCase {
         }
         let shortSalt = Argon2Parameters.fastForTests
         XCTAssertThrowsError(try VaultCrypto.deriveKey(password: "pw", salt: Data([1, 2, 3]), params: shortSalt))
+    }
+
+    /// Header metadata is authenticated so an attacker cannot rewrite backup timestamps or KDF settings silently.
+    func testVaultEnvelopeAuthenticatesHeaderMetadata() throws {
+        let vaultID = UUID()
+        let envelope = try VaultCrypto.seal(
+            payload: VaultPayload(),
+            password: "Export#StrongPass99",
+            vaultID: vaultID,
+            purpose: "export",
+            kdf: .fastForTests
+        )
+
+        var changedDate = envelope
+        changedDate.exportedAt = Date(timeIntervalSince1970: 0)
+        XCTAssertThrowsError(try VaultCrypto.open(
+            envelope: changedDate,
+            password: "Export#StrongPass99",
+            expectedPurpose: "export"
+        )) { error in
+            XCTAssertEqual(error as? VaultError, .invalidPasswordOrCorrupted)
+        }
+
+        var changedKDF = envelope
+        changedKDF.kdf.iterations += 1
+        XCTAssertThrowsError(try VaultCrypto.open(
+            envelope: changedKDF,
+            password: "Export#StrongPass99",
+            expectedPurpose: "export"
+        )) { error in
+            XCTAssertEqual(error as? VaultError, .invalidPasswordOrCorrupted)
+        }
     }
 
     /// Exporting a `.keysentry` bundle must never chmod the user's chosen destination directory (e.g. ~/Desktop).
@@ -2192,7 +2235,7 @@ final class KeySentryKitTests: XCTestCase {
                                 privateKeyOpenSSH: ed.normalizedOpenSSHPEM)
         _ = try await store.update { $0.keys = [key] }
         try ed.normalizedOpenSSHPEM.write(to: url)
-        let report = RiskScanner.scan(sshDirectory: dir, vaultPayload: try await store.currentPayload())
+        let report = try RiskScanner.scan(sshDirectory: dir, vaultPayload: await store.currentPayload())
         let item = try XCTUnwrap(report.localPrivateKeys.first)
         let snapshot = try XCTUnwrap(item.snapshot)
         XCTAssertTrue(item.alreadyInVault)
@@ -2245,7 +2288,7 @@ final class KeySentryKitTests: XCTestCase {
         let dir = try makeTempDir("config-encoding")
         let config = dir.appendingPathComponent("config")
         let pub = dir.appendingPathComponent("pub")
-        let invalid = Data([0x23, 0xff, 0x0a])
+        let invalid = Data([0x23, 0xFF, 0x0A])
         try invalid.write(to: config)
         XCTAssertThrowsError(try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: dir, pubDirectory: pub))
         XCTAssertEqual(try Data(contentsOf: config), invalid)
@@ -2400,7 +2443,8 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(SSHConfigManager.misplacedManagedIncludes(sshDirectory: dir).count, 1, "a conditional Match block is not global")
 
         for global in ["Include config.d/keysentry.conf\nHost myserver\n", "Host *\nInclude config.d/keysentry.conf\n",
-                       "Host myserver\nMatch all\nInclude config.d/keysentry.conf\n"] {
+                       "Host myserver\nMatch all\nInclude config.d/keysentry.conf\n"]
+        {
             try Data(global.utf8).write(to: config)
             XCTAssertTrue(SSHConfigManager.managedConfigStatus(sshDirectory: dir).included, global)
             XCTAssertTrue(SSHConfigManager.misplacedManagedIncludes(sshDirectory: dir).isEmpty, global)
@@ -2503,7 +2547,7 @@ final class KeySentryKitTests: XCTestCase {
     func testBoundKeyConnectivityReportsHostIdentityFailureSeparately() throws {
         let key = try approvalTestKey(policy: .alwaysAsk)
         let result = RemoteSSHTools.evaluateBoundKeyAuthentication(key: key, target: "git@host.example:22",
-            exitCode: 255, stdout: "", stderr: "Host key verification failed.", isGitService: true)
+                                                                   exitCode: 255, stdout: "", stderr: "Host key verification failed.", isGitService: true)
         XCTAssertFalse(result.succeeded)
         XCTAssertEqual(result.failureReason, .hostUnknown)
     }
@@ -2588,7 +2632,7 @@ final class KeySentryKitTests: XCTestCase {
         let pem = "-----BEGIN ENCRYPTED PRIVATE KEY-----\n\(Data(outer).base64EncodedString())\n-----END ENCRYPTED PRIVATE KEY-----\n"
 
         XCTAssertThrowsError(try OpenSSHKeyCodec.importPrivateKey(Data(pem.utf8), passphrase: "pw")) { err in
-            guard case SSHKeyCodecError.corruptedKey(let msg)? = err as? SSHKeyCodecError else {
+            guard case let SSHKeyCodecError.corruptedKey(msg)? = err as? SSHKeyCodecError else {
                 return XCTFail("expected corruptedKey, got \(err)")
             }
             XCTAssertTrue(msg.contains("IV"), msg)
@@ -2755,7 +2799,7 @@ final class KeySentryKitTests: XCTestCase {
         auth.writeByte(1)
         auth.writeString("ssh-ed25519")
         auth.writeData(key.publicKeyBlob)
-        for _ in 0..<2 {
+        for _ in 0 ..< 2 {
             let signature = await coord.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth.data, flags: 0, caller: emptyCaller)
             XCTAssertNotNil(signature)
             XCTAssertEqual(prompts.last?.policy, .alwaysAsk)
@@ -2894,8 +2938,8 @@ final class KeySentryKitTests: XCTestCase {
     }
 
     func testCertificateStatesAtValidityBoundaries() {
-        let start = Date(timeIntervalSince1970: 10_000)
-        let end = start.addingTimeInterval(30 * 86_400)
+        let start = Date(timeIntervalSince1970: 10000)
+        let end = start.addingTimeInterval(30 * 86400)
         let cert = CertificateInfo(certType: "test", serial: 1, keyID: "future", validPrincipals: [],
                                    validAfter: start, validBefore: end, extensions: [], caFingerprintSHA256: "",
                                    rawCertLine: "", rawCertBlob: Data())
@@ -3083,6 +3127,13 @@ final class KeySentryKitTests: XCTestCase {
         let decodedLegacy = try decoder.decode(VaultPayload.self, from: legacyJSON)
         XCTAssertTrue(decodedLegacy.rotationPlans.isEmpty)
 
+        let futureJSON = Data(
+            String(decoding: legacyJSON, as: UTF8.self)
+                .replacingOccurrences(of: "\"version\": 1", with: "\"version\": 999")
+                .utf8
+        )
+        XCTAssertThrowsError(try decoder.decode(VaultPayload.self, from: futureJSON))
+
         // 2. KeyRotationPlan progress tracking round-trips through JSON.
         let oldID = UUID()
         let newID = UUID()
@@ -3266,7 +3317,8 @@ final class KeySentryKitTests: XCTestCase {
     /// display string was stored, and the context must survive a vault round-trip.
     func testStructuredAuditContextMatchesLegacyChainParsing() throws {
         func caller(_ argv: [String], chain: [String], purpose: SigningPurpose = .sshLogin,
-                    configure: (inout AgentCallerInfo) -> Void = { _ in }) -> AgentCallerInfo {
+                    configure: (inout AgentCallerInfo) -> Void = { _ in }) -> AgentCallerInfo
+        {
             var info = ProcessInspector.inspect(argv: argv, parentChain: chain)
             info.processName = chain.first ?? "ssh"
             info.commandLine = argv.joined(separator: " ")
@@ -3342,7 +3394,7 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertTrue(report.failedHosts[0].contains("alice@old.invalid:2222"))
         XCTAssertTrue(report.failedHosts[0].contains("bob@new.invalid:2200"))
         try SSHConfigManager.syncManagedConfig(keys: restored.keys, hosts: restored.hosts, gitRoutes: restored.gitRoutes,
-                                              sshDirectory: ssh, pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: dir.appendingPathComponent("agent.sock"))
+                                               sshDirectory: ssh, pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: dir.appendingPathComponent("agent.sock"))
         let actual = try ProcessRunner.run("/usr/bin/ssh", arguments: ["-G", "-F", config.path, "prod"], timeout: 5)
         XCTAssertTrue(actual.stdout.contains("hostname new.invalid"))
         XCTAssertFalse(actual.stdout.contains(key.id.uuidString))
@@ -3355,7 +3407,7 @@ final class KeySentryKitTests: XCTestCase {
         let auth = "Authenticated to host ([127.0.0.1]:22) using \"publickey\"."
         func evaluate(_ code: Int32, _ out: String, _ err: String, proof: String) -> SSHConnectivityResult {
             RemoteSSHTools.evaluateConnectivityOutput(target: "alice@host:22", keyName: "work", exitCode: code,
-                                                       stdout: out, stderr: err, rawVerboseStderr: proof, isGitService: false)
+                                                      stdout: out, stderr: err, rawVerboseStderr: proof, isGitService: false)
         }
         let ok = evaluate(0, "my-server", "", proof: auth)
         XCTAssertTrue(ok.succeeded)
@@ -3446,7 +3498,7 @@ final class KeySentryKitTests: XCTestCase {
     func testGitRuleBlocksRetirementUntilReassigned() {
         let old = UUID(), new = UUID()
         let plan = KeyRotationPlan(oldKeyID: old, newKeyID: new, targets: [
-            RotationTarget(label: "work", kind: .gitService, isCompleted: true, verifiedWithNewKey: true)
+            RotationTarget(label: "work", kind: .gitService, isCompleted: true, verifiedWithNewKey: true),
         ])
         var rule = GitIdentityRoute(host: "git.example", pathPrefix: "team", keyID: old)
         XCTAssertTrue(plan.retirementNotes(hosts: [], gitRoutes: [rule]).contains { $0.contains(rule.displayPattern) })

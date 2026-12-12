@@ -33,8 +33,13 @@ public struct SessionBinding: Sendable, Equatable {
               let signature = try? reader.readData(),
               let forwarding = try? reader.readByte(),
               reader.remaining == 0,
+              hostKey.count <= 256 * 1024,
+              sessionID.count <= 64,
+              signature.count <= 64 * 1024,
               !sessionID.isEmpty,
-              SSHSignatureVerifier.verify(signatureBlob: signature, for: sessionID, publicKeyBlob: hostKey) else {
+              forwarding <= 1,
+              SSHSignatureVerifier.verify(signatureBlob: signature, for: sessionID, publicKeyBlob: hostKey)
+        else {
             return nil
         }
         return SessionBinding(hostKeyBlob: hostKey, sessionID: sessionID, isForwarding: forwarding != 0)

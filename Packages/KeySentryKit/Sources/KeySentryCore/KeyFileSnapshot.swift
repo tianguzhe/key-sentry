@@ -22,14 +22,15 @@ public struct KeyFileSnapshot: Sendable, Equatable {
         var target = stat()
         guard fstat(fd, &target) == 0 else { throw posixError() }
         guard target.st_mode & S_IFMT == S_IFREG, target.st_size >= 0,
-              target.st_size < Int.max, limit.map({ target.st_size <= $0 }) ?? true else {
+              target.st_size < Int.max, limit.map({ target.st_size <= $0 }) ?? true
+        else {
             throw VaultError.ioFailed("文件类型或大小超出读取范围")
         }
         // Bound the actual read too: the file may grow after fstat.
         let size = Int(target.st_size)
         var data = Data()
         while data.count <= size {
-            let next = try handle.read(upToCount: min(65_536, size - data.count + 1))
+            let next = try handle.read(upToCount: min(65536, size - data.count + 1))
             guard let next, !next.isEmpty else { break }
             data.append(next)
         }
