@@ -336,7 +336,6 @@ private struct KeyTagCard: View {
 
 private struct KeyTagButtonStyle: ButtonStyle {
     var selected: Bool
-    @Environment(\.isFocused) private var isFocused
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -345,14 +344,14 @@ private struct KeyTagButtonStyle: ButtonStyle {
             .contentShape(shape)
             .opacity(configuration.isPressed ? 0.88 : 1)
             .overlay {
-                shape.strokeBorder(borderColor, lineWidth: selected || isFocused ? 2 : 1)
+                shape.strokeBorder(borderColor, lineWidth: selected ? 2 : 1)
                     .allowsHitTesting(false)
             }
             .onHover { hovering = $0 }
     }
 
     private var borderColor: Color {
-        if selected || isFocused { return .ksAccent }
+        if selected { return .ksAccent }
         return hovering ? .ksMuted : .ksLine
     }
 }

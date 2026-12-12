@@ -124,6 +124,32 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(restored.payload.hosts[0].alias, "rn")
     }
 
+    func testAuditJournalRecoversAcrossLockAndClearsAfterPersistence() async throws {
+        let dir = try makeTempDir("audit-journal")
+        let store = VaultStore(vaultURL: dir.appendingPathComponent("vault.ks"), kdfParameters: .fastForTests)
+        _ = try await store.createNew(masterPassword: "Master#Password2026")
+        let entry = SigningAuditEntry(
+            keyID: nil,
+            keyName: "journal-key",
+            keyFingerprint: "SHA256:journal",
+            callerProcess: "ssh",
+            callerPath: "/usr/bin/ssh",
+            callerChain: "ssh ← shell",
+            callerPID: 42,
+            decision: .approvedOnce,
+            purpose: .sshLogin
+        )
+
+        try await store.writeAuditJournal([entry])
+        await store.lock()
+        _ = try await store.unlock(masterPassword: "Master#Password2026")
+        let recovered = try await store.readAuditJournal()
+        XCTAssertEqual(recovered.map(\.id), [entry.id])
+        try await store.clearAuditJournal()
+        let cleared = try await store.readAuditJournal()
+        XCTAssertTrue(cleared.isEmpty)
+    }
+
     // MARK: - 2. Ed25519 / ECDSA / RSA In-Memory Signing & High-Strength OpenSSH bcrypt Export
 
     func testInMemorySigningAndHighStrengthOpenSSHExport() throws {

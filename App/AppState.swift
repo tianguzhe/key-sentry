@@ -444,6 +444,16 @@ public final class AppState {
                 self.previousSelection = nil
                 isUnlocked = true
                 noteVaultActivity()
+                do {
+                    let recovered = try await store.readAuditJournal()
+                    let knownIDs = Set(opened.auditLog.map(\.id))
+                    pendingAuditEntries = (pendingAuditEntries + recovered).filter { !knownIDs.contains($0.id) }
+                    if pendingAuditEntries.isEmpty {
+                        try? await store.clearAuditJournal()
+                    }
+                } catch {
+                    gateError = "签名审计恢复失败：\(error.localizedDescription)"
+                }
                 if !pendingAuditEntries.isEmpty, !(await flushPendingAuditNow()) {
                     gateError = "已有签名审计记录尚未保存，请确认磁盘可写后重试。"
                 }

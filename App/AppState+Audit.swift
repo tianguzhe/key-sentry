@@ -83,6 +83,11 @@ extension AppState {
         }
         if entry.decision == .timedOut { notifyApprovalTimedOut(entry) }
         pendingAuditEntries.append(entry)
+        do {
+            try await store.writeAuditJournal(pendingAuditEntries)
+        } catch {
+            errorBanner = "签名审计 journal 保存失败：\(error.localizedDescription)"
+        }
         guard auditFlushTask == nil, !isShuttingDown else { return }
         auditFlushTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1500))
@@ -151,6 +156,7 @@ extension AppState {
             if isUnlocked, gen == vaultSessionGeneration {
                 payload = updated
             }
+            try? await store.clearAuditJournal()
             return true
         } catch {
             if isUnlocked, gen == vaultSessionGeneration {

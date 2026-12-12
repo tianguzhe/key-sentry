@@ -206,29 +206,13 @@ public enum VaultCrypto {
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         let plaintext = try encoder.encode(payload)
-        let formatVersion = currentFormatVersion
-        let exportedAt = purpose == "export" ? Date() : nil
-        let authData = authenticatedAAD(
-            magic: VaultEnvelope.magicHeader,
-            formatVersion: formatVersion,
-            purpose: purpose,
-            vaultID: vaultID,
-            kdf: kdf,
+        return try sealEncodedData(
+            plaintext,
+            symmetricKey: key,
             salt: salt,
-            exportedAt: exportedAt
-        )
-        let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: authData)
-        return VaultEnvelope(
-            magic: VaultEnvelope.magicHeader,
-            formatVersion: formatVersion,
-            purpose: purpose,
             vaultID: vaultID,
-            kdf: kdf,
-            salt: salt,
-            nonce: Data(sealed.nonce),
-            ciphertext: sealed.ciphertext,
-            tag: sealed.tag,
-            exportedAt: exportedAt
+            purpose: purpose,
+            kdf: kdf
         )
     }
 
@@ -247,6 +231,31 @@ public enum VaultCrypto {
         password: String,
         expectedPurpose: String? = nil
     ) throws -> (payload: VaultPayload, key: SymmetricKey) {
+        let key = try deriveKey(password: password, salt: envelope.salt, params: envelope.kdf)
+        let plaintext = try openDataWithKey(envelope: envelope, symmetricKey: key, expectedPurpose: expectedPurpose)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            return try (decoder.decode(VaultPayload.self, from: plaintext), key)
+        } catch {
+            throw VaultError.invalidPasswordOrCorrupted
+        }
+    }
+
+    static func openDataReturningKey(
+        envelope: VaultEnvelope,
+        password: String,
+        expectedPurpose: String? = nil
+    ) throws -> (data: Data, key: SymmetricKey) {
+        let key = try deriveKey(password: password, salt: envelope.salt, params: envelope.kdf)
+        return (try openDataWithKey(envelope: envelope, symmetricKey: key, expectedPurpose: expectedPurpose), key)
+    }
+
+    static func openDataWithKey(
+        envelope: VaultEnvelope,
+        symmetricKey: SymmetricKey,
+        expectedPurpose: String? = nil
+    ) throws -> Data {
         guard envelope.magic == VaultEnvelope.magicHeader,
               (1 ... currentFormatVersion).contains(envelope.formatVersion)
         else {
@@ -255,7 +264,6 @@ public enum VaultCrypto {
         if let expectedPurpose, envelope.purpose != expectedPurpose {
             throw VaultError.invalidEnvelope("文件用途不匹配（期望 \(expectedPurpose)，实际 \(envelope.purpose)）")
         }
-        let key = try deriveKey(password: password, salt: envelope.salt, params: envelope.kdf)
         guard envelope.nonce.count == 12, envelope.tag.count == 16 else {
             throw VaultError.invalidEnvelope("Nonce 或认证标签长度无效")
         }
@@ -282,17 +290,11 @@ public enum VaultCrypto {
         let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: envelope.ciphertext, tag: envelope.tag)
         let plaintext: Data
         do {
-            plaintext = try AES.GCM.open(box, using: key, authenticating: authData)
+            plaintext = try AES.GCM.open(box, using: symmetricKey, authenticating: authData)
         } catch {
             throw VaultError.invalidPasswordOrCorrupted
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        do {
-            return try (decoder.decode(VaultPayload.self, from: plaintext), key)
-        } catch {
-            throw VaultError.invalidPasswordOrCorrupted
-        }
+        return plaintext
     }
 
     public static func sealWithKey(
@@ -307,28 +309,66 @@ public enum VaultCrypto {
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         let plaintext = try encoder.encode(payload)
+        return try sealEncodedData(
+            plaintext,
+            symmetricKey: symmetricKey,
+            salt: salt,
+            vaultID: vaultID,
+            purpose: "vault",
+            kdf: kdf
+        )
+    }
+
+    static func sealDataWithKey(
+        _ data: Data,
+        symmetricKey: SymmetricKey,
+        salt: Data,
+        vaultID: UUID,
+        purpose: String,
+        kdf: Argon2Parameters
+    ) throws -> VaultEnvelope {
+        try validateKDF(kdf, saltLength: salt.count)
+        return try sealEncodedData(
+            data,
+            symmetricKey: symmetricKey,
+            salt: salt,
+            vaultID: vaultID,
+            purpose: purpose,
+            kdf: kdf
+        )
+    }
+
+    private static func sealEncodedData(
+        _ plaintext: Data,
+        symmetricKey: SymmetricKey,
+        salt: Data,
+        vaultID: UUID,
+        purpose: String,
+        kdf: Argon2Parameters
+    ) throws -> VaultEnvelope {
         let formatVersion = currentFormatVersion
+        let exportedAt = purpose == "export" ? Date() : nil
         let authData = authenticatedAAD(
             magic: VaultEnvelope.magicHeader,
             formatVersion: formatVersion,
-            purpose: "vault",
+            purpose: purpose,
             vaultID: vaultID,
             kdf: kdf,
             salt: salt,
-            exportedAt: nil
+            exportedAt: exportedAt
         )
         let sealed = try AES.GCM.seal(plaintext, using: symmetricKey, authenticating: authData)
         return VaultEnvelope(
             magic: VaultEnvelope.magicHeader,
             formatVersion: formatVersion,
-            purpose: "vault",
+            purpose: purpose,
             vaultID: vaultID,
             kdf: kdf,
             salt: salt,
             nonce: Data(sealed.nonce),
             ciphertext: sealed.ciphertext,
             tag: sealed.tag,
-            exportedAt: nil
+            exportedAt: exportedAt
         )
     }
 }
@@ -352,10 +392,17 @@ public struct BackupImportReport: Sendable {
     }
 }
 
+private struct AuditJournalPayload: Codable, Sendable {
+    let version: Int
+    let vaultID: UUID
+    let entries: [SigningAuditEntry]
+}
+
 public actor VaultStore {
     public let vaultURL: URL
     public let kdfParameters: Argon2Parameters
 
+    private let auditJournalURL: URL
     private var writerLease: ExclusiveFileLease?
     private var vaultID: UUID?
     private var salt: Data?
@@ -364,8 +411,10 @@ public actor VaultStore {
     private var payload: VaultPayload?
 
     public init(vaultURL: URL = KeySentryPaths.vaultFileURL, kdfParameters: Argon2Parameters = .standard) {
-        self.vaultURL = vaultURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedVaultURL = vaultURL.resolvingSymlinksInPath().standardizedFileURL
+        self.vaultURL = resolvedVaultURL
         self.kdfParameters = kdfParameters
+        self.auditJournalURL = resolvedVaultURL.appendingPathExtension("audit-journal")
     }
 
     public var isInitialized: Bool {
@@ -376,9 +425,61 @@ public actor VaultStore {
         activeKey != nil && payload != nil
     }
 
+    /// Persists pending audit entries in a separate envelope so a failed Vault write does not lose them on restart.
+    public func writeAuditJournal(_ entries: [SigningAuditEntry]) throws {
+        guard let activeKey, let salt, let vaultID, let activeKDF else { throw VaultError.locked }
+        guard entries.count <= 1_000 else {
+            throw VaultError.ioFailed("待保存的签名审计记录过多")
+        }
+        guard !entries.isEmpty else {
+            try clearAuditJournal()
+            return
+        }
+        let payload = AuditJournalPayload(version: 1, vaultID: vaultID, entries: entries)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        let envelope = try VaultCrypto.sealDataWithKey(
+            try encoder.encode(payload),
+            symmetricKey: activeKey,
+            salt: salt,
+            vaultID: vaultID,
+            purpose: "audit-journal",
+            kdf: activeKDF
+        )
+        try writeEnvelope(envelope, to: auditJournalURL)
+    }
+
+    public func readAuditJournal() throws -> [SigningAuditEntry] {
+        guard let activeKey, let vaultID else { throw VaultError.locked }
+        guard FileManager.default.fileExists(atPath: auditJournalURL.path) else { return [] }
+        let envelope = try readEnvelope(from: auditJournalURL)
+        guard envelope.vaultID == vaultID else {
+            throw VaultError.invalidEnvelope("审计 journal 不属于当前保险库")
+        }
+        let data = try VaultCrypto.openDataWithKey(
+            envelope: envelope,
+            symmetricKey: activeKey,
+            expectedPurpose: "audit-journal"
+        )
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let journal = try decoder.decode(AuditJournalPayload.self, from: data)
+        guard journal.version == 1, journal.vaultID == vaultID, journal.entries.count <= 1_000 else {
+            throw VaultError.invalidEnvelope("审计 journal 版本或大小无效")
+        }
+        return journal.entries
+    }
+
+    public func clearAuditJournal() throws {
+        guard FileManager.default.fileExists(atPath: auditJournalURL.path) else { return }
+        try OpenSSHKeyCodec.secureDeleteFile(at: auditJournalURL)
+    }
+
     public func createNew(masterPassword: String) throws -> VaultPayload {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         guard !isInitialized else { throw VaultError.alreadyExists }
+        try clearAuditJournal()
         let id = UUID()
         let salt = try VaultCrypto.randomBytes(16)
         let key = try VaultCrypto.deriveKey(password: masterPassword, salt: salt, params: kdfParameters)
@@ -547,6 +648,7 @@ public actor VaultStore {
     public func restoreNewVaultWithReport(from sourceURL: URL, exportPassword: String, newMasterPassword: String, localSSHHosts: [ManagedHost] = []) throws -> (payload: VaultPayload, report: BackupImportReport) {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         guard !isInitialized else { throw VaultError.alreadyExists }
+        try clearAuditJournal()
         let (source, sourceVaultID, sourceExportedAt) = try openBackup(at: sourceURL, password: exportPassword)
         var restored = source
         restored.keys = []
