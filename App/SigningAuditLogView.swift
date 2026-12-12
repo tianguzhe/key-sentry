@@ -1,0 +1,769 @@
+import AppKit
+import KeySentryAgent
+import KeySentryAudit
+import KeySentryCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Signing Audit Log View
+
+struct SigningAuditLogView: View {
+    @Bindable var appState: AppState
+    @State private var searchText = ""
+    @State private var filter = OutcomeFilter.all
+    @State private var expandedIDs: Set<UUID> = []
+    @State private var exportError: String?
+    @State private var hostDraft: AuditHostDraft?
+    @State private var hostDraftReference: String?
+    @FocusState private var focusedFilter: OutcomeFilter?
+
+    private enum OutcomeFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case allowed = "已放行"
+        case denied = "已拒绝"
+
+        var id: Self { self }
+
+        var icon: String {
+            switch self {
+            case .all: "list.bullet"
+            case .allowed: "checkmark.circle"
+            case .denied: "xmark.circle"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .all: .ksAccent
+            case .allowed: .ksSuccess
+            case .denied: .ksDanger
+            }
+        }
+
+        func matches(_ decision: SigningDecision) -> Bool {
+            switch self {
+            case .all: true
+            case .allowed: decision.wasAllowed
+            case .denied: !decision.wasAllowed
+            }
+        }
+    }
+
+    private struct DayGroup: Identifiable {
+        let day: Date
+        let title: String
+        let entries: [SigningAuditEntry]
+        var id: Date { day }
+    }
+
+    private var searchedEntries: [SigningAuditEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return appState.payload.auditLog }
+        return appState.payload.auditLog.filter { entry in
+            [
+                entry.keyName,
+                entry.keyFingerprint,
+                entry.callerChain,
+                entry.callerPath,
+                entry.callerProcess,
+                entry.parsedDetail.sourceDisplayName,
+                entry.purpose?.label ?? "",
+                entry.verifiedCaller?.label ?? "",
+                entry.resolvedTargetHost ?? "",
+                String(entry.callerPID),
+            ].contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+    }
+
+    private var headerSubtitle: String {
+        let total = appState.payload.auditLog.count
+        guard total > 0 else { return "查看最近 300 次 SSH Agent 签名请求。" }
+        let calendar = Calendar.current
+        let todayCount = appState.payload.auditLog.count { calendar.isDateInToday($0.timestamp) }
+        if todayCount > 0 {
+            return "共 \(total) 条记录 · 今日 \(todayCount) 次签名"
+        }
+        return "共 \(total) 条记录 · 最近 300 次 SSH Agent 签名"
+    }
+
+    private func groupedByDay(_ entries: [SigningAuditEntry]) -> [DayGroup] {
+        let calendar = Calendar.current
+        var order: [Date] = []
+        var buckets: [Date: [SigningAuditEntry]] = [:]
+        for entry in entries {
+            let day = calendar.startOfDay(for: entry.timestamp)
+            if buckets[day] == nil {
+                order.append(day)
+                buckets[day] = []
+            }
+            buckets[day]?.append(entry)
+        }
+        return order.compactMap { day in
+            guard let items = buckets[day] else { return nil }
+            return DayGroup(day: day, title: Self.daySectionTitle(for: day, calendar: calendar), entries: items)
+        }
+    }
+
+    private static func daySectionTitle(for day: Date, calendar: Calendar) -> String {
+        let monthDay = day.formatted(.dateTime.month().day())
+        if calendar.isDateInToday(day) {
+            return "今天 · \(monthDay)"
+        }
+        if calendar.isDateInYesterday(day) {
+            return "昨天 · \(monthDay)"
+        }
+        if calendar.isDate(day, equalTo: Date(), toGranularity: .year) {
+            return monthDay
+        }
+        return day.formatted(.dateTime.year().month().day())
+    }
+
+    var body: some View {
+        let matches = searchedEntries
+        let entries = matches.filter { filter.matches($0.decision) }
+        let groups = groupedByDay(entries)
+        let visibleExpanded = expandedIDs.intersection(Set(entries.map(\.id)))
+
+        VStack(spacing: 0) {
+            WorkspacePageHeader(title: "签名记录", subtitle: headerSubtitle) {
+                Menu {
+                    Button("CSV…") { export(entries, as: .csv) }
+                    Button("JSON…") { export(entries, as: .json) }
+                } label: {
+                    Label("导出筛选结果", systemImage: "square.and.arrow.up")
+                }
+                .disabled(entries.isEmpty)
+                if !visibleExpanded.isEmpty {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            expandedIDs.removeAll()
+                        }
+                    } label: {
+                        Label("收起全部", systemImage: "rectangle.compress.vertical")
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                }
+            }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    WorkspaceSearchField(prompt: "搜索软件、密钥、主机或仓库", query: $searchText)
+                        .frame(maxWidth: 340)
+                    Spacer(minLength: 8)
+                    outcomeFilters(for: matches)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+
+                Rectangle().fill(Color.ksLine).frame(height: 1)
+
+                if entries.isEmpty {
+                    let empty = appState.payload.auditLog.isEmpty
+                    // With ssh not routed through KeySentry, waiting for records here would wait forever.
+                    let notRouted = empty && !appState.isTakeoverEnabled
+                    WorkspaceEmptyState(title: empty ? "暂无签名记录" : "没有匹配的记录",
+                                        detail: notRouted
+                                            ? "SSH 还没有使用 KeySentry，所以不会产生签名记录。生成托管配置，并把 Include 粘贴到 ~/.ssh/config 的第一行后，签名会显示在这里。"
+                                            : (empty ? "SSH 或 Git 通过 KeySentry Agent 签名后，结果会显示在这里。" : "可以清除搜索词或切换结果筛选。"),
+                                        icon: "list.bullet.rectangle") {
+                        if notRouted {
+                            if appState.hasManagedSSHConfig {
+                                Button("复制 Include") { appState.copyManagedSSHInclude() }
+                                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                            } else {
+                                Button("生成托管配置") { Task { await appState.toggleTakeover(true) } }
+                                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                                    .disabled(!appState.isUnlocked)
+                            }
+                        }
+                    }
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                            ForEach(groups) { group in
+                                Section {
+                                    ForEach(group.entries) { entry in
+                                        let isExpanded = expandedIDs.contains(entry.id)
+                                        let draft = isExpanded ? appState.payload.hostDraft(from: entry, defaultUser: NSUserName()) : nil
+                                        let keyExists = entry.keyID.map { id in
+                                            appState.payload.keys.contains { $0.id == id }
+                                        } ?? false
+
+                                        AuditLogEntryRow(
+                                            entry: entry,
+                                            isExpanded: isExpanded,
+                                            canInspectKey: keyExists,
+                                            onToggle: {
+                                                withAnimation(.snappy(duration: 0.2)) {
+                                                    if isExpanded {
+                                                        expandedIDs.remove(entry.id)
+                                                    } else {
+                                                        expandedIDs.insert(entry.id)
+                                                    }
+                                                }
+                                            },
+                                            onInspectKey: {
+                                                guard let keyID = entry.keyID else { return }
+                                                appState.selectedKeyID = keyID
+                                                appState.selectedSection = .keys
+                                            },
+                                            onAddHost: draft.map { candidate in
+                                                {
+                                                    appState.noteVaultActivity()
+                                                    let reference = entry.usesDefaultSSHConfig == true
+                                                        ? SSHConfigManager.approvalHost(for: candidate.originalHost, allowLiteralDestination: true) : nil
+                                                    let original = "原记录中的目标为 \(candidate.originalHost)。"
+                                                    hostDraftReference = original + (reference.map {
+                                                        "当前 SSH 配置参考 \($0.hostName)（端口 \($0.port)）。请核对后填写。"
+                                                    } ?? "请根据原连接核对并填写服务器地址和端口。")
+                                                    hostDraft = candidate
+                                                }
+                                            }
+                                        )
+
+                                        if entry.id != group.entries.last?.id {
+                                            Divider()
+                                                .padding(.leading, 58)
+                                        }
+                                    }
+                                } header: {
+                                    dayHeader(title: group.title, count: group.entries.count)
+                                }
+                            }
+                        }
+                        .padding(.bottom, 6)
+                    }
+                }
+            }
+            .workspaceSurface(cornerRadius: 10)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .padding(.horizontal, WorkspaceMetrics.pageInset)
+            .padding(.bottom, WorkspaceMetrics.pageBottomInset)
+        }
+        .alert("无法导出签名记录", isPresented: Binding(isPresent: $exportError)) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(exportError ?? "")
+        }
+        .sheet(item: $hostDraft) { host in
+            EditHostSheet(appState: appState, existing: nil, defaultKeyID: host.keyID,
+                          prefill: (host.alias, host.hostName, host.user, host.port),
+                          draftHint: hostDraftReference ?? "请根据原连接核对并填写服务器地址和端口。")
+        }
+    }
+
+    private func export(_ entries: [SigningAuditEntry], as format: SigningAuditExport) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [format == .csv ? .commaSeparatedText : .json]
+        panel.nameFieldStringValue = "KeySentry-签名记录.\(format.rawValue)"
+        guard panel.runModal() == .OK, let url = panel.url, appState.isUnlocked else { return }
+        do {
+            try appState.exportSigningAudit(entries, as: format, to: url)
+        } catch {
+            exportError = error.localizedDescription
+        }
+    }
+
+    private func dayHeader(title: String, count: Int) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(title)
+                    .font(.ksDetail.weight(.semibold))
+                    .foregroundStyle(Color.ksMuted)
+                Spacer()
+                Text("\(count) 条")
+                    .font(.ksDetail.monospacedDigit())
+                    .foregroundStyle(Color.ksMuted.opacity(0.85))
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 7)
+            .background(Color.ksInset)
+
+            Rectangle()
+                .fill(Color.ksLine.opacity(0.6))
+                .frame(height: 1)
+        }
+    }
+
+    private func outcomeFilters(for entries: [SigningAuditEntry]) -> some View {
+        HStack(spacing: 3) {
+            ForEach(OutcomeFilter.allCases) { option in
+                let selected = option == filter
+                let count = entries.count(where: { option.matches($0.decision) })
+                Button {
+                    filter = option
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: option.icon)
+                            .foregroundStyle(option.color)
+                            .accessibilityHidden(true)
+                        Text(option.rawValue)
+                            .font(.ksBody.weight(selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? Color.ksAccent : .ksInk)
+                        Text(count.formatted())
+                            .font(.ksDetail.weight(.medium).monospacedDigit())
+                            .foregroundStyle(selected ? Color.ksAccent : .ksMuted)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.ksSurface, in: Capsule())
+                    }
+                    .padding(.horizontal, 7)
+                    .frame(minHeight: 29)
+                }
+                .buttonStyle(WorkspaceSelectionStyle(selected: selected))
+                .focused($focusedFilter, equals: option)
+                .accessibilityLabel("\(option.rawValue)，\(count) 条")
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }
+        .padding(3)
+        .background(Color.ksInset, in: RoundedRectangle(cornerRadius: 9))
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("按签名结果筛选")
+        .onMoveCommand { direction in
+            guard direction == .left || direction == .right,
+                  let focusedFilter,
+                  let index = OutcomeFilter.allCases.firstIndex(of: focusedFilter) else { return }
+            let next = index + (direction == .right ? 1 : -1)
+            guard OutcomeFilter.allCases.indices.contains(next) else { return }
+            let option = OutcomeFilter.allCases[next]
+            self.focusedFilter = option
+            filter = option
+        }
+    }
+}
+
+private struct AuditLogEntryRow: View {
+    let entry: SigningAuditEntry
+    let isExpanded: Bool
+    let canInspectKey: Bool
+    let onToggle: () -> Void
+    let onInspectKey: () -> Void
+    let onAddHost: (() -> Void)?
+
+    @State private var isHovered = false
+    @State private var copiedField: String?
+
+    private var detail: SigningAuditDetail { entry.parsedDetail }
+
+    private var actionTitle: String {
+        detail.actionKind.shortTitle
+    }
+
+    private var statusColor: Color {
+        entry.decision.wasAllowed ? .ksSuccess : .ksDanger
+    }
+
+    private var iconTint: Color {
+        if !entry.decision.wasAllowed || detail.isForwarded { return .ksDanger }
+        return .ksAccent
+    }
+
+    private var badgeIcon: String {
+        detail.isForwarded ? "exclamationmark.shield" : detail.actionKind.icon
+    }
+
+    private var shortTimeText: String {
+        WorkspaceFormat.time(entry.timestamp, includingSeconds: true)
+    }
+
+    private var fullTimestampText: String {
+        entry.timestamp.formatted(date: .abbreviated, time: .standard)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: onToggle) {
+                HStack(spacing: 12) {
+                    WorkspaceSigningSource(name: detail.sourceDisplayName)
+
+                    Image(systemName: badgeIcon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(iconTint)
+                        .frame(width: 30, height: 30)
+                        .background(iconTint.opacity(0.11), in: RoundedRectangle(cornerRadius: 7))
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(actionTitle)
+                                .font(.ksBody.weight(.semibold))
+                                .foregroundStyle(Color.ksInk)
+                                .fixedSize()
+
+                            if let target = detail.primaryTarget {
+                                Text(verbatim: target)
+                                    .font(.ksBody)
+                                    .foregroundStyle(Color.ksInk.opacity(0.78))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            if detail.isForwarded {
+                                Text("Agent 转发")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Color.ksDanger)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.ksDanger.opacity(0.12), in: Capsule())
+                                    .fixedSize()
+                            }
+                        }
+
+                        HStack(spacing: 5) {
+                            Image(systemName: "key.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(Color.ksMuted.opacity(0.8))
+                                .accessibilityHidden(true)
+                            Text(verbatim: entry.keyName)
+                                .font(.ksDetail.weight(.medium))
+                                .foregroundStyle(Color.ksMuted)
+                            if detail.repository != nil, let host = detail.targetHost, !host.isEmpty {
+                                Text("·")
+                                    .foregroundStyle(Color.ksMuted.opacity(0.55))
+                                Text(verbatim: host)
+                                    .foregroundStyle(Color.ksMuted)
+                            }
+                        }
+                        .font(.ksDetail)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 12) {
+                        WorkspacePill(
+                            title: entry.decision.shortLabel,
+                            icon: entry.decision.wasAllowed ? "checkmark.circle" : "xmark.circle",
+                            color: statusColor
+                        )
+                        .fixedSize()
+
+                        Text(shortTimeText)
+                            .font(.ksDetail.monospacedDigit())
+                            .foregroundStyle(Color.ksMuted)
+                            .frame(minWidth: 56, alignment: .trailing)
+                            .help(fullTimestampText)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.ksMuted.opacity(isHovered || isExpanded ? 0.95 : 0.55))
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .frame(width: 12)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(rowBackground)
+            .onHover { isHovered = $0 }
+            .accessibilityLabel("来源 \(detail.sourceDisplayName)，\(actionTitle)，\(detail.primaryTarget ?? "")，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(fullTimestampText)")
+            .accessibilityHint(isExpanded ? "点击收起详细信息" : "点击展开详细信息")
+
+            if isExpanded {
+                expandedDetailCard
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private var rowBackground: Color {
+        if isExpanded { return Color.ksSelection.opacity(0.24) }
+        if isHovered { return Color.ksInset.opacity(0.6) }
+        return .clear
+    }
+
+    private var expandedDetailCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if detail.isForwarded {
+                HStack(spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Color.ksDanger)
+                    Text("此签名请求通过远端 SSH Agent 转发渠道发起。")
+                        .font(.ksDetail.weight(.medium))
+                        .foregroundStyle(Color.ksDanger)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.ksDanger.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+            }
+
+            AuditDetailField(label: "完整结果") {
+                HStack(spacing: 8) {
+                    Text(entry.decision.label)
+                        .font(.ksBody.weight(.medium))
+                        .foregroundStyle(statusColor)
+                    Text("·")
+                        .foregroundStyle(Color.ksMuted.opacity(0.5))
+                    Text(fullTimestampText)
+                        .font(.ksDetail.monospacedDigit())
+                        .foregroundStyle(Color.ksMuted)
+                }
+            }
+
+            if let purpose = entry.purpose {
+                AuditDetailField(label: "签名用途") { Text(purpose.label).font(.ksBody) }
+                AuditDetailField(label: "调用方代码签名") {
+                    Text(entry.verifiedCaller?.label ?? "身份未验证").font(.ksDetail)
+                }
+            }
+
+            AuditDetailField(label: "使用密钥") {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(verbatim: entry.keyName)
+                            .font(.ksBody.weight(.semibold))
+                            .foregroundStyle(Color.ksInk)
+                        if canInspectKey {
+                            Button {
+                                onInspectKey()
+                            } label: {
+                                Label("定位密钥", systemImage: "arrow.up.right.square")
+                                    .font(.ksDetail.weight(.medium))
+                                    .foregroundStyle(Color.ksAccent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    if !entry.keyFingerprint.isEmpty {
+                        copyableMonoLine(entry.keyFingerprint, fieldKey: "keyFP")
+                    }
+                }
+            }
+
+            if detail.targetHost != nil || detail.repository != nil || detail.operationDetail != nil {
+                AuditDetailField(label: "访问目标") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let host = detail.targetHost, !host.isEmpty {
+                            Text(verbatim: host)
+                                .font(.ksMono)
+                                .foregroundStyle(Color.ksInk)
+                        }
+                        if let repo = detail.repository, !repo.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("仓库")
+                                    .font(.ksDetail)
+                                    .foregroundStyle(Color.ksMuted)
+                                Text(verbatim: repo)
+                                    .font(.ksMono)
+                                    .foregroundStyle(Color.ksInk)
+                            }
+                        }
+                        if let op = detail.operationDetail, !op.isEmpty {
+                            Text(verbatim: op)
+                                .font(.ksMono)
+                                .foregroundStyle(Color.ksMuted)
+                        }
+                        if let onAddHost {
+                            Button("添加为主机…", systemImage: "plus", action: onAddHost)
+                                .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                                .help("核对签名记录中的地址后再保存")
+                        }
+                    }
+                }
+            }
+
+            if let hostFP = detail.hostKeyFingerprint, !hostFP.isEmpty {
+                AuditDetailField(label: "主机校验") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("已验证会话主机密钥", systemImage: "checkmark.shield")
+                            .font(.ksDetail.weight(.medium))
+                            .foregroundStyle(Color.ksSuccess)
+                        copyableMonoLine(hostFP, fieldKey: "hostFP")
+                    }
+                }
+            }
+
+            AuditDetailField(label: "发起进程") {
+                let orderedChain = Array(detail.processChain.reversed())
+                AuditTagFlowLayout(spacing: 5, lineSpacing: 5) {
+                    ForEach(Array(orderedChain.enumerated()), id: \.offset) { idx, proc in
+                        HStack(spacing: 4) {
+                            Text(verbatim: proc)
+                                .font(.ksDetail.weight(idx == orderedChain.count - 1 ? .semibold : .regular))
+                                .foregroundStyle(idx == orderedChain.count - 1 ? Color.ksInk : Color.ksMuted)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    idx == orderedChain.count - 1 ? Color.ksSurface : Color.ksInset,
+                                    in: RoundedRectangle(cornerRadius: 5)
+                                )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .strokeBorder(Color.ksLine.opacity(0.75))
+                                        .allowsHitTesting(false)
+                                }
+                            if idx < orderedChain.count - 1 {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .foregroundStyle(Color.ksMuted.opacity(0.6))
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                    }
+
+                    Text("PID \(entry.callerPID.formatted(.number.grouping(.never)))")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.ksMuted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.ksInset.opacity(0.8), in: Capsule())
+                }
+            }
+
+            if let command = detail.commandLine {
+                AuditDetailField(label: "完整命令") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(verbatim: command)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(Color.ksInk)
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            copyButton(value: command, fieldKey: "cmd")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color.ksSurface, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(Color.ksLine.opacity(0.85))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
+            }
+        }
+        .textSelection(.enabled)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.ksCanvas, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.ksLine)
+                .allowsHitTesting(false)
+        }
+        .padding(.leading, 58)
+        .padding(.trailing, 16)
+        .padding(.top, 2)
+        .padding(.bottom, 12)
+        .background(Color.ksSelection.opacity(0.10))
+    }
+
+    private func copyableMonoLine(_ value: String, fieldKey: String) -> some View {
+        HStack(spacing: 6) {
+            Text(verbatim: value)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(Color.ksMuted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            copyButton(value: value, fieldKey: fieldKey)
+        }
+    }
+
+    private func copyButton(value: String, fieldKey: String) -> some View {
+        let isCopied = copiedField == fieldKey
+        return Button {
+            WorkspaceClipboard.copy(value)
+            copiedField = fieldKey
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                if copiedField == fieldKey {
+                    copiedField = nil
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 10, weight: .medium))
+                if isCopied {
+                    Text("已复制")
+                        .font(.system(size: 11, weight: .medium))
+                }
+            }
+            .foregroundStyle(isCopied ? Color.ksSuccess : Color.ksMuted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color.ksInset.opacity(0.9), in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+        .help("复制")
+    }
+}
+
+private struct AuditDetailField<Content: View>: View {
+    let label: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .font(.ksDetail)
+                .foregroundStyle(Color.ksMuted)
+                .frame(width: 64, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+private struct AuditTagFlowLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return CGSize(width: usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+    }
+}
+
+extension SigningDecision {
+    var wasAllowed: Bool {
+        switch self {
+        case .approvedOnce, .approvedCached, .approvedAuto: true
+        case .deniedByUser, .timedOut, .clientDisconnected, .deniedPolicyChanged, .deniedLocked, .deniedSessionBinding, .failed: false
+        }
+    }
+}

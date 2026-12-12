@@ -21,6 +21,8 @@ public struct AgentCallerInfo: Sendable, Equatable {
     public var originalHost = ""
     /// Normalized Git repository path extracted from `ssh` argv (e.g. "acme/app"), empty if not a Git repo command.
     public var gitRepoPath = ""
+    /// The repository exactly as the remote command named it (e.g. "acme/app.git"), for display and audit.
+    public var gitRepository = ""
     /// True when the caller explicitly passed `-i <file>` or `-o IdentityFile=<file>` (not `none`), so dynamic
     /// Git routing should defer to the caller's explicit key selection (e.g. KeySentry's own connectivity tests).
     public var hasExplicitIdentityFlag = false
@@ -149,6 +151,7 @@ public enum ProcessInspector {
         caller.requestKind = parsed.kind
         caller.originalHost = parsed.originalHost
         caller.gitRepoPath = parsed.gitRepoPath
+        caller.gitRepository = parsed.gitRepository
         caller.hasExplicitIdentityFlag = parsed.hasExplicitIdentityFlag
         caller.usesDefaultDestinationConfig = parsed.usesDefaultConfig
         caller.requestedPort = parsed.port
@@ -161,13 +164,18 @@ public enum ProcessInspector {
         return String(bundle.dropLast(4))
     }
 
-    /// Parses ssh argv & parent chain into human-readable intent (git push / git pull / VPS login / SCP / test).
-    public static func parseSSHIntent(
-        argv: [String],
-        parentChain: [String]
-    ) -> (intentSummary: String, targetHost: String, targetDetail: String) {
-        let result = parseRequest(argv: argv, parentChain: parentChain)
-        return (result.intentSummary, result.targetHost, result.targetDetail)
+    /// Splits what people paste into a host field — `user@host[:port]`, `ssh://user@host:port` or a whole
+    /// `ssh [-p N] [-l user] user@host` command — into its parts. Returns nil for a plain host (bare IPv6 included)
+    /// so typing is never interrupted.
+    public static func parseDestinationInput(_ input: String) -> (user: String?, host: String, port: Int?)? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("ssh ") {
+            let caller = inspect(argv: text.split(whereSeparator: \.isWhitespace).map(String.init), parentChain: ["ssh"])
+            guard !caller.originalHost.isEmpty else { return nil }
+            return (caller.requestedUser, caller.originalHost, caller.requestedPort)
+        }
+        guard text.contains("@") || text.lowercased().hasPrefix("ssh://") else { return nil }
+        return SigningAuditEntry.parseLoginTarget(text)
     }
 
     /// Parses ssh argv & parent chain into structured caller details (unit-testable without inspecting a live PID).
@@ -187,6 +195,7 @@ public enum ProcessInspector {
         caller.requestKind = parsed.kind
         caller.originalHost = parsed.originalHost
         caller.gitRepoPath = parsed.gitRepoPath
+        caller.gitRepository = parsed.gitRepository
         caller.hasExplicitIdentityFlag = parsed.hasExplicitIdentityFlag
         caller.usesDefaultDestinationConfig = parsed.usesDefaultConfig
         caller.requestedPort = parsed.port
@@ -201,6 +210,7 @@ public enum ProcessInspector {
         var targetDetail: String
         var originalHost: String
         var gitRepoPath: String
+        var gitRepository: String
         var hasExplicitIdentityFlag: Bool
         var port: Int?
         var user: String?
@@ -218,6 +228,7 @@ public enum ProcessInspector {
                 targetDetail: "",
                 originalHost: "",
                 gitRepoPath: "",
+                gitRepository: "",
                 hasExplicitIdentityFlag: false,
                 port: nil, user: nil, usesDefaultConfig: false
             )
@@ -323,6 +334,7 @@ public enum ProcessInspector {
                 targetDetail: detail,
                 originalHost: originalHost,
                 gitRepoPath: GitIdentityRoute.normalizeRepoPath(gitRepoPath),
+                gitRepository: gitRepoPath,
                 hasExplicitIdentityFlag: hasExplicitIdentityFlag,
                 port: port, user: requestedUser, usesDefaultConfig: usesDefaultConfig
             )
@@ -371,20 +383,6 @@ public enum ProcessInspector {
             return request(.remoteCommand, "连接服务器并执行命令", remoteCmd)
         }
         return targetHost.isEmpty ? request(.unknown, "SSH 签名请求") : request(.login, "连接服务器（SSH 登录）")
-    }
-
-    /// Parses the login username embedded inside RFC 4252 userauth publickey `dataToSign` blob.
-    public static func extractSSHAuthUsername(from dataToSign: Data) -> String? {
-        var r = SSHWireReader(dataToSign)
-        guard (try? r.readData()) != nil, // session_id
-              let msgType = try? r.readByte(),
-              msgType == 50, // SSH_MSG_USERAUTH_REQUEST
-              let username = try? r.readString(),
-              let service = try? r.readString(),
-              service == "ssh-connection" else {
-            return nil
-        }
-        return username
     }
 
     private static func extractHostAndPort(fromDestination rawDest: String) -> (host: String, port: Int?) {

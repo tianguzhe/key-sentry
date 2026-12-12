@@ -82,10 +82,15 @@ struct VaultGateView: View {
                             }
 
                             if !confirmPassword.isEmpty && password != confirmPassword {
-                                Label("两次输入的密码不一致", systemImage: "exclamationmark.circle")
-                                    .font(.ksDetail)
-                                    .foregroundStyle(Color.ksDanger)
+                                WorkspaceErrorLabel(message: "两次输入的密码不一致")
                             }
+
+                            // Private keys live only in the vault, so a forgotten master password loses every key.
+                            Label("主密码无法找回或重置。忘记后，保险库中的密钥将无法恢复。创建后请在「备份与导出」中导出一份备份。",
+                                  systemImage: "exclamationmark.triangle")
+                                .font(.ksDetail)
+                                .foregroundStyle(Color.ksWarning)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
 
                         if let error = appState.gateError {

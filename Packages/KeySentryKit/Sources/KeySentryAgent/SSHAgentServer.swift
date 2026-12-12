@@ -11,6 +11,8 @@ public struct SigningApprovalRequest: Sendable, Identifiable {
     public let caller: AgentCallerInfo
     public let policy: ApprovalPolicy
     public let requestedAt: Date
+    /// When the agent stops waiting and denies the request; nil when the producer did not set a deadline.
+    public let expiresAt: Date?
 
     public init(
         id: UUID = UUID(),
@@ -20,7 +22,8 @@ public struct SigningApprovalRequest: Sendable, Identifiable {
         keyFingerprint: String,
         caller: AgentCallerInfo,
         policy: ApprovalPolicy,
-        requestedAt: Date = Date()
+        requestedAt: Date = Date(),
+        expiresAt: Date? = nil
     ) {
         self.id = id
         self.keyID = keyID
@@ -30,6 +33,7 @@ public struct SigningApprovalRequest: Sendable, Identifiable {
         self.caller = caller
         self.policy = policy
         self.requestedAt = requestedAt
+        self.expiresAt = expiresAt
     }
 }
 
@@ -57,6 +61,20 @@ public enum SSHAgentError: Error, LocalizedError, Sendable {
 }
 
 /// Thread-safe state actor backing the SSH Agent.
+/// A local client is waiting for the locked vault; shown to the user as an unlock prompt.
+public struct AgentUnlockRequest: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    /// The app the request is attributed to (e.g. "Terminal", "Code"); declining quiets this source for a while.
+    public let source: String
+    public let callerChain: String
+
+    public init(id: UUID = UUID(), source: String, callerChain: String) {
+        self.id = id
+        self.source = source
+        self.callerChain = callerChain
+    }
+}
+
 public actor SSHAgentCoordinator {
     /// Scope of a time-limited approval: the key, the calling program and the destination. The destination is the
     /// host key proven via session-bind when available, otherwise the argv-derived target (best effort for
@@ -83,16 +101,104 @@ public actor SSHAgentCoordinator {
     private var approvalHandler: (@Sendable (SigningApprovalRequest) async -> SigningApprovalOutcome)?
     private var auditHandler: (@Sendable (SigningAuditEntry) async -> Void)?
 
-    public init(approvalTimeout: Duration = .seconds(60)) {
+    // Unlock-on-demand. All clients waiting while locked share one prompt and are answered together.
+    private let unlockWaitTimeout: Duration
+    /// After the user declines, the same source is answered immediately (as locked) for this long, so background
+    /// tools such as an editor's periodic `git fetch` cannot keep raising the prompt.
+    private let unlockDeclineQuietPeriod: Duration
+    private var unlockRequestHandler: (@Sendable (AgentUnlockRequest?) async -> Void)?
+    private var pendingUnlock: AgentUnlockRequest?
+    private var unlockWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var quietUnlockSources: [String: ContinuousClock.Instant] = [:]
+    /// Show/withdraw notifications are chained so the UI can never receive a withdrawal before its prompt.
+    private var unlockNotification: Task<Void, Never>?
+
+    public init(approvalTimeout: Duration = .seconds(60), unlockWaitTimeout: Duration = .seconds(60),
+                unlockDeclineQuietPeriod: Duration = .seconds(300)) {
         self.approvalTimeout = approvalTimeout
+        self.unlockWaitTimeout = unlockWaitTimeout
+        self.unlockDeclineQuietPeriod = unlockDeclineQuietPeriod
     }
 
+    /// - Parameter unlockRequest: Called with a request when a local client starts waiting for the locked vault,
+    ///   and with nil once nobody waits any more (unlocked, declined, timed out or the clients went away).
+    ///   Without it, a locked agent answers immediately with no identities.
     public func setHandlers(
         approval: (@Sendable (SigningApprovalRequest) async -> SigningApprovalOutcome)?,
-        audit: (@Sendable (SigningAuditEntry) async -> Void)?
+        audit: (@Sendable (SigningAuditEntry) async -> Void)?,
+        unlockRequest: (@Sendable (AgentUnlockRequest?) async -> Void)? = nil
     ) {
         self.approvalHandler = approval
         self.auditHandler = audit
+        self.unlockRequestHandler = unlockRequest
+    }
+
+    /// Holds a local client's request while the vault is locked and asks the user to unlock, like 1Password does.
+    /// - Returns: true once the vault is unlocked; false right away for forwarded requests, without a handler, or
+    ///   while the source is quiet after a decline; false after `unlockWaitTimeout`, a decline or cancellation.
+    public func awaitUnlock(for caller: AgentCallerInfo, bindings: [SessionBinding]) async -> Bool {
+        if isUnlocked { return true }
+        // A forwarded channel is driven by a remote host. Letting it raise a master-password prompt on this Mac
+        // would let any server the user hops through solicit the password.
+        guard !bindings.contains(where: \.isForwarding), unlockRequestHandler != nil else { return false }
+        let source = caller.sourceApplication ?? caller.parentChain.last ?? caller.processName
+        if let quietUntil = quietUnlockSources[source], quietUntil > .now { return false }
+
+        let waiterID = UUID()
+        let timeout = unlockWaitTimeout
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            self.finishUnlockWait(waiterID, unlocked: false)
+        }
+        defer { timer.cancel() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                unlockWaiters[waiterID] = continuation
+                if Task.isCancelled {
+                    finishUnlockWait(waiterID, unlocked: false)
+                } else if pendingUnlock == nil {
+                    let request = AgentUnlockRequest(source: source, callerChain: caller.chainDescription)
+                    pendingUnlock = request
+                    notifyUnlockHandler(request)
+                }
+            }
+        } onCancel: {
+            Task { await self.finishUnlockWait(waiterID, unlocked: false) }
+        }
+    }
+
+    /// The user dismissed the prompt: every waiter is answered as locked and that source stays quiet for a while.
+    public func declineUnlock(_ requestID: UUID) {
+        guard let request = pendingUnlock, request.id == requestID else { return }
+        quietUnlockSources[request.source] = .now + unlockDeclineQuietPeriod
+        resolveAllUnlockWaiters(unlocked: false)
+    }
+
+    private func finishUnlockWait(_ waiterID: UUID, unlocked: Bool) {
+        unlockWaiters.removeValue(forKey: waiterID)?.resume(returning: unlocked)
+        if unlockWaiters.isEmpty { withdrawUnlockPrompt() }
+    }
+
+    private func resolveAllUnlockWaiters(unlocked: Bool) {
+        let waiters = unlockWaiters
+        unlockWaiters.removeAll()
+        for continuation in waiters.values { continuation.resume(returning: unlocked) }
+        withdrawUnlockPrompt()
+    }
+
+    private func withdrawUnlockPrompt() {
+        guard pendingUnlock != nil else { return }
+        pendingUnlock = nil
+        notifyUnlockHandler(nil)
+    }
+
+    private func notifyUnlockHandler(_ request: AgentUnlockRequest?) {
+        guard let handler = unlockRequestHandler else { return }
+        let previous = unlockNotification
+        unlockNotification = Task {
+            await previous?.value
+            await handler(request)
+        }
     }
 
     public func updateKeys(
@@ -124,11 +230,10 @@ public actor SSHAgentCoordinator {
             revisions[$0.key.keyID] != nil && revisions[$0.key.keyID] == approvalRevisions[$0.key.keyID]
         }
         approvalRevisions = revisions
-    }
-
-    public func clearApprovalCache() {
-        approvalCache.removeAll()
-        approvalRevisions = approvalRevisions.mapValues { _ in UUID() }
+        if unlocked {
+            quietUnlockSources.removeAll()
+            resolveAllUnlockWaiters(unlocked: true)
+        }
     }
 
     /// Resolves the dynamic Git identity route matching `caller` (if any).
@@ -447,7 +552,9 @@ public actor SSHAgentCoordinator {
             keyAlgorithm: key.algorithm.displayName,
             keyFingerprint: key.fingerprintSHA256,
             caller: caller,
-            policy: cacheKey == nil ? .alwaysAsk : key.approvalPolicy
+            policy: cacheKey == nil ? .alwaysAsk : key.approvalPolicy,
+            expiresAt: Date().addingTimeInterval(Double(approvalTimeout.components.seconds)
+                + Double(approvalTimeout.components.attoseconds) / 1e18)
         )
         let timeout = approvalTimeout
         let outcome = await withTaskGroup(of: SigningApprovalOutcome.self) { group in
@@ -491,33 +598,74 @@ public actor SSHAgentCoordinator {
         decision: SigningDecision
     ) async {
         guard let auditHandler else { return }
-        let targetHost = caller.signingPurpose == .sshLogin && !caller.targetHost.isEmpty ? caller.targetHost : nil
-        let detailChain = [
-            caller.isForwarded ? "⚠️ 来自 Agent 转发" : nil,
-            caller.signingPurpose == .sshLogin ? caller.intentSummary : caller.signingPurpose.label,
-            targetHost,
-            caller.signingPurpose == .sshLogin && !caller.targetDetail.isEmpty ? caller.targetDetail : nil,
-            caller.matchedGitRoute.map { "路由：\($0)" },
-            caller.boundHostKeyFingerprint.isEmpty ? nil : "主机密钥 \(caller.boundHostKeyFingerprint)",
-            caller.chainDescription,
-        ].compactMap { $0 }.joined(separator: " · ")
+        let entry = SigningAuditEntry(caller: caller, keyID: keyID, keyName: keyName, keyFingerprint: fingerprint,
+                                      decision: decision)
+        await auditHandler(entry)
+    }
+}
 
-        let entry = SigningAuditEntry(
+extension SigningAuditEntry {
+    /// Records what the agent knew about `caller` when it decided on a signing request.
+    public init(caller: AgentCallerInfo, keyID: UUID?, keyName: String, keyFingerprint: String,
+                decision: SigningDecision, timestamp: Date = Date()) {
+        let isLogin = caller.signingPurpose == .sshLogin
+        let targetHost = isLogin && !caller.targetHost.isEmpty ? caller.targetHost : nil
+        let targetDetail = isLogin && !caller.targetDetail.isEmpty ? caller.targetDetail : nil
+        let routeDetail = caller.matchedGitRoute.map { "路由：\($0)" }
+        let hostKey = caller.boundHostKeyFingerprint.isEmpty ? nil : caller.boundHostKeyFingerprint
+        let intentSummary = isLogin ? caller.intentSummary : caller.signingPurpose.label
+        // Git commands put "仓库：<repo>" in targetDetail; the repository is recorded on its own instead.
+        let repository = isLogin && !caller.gitRepository.isEmpty ? caller.gitRepository : nil
+        let operationDetail = [repository == nil ? targetDetail : nil, routeDetail].compactMap { $0 }.joined(separator: " · ")
+
+        self.init(
+            timestamp: timestamp,
             keyID: keyID,
             keyName: keyName,
-            keyFingerprint: fingerprint,
+            keyFingerprint: keyFingerprint,
             callerProcess: caller.processName,
             callerPath: caller.commandLine.isEmpty ? caller.executablePath : caller.commandLine,
-            callerChain: detailChain,
+            callerChain: [
+                caller.isForwarded ? "⚠️ 来自 Agent 转发" : nil,
+                intentSummary,
+                targetHost,
+                targetDetail,
+                routeDetail,
+                hostKey.map { "主机密钥 \($0)" },
+                caller.chainDescription,
+            ].compactMap { $0 }.joined(separator: " · "),
             callerPID: caller.pid,
             decision: decision,
             targetHost: targetHost,
             purpose: caller.signingPurpose,
             verifiedCaller: caller.verifiedIdentity,
-            usesDefaultSSHConfig: caller.signingPurpose == .sshLogin ? caller.usesDefaultDestinationConfig : nil,
-            sourceApplication: caller.sourceApplication
+            usesDefaultSSHConfig: isLogin ? caller.usesDefaultDestinationConfig : nil,
+            sourceApplication: caller.sourceApplication,
+            context: SigningAuditContext(
+                isForwarded: caller.isForwarded,
+                actionKind: SigningAuditActionKind(caller.requestKind),
+                intentSummary: intentSummary,
+                repository: repository,
+                operationDetail: operationDetail.isEmpty ? nil : operationDetail,
+                hostKeyFingerprint: hostKey,
+                processChain: (caller.parentChain.isEmpty ? [caller.processName] : caller.parentChain).filter { !$0.isEmpty }
+            )
         )
-        await auditHandler(entry)
+    }
+}
+
+extension SigningAuditActionKind {
+    init(_ kind: SSHRequestKind) {
+        switch kind {
+        case .gitPush: self = .gitPush
+        case .gitFetch: self = .gitFetch
+        case .gitTest: self = .gitTest
+        case .git: self = .git
+        case .login: self = .login
+        case .remoteCommand: self = .remoteCommand
+        case .transfer: self = .transfer
+        case .unknown: self = .unknown
+        }
     }
 }
 
@@ -773,7 +921,11 @@ public final class SSHAgentServer: @unchecked Sendable {
             switch msgType {
             case msgRequestIdentities:
                 let currentBindings = bindings
-                let identities = runBlocking { await coordinator.advertisedIdentities(for: caller, bindings: currentBindings) }
+                // Watching the socket ends the unlock wait as soon as the client gives up (e.g. Ctrl-C).
+                let identities = runBlocking(watching: fd) {
+                    _ = await coordinator.awaitUnlock(for: caller, bindings: currentBindings)
+                    return await coordinator.advertisedIdentities(for: caller, bindings: currentBindings)
+                }
                 var w = SSHWireWriter()
                 w.writeByte(msgIdentitiesAnswer)
                 w.writeUInt32(UInt32(identities.count))

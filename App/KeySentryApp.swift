@@ -160,6 +160,11 @@ struct KeySentryApp: App {
                 exit(EXIT_SUCCESS)
             }
         }
+        state.onUnlockPromptChanged = { prompt in
+            SigningApprovalPanelController.shared.syncUnlock(prompt: prompt, appState: state) { id in
+                state.dismissUnlockPrompt(id)
+            }
+        }
         state.onPendingApprovalChanged = { req in
             SigningApprovalPanelController.shared.sync(request: req, appState: state, configuredHost: req.flatMap { state.configuredHost(for: $0) }) { outcome, id in
                 state.resolvePendingApproval(outcome, requestID: id)
@@ -354,8 +359,15 @@ enum KeySentryMenuBarIcon {
 final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
     static let shared = SigningApprovalPanelController()
 
+    /// What the panel shows. Approvals need an unlocked vault and unlock prompts a locked one, so they never
+    /// compete; tracking the kind keeps one flow from dismissing the other's panel.
+    private enum Content: Equatable {
+        case approval(UUID)
+        case unlock(UUID)
+    }
+
     private var panel: NSPanel?
-    private var currentRequestID: UUID?
+    private var current: Content?
     private var onCloseDeny: (() -> Void)?
     private var pinnedTopY: CGFloat?
 
@@ -366,10 +378,35 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         resolve: @escaping @MainActor (SigningApprovalOutcome, UUID) -> Void
     ) {
         guard let request else {
-            dismiss()
+            if case .approval = current { dismiss() }
             return
         }
-        if currentRequestID == request.id, let panel {
+        present(.approval(request.id), takesKeyboard: false, onClose: { resolve(.deny, request.id) }) { arrowCenterX in
+            SigningApprovalModal(request: request, appState: appState, configuredHost: configuredHost,
+                                 arrowCenterX: arrowCenterX) { outcome in
+                resolve(outcome, request.id)
+            }
+        }
+    }
+
+    /// Shows or withdraws the master-password prompt for a client waiting on the locked vault.
+    func syncUnlock(prompt: UnlockPrompt?, appState: AppState, close: @escaping @MainActor (UUID) -> Void) {
+        guard let prompt else {
+            if case .unlock = current { dismiss() }
+            return
+        }
+        present(.unlock(prompt.id), takesKeyboard: true, onClose: { close(prompt.id) }) { arrowCenterX in
+            AgentUnlockPrompt(request: prompt.agentRequest, appState: appState, arrowCenterX: arrowCenterX) { close(prompt.id) }
+        }
+    }
+
+    private func present<Body: View>(
+        _ content: Content,
+        takesKeyboard: Bool,
+        onClose: @escaping () -> Void,
+        @ViewBuilder body: (CGFloat) -> Body
+    ) {
+        if current == content, let panel {
             positionUnderMenuBar(panel)
             panel.orderFrontRegardless()
             return
@@ -378,16 +415,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
 
         let placement = computePlacement(panelWidth: 430)
 
-        let hosting = NSHostingController(
-            rootView: SigningApprovalModal(
-                request: request,
-                appState: appState,
-                configuredHost: configuredHost,
-                arrowCenterX: placement.arrowCenterX
-            ) { outcome in
-                resolve(outcome, request.id)
-            }
-        )
+        let hosting = NSHostingController(rootView: body(placement.arrowCenterX))
         // Size the panel from the SwiftUI content: the forwarded-agent warning and host-key rows make its height vary.
         hosting.sizingOptions = [.preferredContentSize]
         let newPanel = ApprovalPopoverPanel(
@@ -417,8 +445,8 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         positionUnderMenuBar(newPanel)
 
         self.panel = newPanel
-        self.currentRequestID = request.id
-        self.onCloseDeny = { resolve(.deny, request.id) }
+        self.current = content
+        self.onCloseDeny = onClose
 
         // Subtle QuietLock-style drop-in from just beneath the menu bar.
         let targetFrame = newPanel.frame
@@ -426,7 +454,12 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         startFrame.origin.y += 8
         newPanel.setFrame(startFrame, display: false)
         newPanel.alphaValue = 0
-        newPanel.orderFrontRegardless()
+        if takesKeyboard {
+            // Typing a password needs key focus; the panel stays non-activating, so the user's app keeps its place.
+            newPanel.makeKeyAndOrderFront(nil)
+        } else {
+            newPanel.orderFrontRegardless()
+        }
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
@@ -438,7 +471,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
 
     func dismiss() {
         onCloseDeny = nil
-        currentRequestID = nil
+        current = nil
         pinnedTopY = nil
         if let panel {
             panel.delegate = nil
@@ -464,7 +497,7 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         let deny = onCloseDeny
         onCloseDeny = nil
-        currentRequestID = nil
+        current = nil
         pinnedTopY = nil
         panel = nil
         deny?()
@@ -608,8 +641,7 @@ struct MenuBarContentView: View {
                         .padding(.bottom, 3)
                     ForEach(appState.payload.keys.prefix(4)) { key in
                         Button {
-                            NSPasteboard.general.clearContents()
-                            if NSPasteboard.general.setString(key.publicKeyLine, forType: .string) {
+                            if WorkspaceClipboard.copy(key.publicKeyLine) {
                                 copiedKeyID = key.id
                             }
                         } label: {
@@ -646,6 +678,12 @@ struct MenuBarContentView: View {
                 if appState.isUnlocked {
                     Button("锁定", systemImage: "lock") {
                         Task { await appState.lockVault(reason: "已手动锁定保险库") }
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                } else if appState.isInitialized {
+                    Button("解锁…", systemImage: "lock.open") {
+                        dismissMenuBarPopover()
+                        appState.showUnlockPrompt()
                     }
                     .buttonStyle(WorkspaceButtonStyle())
                 }

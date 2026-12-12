@@ -36,29 +36,54 @@ public struct RemoteSSHAuditReport: Sendable, Equatable {
 
 public enum RemoteSSHError: Error, LocalizedError, Sendable {
     case commandFailed(String)
-    case hostIdentityVerificationFailed(String, KnownHostEndpoint?)
+    /// `endpoint` is resolved only for host-identity failures, where it seeds the fingerprint comparison.
+    case connectionFailed(SSHFailureReason, details: String, endpoint: KnownHostEndpoint?)
     case knownHostsChanged
-    case unreadableKnownHosts
+    case knownHostsBusy
 
     public var errorDescription: String? {
         switch self {
         case .commandFailed(let msg): return "远端 SSH 执行失败：\(msg)"
-        case .hostIdentityVerificationFailed(let details, _):
-            return details.isEmpty ? SSHPreAuthenticationFailure.hostIdentity.message
-                : "\(SSHPreAuthenticationFailure.hostIdentity.message)\n\(details)"
+        case .connectionFailed(let reason, let details, _):
+            return details.isEmpty ? reason.message : "\(reason.message)\n\(details)"
         case .knownHostsChanged: return "known_hosts 已发生变化，请刷新后重试。"
-        case .unreadableKnownHosts: return "无法读取 known_hosts 的文本内容。"
+        case .knownHostsBusy: return "另一项 known_hosts 修改正在进行，请稍后重试。"
         }
     }
 }
 
-public enum SSHPreAuthenticationFailure: Sendable, Equatable {
-    case hostIdentity, network
+/// Why an `ssh` run failed, recognized from OpenSSH's client messages so the UI can name the cause and the fix.
+public enum SSHFailureReason: Sendable, Equatable {
+    /// No saved key for this host and port: a first connection, not a changed key.
+    case hostUnknown
+    case hostKeyChanged
+    case hostKeyAlgorithmMismatch(serverOffers: String)
+    case nameResolution
+    case connectionRefused
+    case timedOut
+    /// Closed before authentication. A 198.18.0.0/15 peer means a local proxy answered DNS with a Fake-IP.
+    case connectionClosed(viaProxyFakeIP: Bool)
+    case publicKeyRejected
+
+    /// Host-identity failures are the ones a fingerprint comparison can explain.
+    public var involvesHostIdentity: Bool { self == .hostUnknown || self == .hostKeyChanged }
+
+    /// Every reason except a rejected key stops ssh before any user key is tried, so trying more keys is pointless.
+    public var precedesAuthentication: Bool { self != .publicKeyRejected }
 
     public var message: String {
         switch self {
-        case .hostIdentity: "主机密钥校验失败，尚未尝试用户密钥"
-        case .network: "未能连接服务器，尚未尝试用户密钥"
+        case .hostUnknown: "尚未信任此主机（首次连接），尚未尝试用户密钥"
+        case .hostKeyChanged: "主机密钥与本机记录不一致，尚未尝试用户密钥"
+        case .hostKeyAlgorithmMismatch(let offers):
+            "主机密钥算法不兼容：服务器只提供 \(offers)，与本机 SSH 配置允许的算法不匹配"
+        case .nameResolution: "无法解析主机名，请检查地址拼写或 DNS 设置"
+        case .connectionRefused: "连接被拒绝：该端口没有开放，或服务器上的 sshd 未运行"
+        case .timedOut: "连接超时：网络不通，或被防火墙拦截"
+        case .connectionClosed(true):
+            "连接在认证前被关闭：目标被解析为代理 Fake-IP（198.18.0.0/15），请检查本机代理的规则或 DNS"
+        case .connectionClosed(false): "连接在认证前被服务器关闭：可能是防火墙、fail2ban 或 sshd 的访问限制"
+        case .publicKeyRejected: "服务器拒绝了公钥：公钥可能尚未部署到服务器，或登录用户名不正确"
         }
     }
 }
@@ -103,6 +128,13 @@ public struct KnownHostKeyComparison: Sendable {
     public let endpoint: KnownHostEndpoint
     public let remoteKeys: [Key]
     public let localKeys: [Key]
+    /// Saved host-key lines that name this endpoint exactly and disagree with what it presents now, i.e. the
+    /// records to drop once the new key is verified out of band. Empty when the endpoint presents a revoked key:
+    /// removing records must never be offered as a way around an explicit revocation.
+    public let staleRecordIDs: Set<KnownHostRecord.ID>
+    /// Addresses of saved host keys for the same host on other ports. OpenSSH trusts each host *and* port
+    /// separately, so these explain why a host the user has "already trusted" still fails on this port.
+    public let otherPortAddresses: [String]
 }
 
 public struct SSHConnectivityResult: Sendable, Equatable {
@@ -113,7 +145,7 @@ public struct SSHConnectivityResult: Sendable, Equatable {
     public var summary: String
     public var rawOutput: String
     public var verifiedHostKeyFingerprint: String?
-    public var preAuthenticationFailure: SSHPreAuthenticationFailure?
+    public var failureReason: SSHFailureReason?
 
     public init(
         succeeded: Bool,
@@ -123,7 +155,7 @@ public struct SSHConnectivityResult: Sendable, Equatable {
         summary: String,
         rawOutput: String,
         verifiedHostKeyFingerprint: String? = nil,
-        preAuthenticationFailure: SSHPreAuthenticationFailure? = nil
+        failureReason: SSHFailureReason? = nil
     ) {
         self.succeeded = succeeded
         self.target = target
@@ -132,7 +164,7 @@ public struct SSHConnectivityResult: Sendable, Equatable {
         self.summary = summary
         self.rawOutput = rawOutput
         self.verifiedHostKeyFingerprint = verifiedHostKeyFingerprint
-        self.preAuthenticationFailure = preAuthenticationFailure
+        self.failureReason = failureReason
     }
 }
 
@@ -163,8 +195,9 @@ public enum RemoteSSHTools {
     static func compareKnownHostKeys(at endpoint: KnownHostEndpoint, local records: [KnownHostRecord],
                                      scanOutput: String) -> KnownHostKeyComparison {
         let local = records.filter { $0.applies(to: endpoint) && $0.fingerprint != nil }
+        var scanned = Set<String>()
         let observed = KnownHostsFile.parse(Data(scanOutput.utf8)).filter {
-            $0.kind == .hostKey && !$0.isDuplicate && $0.applies(to: endpoint) && $0.fingerprint != nil
+            $0.kind == .hostKey && $0.applies(to: endpoint) && $0.fingerprint.map { scanned.insert($0).inserted } == true
         }
         let savedKeys = local.filter { $0.kind == .hostKey }
         let revoked = local.filter { $0.kind == .revoked }
@@ -183,6 +216,7 @@ public enum RemoteSSHTools {
             return .init(algorithm: key.keyType, fingerprint: fingerprint, status: status)
         }
         var shown = Set<String>()
+        var stale = Set<KnownHostRecord.ID>()
         let localKeys: [KnownHostKeyComparison.Key] = local.compactMap { key in
             guard let fingerprint = key.fingerprint else { return nil }
             let peers = observed.filter { $0.keyType == key.keyType }
@@ -198,10 +232,31 @@ public enum RemoteSSHTools {
             } else {
                 status = peers.isEmpty ? .notObserved : .different
             }
+            if status == .different && key.namesExactly(endpoint) { stale.insert(key.id) }
             let item = KnownHostKeyComparison.Key(algorithm: key.keyType, fingerprint: fingerprint, status: status)
             return shown.insert(item.id).inserted ? item : nil
         }
-        return KnownHostKeyComparison(endpoint: endpoint, remoteKeys: remoteKeys, localKeys: localKeys)
+        let presentsRevokedKey = remoteKeys.contains { $0.status == .revoked }
+        return KnownHostKeyComparison(endpoint: endpoint, remoteKeys: remoteKeys, localKeys: localKeys,
+                                      staleRecordIDs: presentsRevokedKey ? [] : stale,
+                                      otherPortAddresses: otherPortAddresses(of: endpoint, in: records))
+    }
+
+    private static func otherPortAddresses(of endpoint: KnownHostEndpoint, in records: [KnownHostRecord]) -> [String] {
+        // A hashed name reveals nothing until a guess matches it; only the default port is worth guessing.
+        let defaultPort = KnownHostEndpoint(host: endpoint.host).flatMap { $0 == endpoint ? nil : $0 }
+        let addresses = records.filter { $0.kind == .hostKey || $0.kind == .certificate }.flatMap { record in
+            record.hosts.compactMap { pattern -> String? in
+                if pattern.hasPrefix("|1|") {
+                    guard let defaultPort, KnownHostRecord.pattern(pattern, namesExactly: defaultPort) else { return nil }
+                    return defaultPort.address
+                }
+                guard let named = KnownHostEndpoint(recordHost: pattern), named.host == endpoint.host,
+                      named.port != endpoint.port else { return nil }
+                return named.address
+            }
+        }
+        return Set(addresses).sorted()
     }
 
     /// Parses unhashed hosts from `~/.ssh/known_hosts` and merges user/port hints from `~/.ssh/config`.
@@ -223,19 +278,14 @@ public enum RemoteSSHTools {
             if seen.insert(target.id).inserted { targets.append(target) }
         }
 
-        // First include known_hosts entries
-        let knownURL = sshDirectory.appendingPathComponent("known_hosts")
-        if let file = try? KeyFileSnapshot.read(at: knownURL), let text = String(data: file.data, encoding: .utf8) {
-            for rawLine in text.components(separatedBy: .newlines) {
-                guard let hostField = knownHostField(in: rawLine) else { continue }
-                for token in rawLine[hostField].split(separator: ",") {
-                    if let entry = parseKnownHost(token) {
-                        let accounts = byHost[entry.host.lowercased()]?.filter { $0.port == entry.port } ?? []
-                        if accounts.isEmpty { addTarget(host: entry.host, port: entry.port, source: "known_hosts") }
-                        for account in accounts {
-                            addTarget(host: entry.host, port: entry.port, source: "known_hosts", entry: account)
-                        }
-                    }
+        // First include hosts that have a saved host key; CA and revocation markers do not name a reachable server.
+        let records = (try? KnownHostsFile.load(from: sshDirectory.appendingPathComponent("known_hosts")).records) ?? []
+        for record in records where record.kind == .hostKey || record.kind == .certificate {
+            for endpoint in record.hosts.compactMap(KnownHostEndpoint.init(recordHost:)) {
+                let accounts = byHost[endpoint.host]?.filter { $0.port == endpoint.port } ?? []
+                if accounts.isEmpty { addTarget(host: endpoint.host, port: endpoint.port, source: "known_hosts") }
+                for account in accounts {
+                    addTarget(host: endpoint.host, port: endpoint.port, source: "known_hosts", entry: account)
                 }
             }
         }
@@ -251,56 +301,6 @@ public enum RemoteSSHTools {
             if a.isGitService != b.isGitService { return a.isGitService }
             return (a.host, a.port, a.user, a.alias ?? "") < (b.host, b.port, b.user, b.alias ?? "")
         }
-    }
-
-    /// Removes only exact, unhashed host-key entries for the selected address and port.
-    @discardableResult
-    public static func removeKnownHost(
-        _ target: KnownHostTarget,
-        sshDirectory: URL = KeySentryPaths.sshDirectory,
-        backupDirectory: URL? = nil
-    ) throws -> Bool {
-        let file = try KnownHostsFile.load(from: sshDirectory.appendingPathComponent("known_hosts"))
-        guard let text = String(data: file.original, encoding: .utf8) else {
-            throw RemoteSSHError.unreadableKnownHosts
-        }
-        var changed = false
-        let updated = text.utf8.split(separator: 0x0A, omittingEmptySubsequences: false).compactMap { bytes -> String? in
-            var line = String(decoding: bytes, as: UTF8.self)
-            guard let field = knownHostField(in: line) else { return line }
-            let entries = line[field].split(separator: ",", omittingEmptySubsequences: false)
-            let remaining = entries.filter { token in
-                guard let entry = parseKnownHost(token) else { return true }
-                return !(entry.port == target.port && entry.host.lowercased() == target.host.lowercased())
-            }
-            guard remaining.count != entries.count else { return line }
-            changed = true
-            guard !remaining.isEmpty else { return nil }
-            line.replaceSubrange(field, with: remaining.joined(separator: ","))
-            return line
-        }
-        guard changed else { return false }
-        try file.replace(with: Data(updated.joined(separator: "\n").utf8), backupTo: backupDirectory)
-        return true
-    }
-
-    private static func knownHostField(in line: String) -> Range<String.Index>? {
-        guard let start = line.firstIndex(where: { !$0.isWhitespace }),
-              !["#", "@", "|"].contains(line[start]),
-              let end = line[start...].firstIndex(where: \.isWhitespace),
-              !line[end...].allSatisfy(\.isWhitespace) else { return nil }
-        return start..<end
-    }
-
-    private static func parseKnownHost(_ token: Substring) -> (host: String, port: Int)? {
-        guard !token.isEmpty else { return nil }
-        guard token.hasPrefix("[") else { return (String(token), 22) }
-        guard let closing = token.firstIndex(of: "]") else { return nil }
-        let host = token[token.index(after: token.startIndex)..<closing]
-        let suffix = token[token.index(after: closing)...]
-        guard !host.isEmpty, suffix.hasPrefix(":"), let port = Int(suffix.dropFirst()),
-              (1...65_535).contains(port) else { return nil }
-        return (String(host), port)
     }
 
     /// Automatically probes vault keys in small batches (<= 4 per SSH connection) using KeySentry Agent
@@ -376,9 +376,9 @@ public enum RemoteSSHTools {
             let acceptedFP = authenticatedKeyFingerprint(from: res.stderr)
             let matchedKey = acceptedFP.flatMap { fp in batch.first(where: { $0.fingerprintSHA256 == fp }) }
             let cleanBanner = stripSSHDebugLines(from: [res.stdout, res.stderr].filter { !$0.isEmpty }.joined(separator: "\n"))
-            if let failure = preAuthenticationFailure(in: res.stderr) {
+            if let failure = failureReason(in: res.stderr), failure.precedesAuthentication {
                 return SSHConnectivityResult(succeeded: false, target: "\(user)@\(host):\(port)", keyName: "自动匹配",
-                                             summary: failure.message, rawOutput: cleanBanner, preAuthenticationFailure: failure)
+                                             summary: failure.message, rawOutput: cleanBanner, failureReason: failure)
             }
 
             let eval = evaluateConnectivityOutput(
@@ -419,16 +419,47 @@ public enum RemoteSSHTools {
         )
     }
 
-    static func preAuthenticationFailure(in stderr: String) -> SSHPreAuthenticationFailure? {
+    static func failureReason(in stderr: String) -> SSHFailureReason? {
         guard !stderr.split(whereSeparator: \.isNewline).contains(where: isCompletedPublicKeyAuth) else { return nil }
         let text = stderr.lowercased()
-        if text.contains("host key verification failed") || text.contains("remote host identification has changed") {
-            return .hostIdentity
+        // Host identity first: ssh aborts there, so any later text cannot be the cause.
+        if text.contains("remote host identification has changed") || text.contains("has changed and you have requested strict checking") {
+            return .hostKeyChanged
         }
-        if ["could not resolve hostname", "operation timed out", "connection refused", "connection timed out"].contains(where: text.contains) {
-            return .network
+        if text.contains("host key verification failed") { return .hostUnknown }
+        if text.contains("no matching host key type found") {
+            let offers = text.range(of: "their offer: ").map { text[$0.upperBound...].prefix { !$0.isNewline } } ?? ""
+            return .hostKeyAlgorithmMismatch(serverOffers: offers.isEmpty ? "未知算法" : String(offers))
+        }
+        if text.contains("could not resolve hostname") { return .nameResolution }
+        if text.contains("connection refused") { return .connectionRefused }
+        if text.contains("operation timed out") || text.contains("connection timed out") { return .timedOut }
+        if text.contains("permission denied (publickey") { return .publicKeyRejected }
+        if ["connection closed by ", "connection reset by ", "kex_exchange_identification"].contains(where: text.contains) {
+            return .connectionClosed(viaProxyFakeIP: connectedPeers(in: text).contains(where: isProxyFakeIP))
         }
         return nil
+    }
+
+    /// Addresses ssh reports for the peer. "closed by remote host" names none, so every mention is collected,
+    /// including the `-v` line "connecting to <host> [<address>]".
+    private static func connectedPeers(in text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            for marker in ["connection closed by ", "connection reset by "] {
+                if let range = line.range(of: marker) {
+                    return String(line[range.upperBound...].prefix { !$0.isWhitespace })
+                }
+            }
+            guard line.contains("connecting to "), let open = line.lastIndex(of: "["), let close = line.lastIndex(of: "]"),
+                  open < close else { return nil }
+            return String(line[line.index(after: open)..<close])
+        }
+    }
+
+    /// 198.18.0.0/15 is reserved for benchmarking (RFC 2544); proxies with Fake-IP DNS hand out addresses from it.
+    private static func isProxyFakeIP(_ address: String) -> Bool {
+        let octets = address.split(separator: ".").compactMap { UInt8($0) }
+        return octets.count == 4 && octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
     }
 
     public static func extractAcceptedKeyFingerprint(from sshVerboseOutput: String) -> String? {
@@ -541,9 +572,9 @@ public enum RemoteSSHTools {
     static func evaluateBoundKeyAuthentication(key: ManagedSSHKey, target: String, exitCode: Int32,
                                                stdout: String, stderr: String, isGitService: Bool) -> SSHConnectivityResult {
         let cleanBanner = stripSSHDebugLines(from: [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n"))
-        if let failure = preAuthenticationFailure(in: stderr) {
+        if let failure = failureReason(in: stderr) {
             return SSHConnectivityResult(succeeded: false, target: target, keyName: key.name,
-                                         summary: failure.message, rawOutput: cleanBanner, preAuthenticationFailure: failure)
+                                         summary: failure.message, rawOutput: cleanBanner, failureReason: failure)
         }
         guard stderr.split(whereSeparator: \.isNewline).contains(where: isCompletedPublicKeyAuth) else {
             return SSHConnectivityResult(succeeded: false, target: target, keyName: key.name,
@@ -648,13 +679,15 @@ public enum RemoteSSHTools {
         }
 
         let errMsg = combined.isEmpty ? "连接失败（退出码 \(exitCode)）" : combined
+        let reason = failureReason(in: combined)
         return SSHConnectivityResult(
             succeeded: false,
             target: target,
             keyName: keyName,
             matchedKeyID: nil,
-            summary: "认证或连接失败（退出码 \(exitCode)）",
-            rawOutput: errMsg
+            summary: reason?.message ?? "认证或连接失败（退出码 \(exitCode)）",
+            rawOutput: errMsg,
+            failureReason: reason
         )
     }
 
@@ -686,6 +719,37 @@ public enum RemoteSSHTools {
         return "ssh \(portFlag)-- \(destination) \(shellSingleQuote(remoteCmd))"
     }
 
+    /// Remote shell command that revokes one public key from `~/.ssh/authorized_keys`: every line carrying the key's
+    /// base64 blob is removed (with or without options), other lines are untouched, and the original is kept as
+    /// `authorized_keys.keysentry-bak`. It does nothing when the key is absent, so re-running keeps that backup.
+    static func revokeRemoteCommand(publicKeyLine: String) -> String {
+        let blob = publicKeyLine.split(whereSeparator: \.isWhitespace).dropFirst().first.map(String.init) ?? ""
+        // An empty or odd pattern would make `grep -vF` drop every line, locking the user out of the server.
+        let base64 = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+        guard blob.count >= 32, blob.unicodeScalars.allSatisfy(base64.contains) else {
+            return "echo '无效的公钥，未做任何修改' >&2; exit 1"
+        }
+        let key = shellSingleQuote(blob)
+        return [
+            #"f="$HOME/.ssh/authorized_keys""#,
+            #"[ -f "$f" ] || { echo "没有 authorized_keys，无需撤销"; exit 0; }"#,
+            #"n=$(grep -cF -- \#(key) "$f" || true)"#,
+            #"[ "$n" -gt 0 ] || { echo "未找到旧公钥，无需撤销"; exit 0; }"#,
+            #"cp -p "$f" "$f.keysentry-bak""#,
+            #"{ grep -vF -- \#(key) "$f.keysentry-bak" || true; } > "$f.keysentry-tmp""#,
+            #"chmod 600 "$f.keysentry-tmp""#,
+            #"mv "$f.keysentry-tmp" "$f""#,
+            #"echo "已移除 $n 行旧公钥，原文件备份为 $f.keysentry-bak""#,
+        ].joined(separator: " && ")
+    }
+
+    /// Copy-pasteable command that revokes `publicKeyLine` on a server; run it while another key still logs in.
+    public static func revokeCommandSnippet(publicKeyLine: String, user: String, host: String, port: Int = 22) -> String {
+        let destination = shellSingleQuote("\(OpenSSHKeyCodec.sanitizePublicKeyComment(user))@\(OpenSSHKeyCodec.sanitizePublicKeyComment(host))")
+        let portFlag = port == 22 ? "" : "-p \(port) "
+        return "ssh \(portFlag)-- \(destination) \(shellSingleQuote(revokeRemoteCommand(publicKeyLine: publicKeyLine)))"
+    }
+
     /// Executes one-click public key deployment over an existing SSH authentication method (e.g. KeySentry Agent or current SSH session).
     public static func deployPublicKey(
         publicKeyLine: String,
@@ -712,6 +776,9 @@ public enum RemoteSSHTools {
         ]
         let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL)
         guard res.exitCode == 0 else {
+            if let failure = await connectionFailure(in: res.stderr, endpoint: { KnownHostEndpoint(host: host, port: port) }) {
+                throw failure
+            }
             throw RemoteSSHError.commandFailed(res.stderr.isEmpty ? "退出码 \(res.exitCode)" : res.stderr)
         }
         return res.stdout.contains("ALREADY_EXISTS") ? "公钥已存在于目标服务器" : "公钥已成功部署到目标服务器"
@@ -740,11 +807,8 @@ public enum RemoteSSHTools {
             "hostname",
         ]
         let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL, onLaunch: onLaunch)
-        if preAuthenticationFailure(in: res.stderr) == .hostIdentity {
-            let endpoint = await Task.detached(priority: .utility) {
-                SSHConfigManager.approvalHost(for: alias).flatMap { KnownHostEndpoint(host: $0.hostName, port: $0.port) }
-            }.value
-            throw RemoteSSHError.hostIdentityVerificationFailed(stripSSHDebugLines(from: res.stderr), endpoint)
+        if let failure = await connectionFailure(in: res.stderr, endpoint: { endpoint(forAlias: alias) }) {
+            throw failure
         }
         if diagnosePublicKey {
             if let expectedAgentFingerprint {
@@ -764,6 +828,21 @@ public enum RemoteSSHTools {
             throw RemoteSSHError.commandFailed(res.stderr.isEmpty ? "连接失败（退出码 \(res.exitCode)）" : res.stderr)
         }
         return res.stdout
+    }
+
+    /// The most specific error for a failed ssh run, or nil when OpenSSH's output names no known cause.
+    /// `endpoint` is only evaluated for host-identity failures, where it seeds the fingerprint comparison.
+    private static func connectionFailure(
+        in stderr: String, endpoint: @escaping @Sendable () -> KnownHostEndpoint?
+    ) async -> RemoteSSHError? {
+        guard let reason = failureReason(in: stderr) else { return nil }
+        // Resolving an alias reads ~/.ssh config files, so keep it off the caller's actor.
+        let resolved = reason.involvesHostIdentity ? await Task.detached(priority: .utility) { endpoint() }.value : nil
+        return .connectionFailed(reason, details: stripSSHDebugLines(from: stderr), endpoint: resolved)
+    }
+
+    private static func endpoint(forAlias alias: String) -> KnownHostEndpoint? {
+        SSHConfigManager.approvalHost(for: alias).flatMap { KnownHostEndpoint(host: $0.hostName, port: $0.port) }
     }
 
     static func authenticatedAgentKeyFingerprint(from stderr: String) -> String? {
@@ -806,6 +885,9 @@ public enum RemoteSSHTools {
         ]
         let res = try await runSSH(arguments: args, agentSocketURL: agentSocketURL, onLaunch: onLaunch)
         guard res.exitCode == 0, !res.stdout.isEmpty else {
+            if let failure = await connectionFailure(in: res.stderr, endpoint: { endpoint(forAlias: hostAlias) }) {
+                throw failure
+            }
             throw RemoteSSHError.commandFailed(res.stderr.isEmpty ? "无法读取远端 sshd 配置" : res.stderr)
         }
         let lines = res.stdout.split(separator: "\n", maxSplits: 1)

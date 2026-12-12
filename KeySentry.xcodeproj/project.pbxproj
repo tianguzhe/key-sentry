@@ -8,34 +8,46 @@
 
 /* Begin PBXBuildFile section */
 		0DC9174E6E340356F94954D8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */; };
-		2F04E95DD9C84891C20C0C69 /* KnownHostsWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C565785CF37AA99F324DAE9E /* KnownHostsWorkspaceView.swift */; };
 		3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */; };
 		3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0322732D36F496B457CEDB1 /* AppState.swift */; };
-		436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */; };
 		49C45E3C898A4224E819F1E0 /* KeySentryApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */; };
 		4A816F0F5023ABD5F6CA2916 /* MainWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */; };
+		52EFB3DD5B72CF2AC2C443E9 /* KeysWorkspaceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EA4B4EF2353E531F669E797 /* KeysWorkspaceViews.swift */; };
 		537D4D01AEC59728F48A613B /* OrderedHostList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DBB7117B31948DC507BA491 /* OrderedHostList.swift */; };
+		64AE5BF2F73C27F8E0F53BEE /* SigningAuditLogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7EE37C5C2E1505D48400096 /* SigningAuditLogView.swift */; };
 		708C6EEB71F8A19D7F23CC7D /* KeySentryCore in Frameworks */ = {isa = PBXBuildFile; productRef = 549F90CB2676E5AE1E39858C /* KeySentryCore */; };
+		7DF1FB7E82644FF0EA77BB08 /* SigningApprovalViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F47CC407C00B93940FBF38 /* SigningApprovalViews.swift */; };
 		8B64F82A940E7A53D785FE3F /* KeySentryAudit in Frameworks */ = {isa = PBXBuildFile; productRef = 475A5630FE4E6541F9952832 /* KeySentryAudit */; };
+		8BE824C6CE5A84DB19B77313 /* KeyServicesAndRotationViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4666A656C12B0F7BDC8FD8AF /* KeyServicesAndRotationViews.swift */; };
+		90C6818F2AED4640FB0BB927 /* ConnectivityTestViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F1C6EB41E75ED19EC1B0509 /* ConnectivityTestViews.swift */; };
 		97D1F6169D269559EDE596B7 /* KeySentryAgent in Frameworks */ = {isa = PBXBuildFile; productRef = 13233C9C9AF669E6A2BC7BCD /* KeySentryAgent */; };
+		9F639FEBE04A4080CF16783D /* HostFingerprintCheckViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5A27C297C18E89804E6C8C1 /* HostFingerprintCheckViews.swift */; };
+		A676047BE947FE1743D526F4 /* GitRoutesViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7787242C8E367C1C99C23FA9 /* GitRoutesViews.swift */; };
 		CD84873B3AA102095A3E511D /* AgentDiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD5BBD92D8E604A29C9042D6 /* AgentDiagnosticsView.swift */; };
 		CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BA5514AD759D267933C8FC7 /* VaultGateView.swift */; };
 		D4E55B41731000B06DE59075 /* WorkspaceDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = 600B049C314D7AF526948A4E /* WorkspaceDesign.swift */; };
+		DDDBEC55A80824C180ADD7B4 /* HostsWorkspaceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D55A0F01CF8B223EBD5A8A82 /* HostsWorkspaceViews.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		28D0287FC0E0FC9C2ADF1057 /* KeySentryKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = KeySentryKit; path = Packages/KeySentryKit; sourceTree = SOURCE_ROOT; };
 		2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		2EA4B4EF2353E531F669E797 /* KeysWorkspaceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeysWorkspaceViews.swift; sourceTree = "<group>"; };
 		39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWorkspaceView.swift; sourceTree = "<group>"; };
+		4666A656C12B0F7BDC8FD8AF /* KeyServicesAndRotationViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyServicesAndRotationViews.swift; sourceTree = "<group>"; };
+		4F1C6EB41E75ED19EC1B0509 /* ConnectivityTestViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectivityTestViews.swift; sourceTree = "<group>"; };
 		5BA5514AD759D267933C8FC7 /* VaultGateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultGateView.swift; sourceTree = "<group>"; };
 		600B049C314D7AF526948A4E /* WorkspaceDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceDesign.swift; sourceTree = "<group>"; };
-		67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeysAndHostsViews.swift; sourceTree = "<group>"; };
+		7787242C8E367C1C99C23FA9 /* GitRoutesViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitRoutesViews.swift; sourceTree = "<group>"; };
 		9DBB7117B31948DC507BA491 /* OrderedHostList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrderedHostList.swift; sourceTree = "<group>"; };
+		A5A27C297C18E89804E6C8C1 /* HostFingerprintCheckViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostFingerprintCheckViews.swift; sourceTree = "<group>"; };
+		A7EE37C5C2E1505D48400096 /* SigningAuditLogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningAuditLogView.swift; sourceTree = "<group>"; };
 		AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MigrationAndAuditViews.swift; sourceTree = "<group>"; };
 		B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeySentryApp.swift; sourceTree = "<group>"; };
 		C0322732D36F496B457CEDB1 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
-		C565785CF37AA99F324DAE9E /* KnownHostsWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnownHostsWorkspaceView.swift; sourceTree = "<group>"; };
 		CD036994D7803422D46D2F13 /* KeySentry.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KeySentry.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D55A0F01CF8B223EBD5A8A82 /* HostsWorkspaceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostsWorkspaceViews.swift; sourceTree = "<group>"; };
+		D5F47CC407C00B93940FBF38 /* SigningApprovalViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningApprovalViews.swift; sourceTree = "<group>"; };
 		DD5BBD92D8E604A29C9042D6 /* AgentDiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentDiagnosticsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -76,12 +88,18 @@
 				DD5BBD92D8E604A29C9042D6 /* AgentDiagnosticsView.swift */,
 				C0322732D36F496B457CEDB1 /* AppState.swift */,
 				2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */,
-				67727384B13526E7268D5F22 /* KeysAndHostsViews.swift */,
+				4F1C6EB41E75ED19EC1B0509 /* ConnectivityTestViews.swift */,
+				7787242C8E367C1C99C23FA9 /* GitRoutesViews.swift */,
+				A5A27C297C18E89804E6C8C1 /* HostFingerprintCheckViews.swift */,
+				D55A0F01CF8B223EBD5A8A82 /* HostsWorkspaceViews.swift */,
 				B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */,
-				C565785CF37AA99F324DAE9E /* KnownHostsWorkspaceView.swift */,
+				4666A656C12B0F7BDC8FD8AF /* KeyServicesAndRotationViews.swift */,
+				2EA4B4EF2353E531F669E797 /* KeysWorkspaceViews.swift */,
 				39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */,
 				AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */,
 				9DBB7117B31948DC507BA491 /* OrderedHostList.swift */,
+				D5F47CC407C00B93940FBF38 /* SigningApprovalViews.swift */,
+				A7EE37C5C2E1505D48400096 /* SigningAuditLogView.swift */,
 				5BA5514AD759D267933C8FC7 /* VaultGateView.swift */,
 				600B049C314D7AF526948A4E /* WorkspaceDesign.swift */,
 			);
@@ -175,12 +193,18 @@
 			files = (
 				CD84873B3AA102095A3E511D /* AgentDiagnosticsView.swift in Sources */,
 				3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */,
+				90C6818F2AED4640FB0BB927 /* ConnectivityTestViews.swift in Sources */,
+				A676047BE947FE1743D526F4 /* GitRoutesViews.swift in Sources */,
+				9F639FEBE04A4080CF16783D /* HostFingerprintCheckViews.swift in Sources */,
+				DDDBEC55A80824C180ADD7B4 /* HostsWorkspaceViews.swift in Sources */,
 				49C45E3C898A4224E819F1E0 /* KeySentryApp.swift in Sources */,
-				436E4B4E44EF76521B942244 /* KeysAndHostsViews.swift in Sources */,
-				2F04E95DD9C84891C20C0C69 /* KnownHostsWorkspaceView.swift in Sources */,
+				8BE824C6CE5A84DB19B77313 /* KeyServicesAndRotationViews.swift in Sources */,
+				52EFB3DD5B72CF2AC2C443E9 /* KeysWorkspaceViews.swift in Sources */,
 				4A816F0F5023ABD5F6CA2916 /* MainWorkspaceView.swift in Sources */,
 				3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */,
 				537D4D01AEC59728F48A613B /* OrderedHostList.swift in Sources */,
+				7DF1FB7E82644FF0EA77BB08 /* SigningApprovalViews.swift in Sources */,
+				64AE5BF2F73C27F8E0F53BEE /* SigningAuditLogView.swift in Sources */,
 				CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */,
 				D4E55B41731000B06DE59075 /* WorkspaceDesign.swift in Sources */,
 			);

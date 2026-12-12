@@ -71,13 +71,39 @@ final class KeySentryKitTests: XCTestCase {
         // Restore onto a brand new Mac vault from .keysentry bundle
         let newMacVaultURL = dir.appendingPathComponent("new-mac-vault.ks")
         let newStore = VaultStore(vaultURL: newMacVaultURL, kdfParameters: .fastForTests)
-        let restored = try await newStore.restoreNewVault(
+
+        // Wrong-file and wrong-password mistakes name the actual problem; the backup password is not the master one.
+        let notKeySentry = dir.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: notKeySentry)
+        let mistakes: [(URL, String, VaultError)] = [
+            (bundleURL, "WrongBackupPassword", .wrongBackupPassword),
+            (vaultURL, "Export#StrongPass99", .notABackup(.vaultFile)),
+            (notKeySentry, "Export#StrongPass99", .notABackup(.foreignFile)),
+            (dir.appendingPathComponent("missing.keysentry"), "Export#StrongPass99", .notABackup(.missing)),
+        ]
+        for (url, password, expected) in mistakes {
+            do {
+                _ = try await newStore.restoreNewVaultWithReport(from: url, exportPassword: password, newMasterPassword: "x")
+                XCTFail("\(url.lastPathComponent) must not restore")
+            } catch let error as VaultError {
+                XCTAssertEqual(error, expected, url.lastPathComponent)
+                XCTAssertFalse(error.localizedDescription.contains("主密码"), error.localizedDescription)
+                XCTAssertNil(error.localizedDescription.range(of: "(?i)\\bthe\\b|couldn|isn.t|format", options: .regularExpression),
+                             "no raw system English: \(error.localizedDescription)")
+            }
+        }
+        let isRestored = await newStore.isInitialized
+        XCTAssertFalse(isRestored, "a failed restore must not create a vault")
+        let restored = try await newStore.restoreNewVaultWithReport(
             from: bundleURL,
             exportPassword: "Export#StrongPass99",
             newMasterPassword: "NewMac#MasterPass"
         )
         XCTAssertEqual(restored.payload.keys.count, 1)
         XCTAssertEqual(restored.payload.keys[0].fingerprintSHA256, ed.fingerprintSHA256)
+        // Restored keys came from that backup, so they count as backed up as of its export time.
+        XCTAssertTrue(restored.payload.keysMissingFromBackup.isEmpty)
+        XCTAssertNotNil(restored.payload.lastBackupAt)
         XCTAssertEqual(restored.payload.hosts.count, 1)
         XCTAssertEqual(restored.payload.hosts[0].alias, "rn")
     }
@@ -239,7 +265,7 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertNil(deniedSig)
 
         // Test SSH intent parser (git push vs git pull vs VPS login)
-        let pushIntent = ProcessInspector.parseSSHIntent(
+        let pushIntent = ProcessInspector.inspect(
             argv: ["ssh", "-o", "SendEnv=GIT_PROTOCOL", "git@codeup.aliyun.com", "git-receive-pack 'org/NovelNow.git'"],
             parentChain: ["ssh", "git", "studio"]
         )
@@ -247,14 +273,14 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(pushIntent.targetHost, "git@codeup.aliyun.com")
         XCTAssertTrue(pushIntent.targetDetail.contains("NovelNow.git"))
 
-        let pullIntent = ProcessInspector.parseSSHIntent(
+        let pullIntent = ProcessInspector.inspect(
             argv: ["ssh", "git@github.com", "git-upload-pack 'tianguzhe/Aegis.git'"],
             parentChain: ["ssh", "git", "zsh"]
         )
         XCTAssertTrue(pullIntent.intentSummary.contains("拉取代码"))
         XCTAssertEqual(pullIntent.targetHost, "git@github.com")
 
-        let vpsIntent = ProcessInspector.parseSSHIntent(
+        let vpsIntent = ProcessInspector.inspect(
             argv: ["ssh", "-p", "2222", "root@104.223.115.118"],
             parentChain: ["ssh", "zsh", "Terminal"]
         )
@@ -288,6 +314,11 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(report.localPrivateKeys.count, 1)
         XCTAssertEqual(report.localPrivateKeys[0].metadata.algorithm, .rsa(bits: 1024))
         XCTAssertTrue(report.findings.contains { $0.category == .weakAlgorithm && $0.severity == .critical })
+        // Rotation needs a vault key, so a weak key still on disk offers the migration step first.
+        let weakLocal = try XCTUnwrap(report.findings.first {
+            $0.category == .weakAlgorithm && $0.targetPath?.hasSuffix("/id_weak_rsa") == true
+        })
+        XCTAssertEqual(weakLocal.action, weakLocal.targetPath.map { .migrateToVault(path: $0) })
         XCTAssertTrue(report.findings.contains { $0.category == .loosePermissions && $0.severity == .critical })
         XCTAssertTrue(report.findings.contains { $0.category == .noPassphrase && $0.severity == .critical })
         XCTAssertTrue(report.findings.contains { $0.category == .weakSSHConfig && $0.severity == .critical })
@@ -346,7 +377,7 @@ final class KeySentryKitTests: XCTestCase {
         let khContent = """
         github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
         [ssh.github.com]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
-        104.223.115.118 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest
+        104.223.115.118 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
         |1|hashedSalt=|hashedHost= ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHashed
         """
         try Data(khContent.utf8).write(to: khURL)
@@ -510,20 +541,20 @@ final class KeySentryKitTests: XCTestCase {
 
         let target = VaultStore(vaultURL: dir.appendingPathComponent("dst.ks"), kdfParameters: .fastForTests)
         _ = try await target.createNew(masterPassword: "Master#Password2026")
-        let result = try await target.importEncryptedBundle(from: bundleURL, exportPassword: "Export#StrongPass99")
+        let result = try await target.importEncryptedBundleWithReport(from: bundleURL, exportPassword: "Export#StrongPass99")
         XCTAssertEqual(result.addedHosts, 1)
-        XCTAssertEqual(result.skippedHosts, 1)
+        XCTAssertEqual(result.failedHosts.count, 1)
         let merged = try await target.currentPayload()
         XCTAssertEqual(merged.hosts.map(\.alias), ["good"])
 
         let restoreStore = VaultStore(vaultURL: dir.appendingPathComponent("restored.ks"), kdfParameters: .fastForTests)
-        let restored = try await restoreStore.restoreNewVault(
+        let restored = try await restoreStore.restoreNewVaultWithReport(
             from: bundleURL,
             exportPassword: "Export#StrongPass99",
             newMasterPassword: "NewMac#MasterPass"
         )
         XCTAssertEqual(restored.payload.hosts.map(\.alias), ["good"])
-        XCTAssertEqual(restored.skippedHosts, 1)
+        XCTAssertEqual(restored.report.failedHosts.count, 1)
     }
 
     /// A destination that looks like an option must never be parsed as one by /usr/bin/ssh.
@@ -902,71 +933,194 @@ final class KeySentryKitTests: XCTestCase {
         }
     }
 
-    func testRemoveKnownHostPreservesOtherAliasesPortsAndTrustRecords() throws {
+    func testKnownHostsRemovalKeepsSymlinkAndDiscoverySkipsTrustMarkers() throws {
         let dir = try makeTempDir("known-removal")
+        let backups = try makeTempDir("known-removal-backups")
         let realFile = dir.appendingPathComponent("trust.txt")
         let knownHosts = dir.appendingPathComponent("known_hosts")
+        let key = try OpenSSHKeyCodec.generateEd25519().publicKeyLine
+        // Only real host-key lines name servers to offer; markers, hashes and malformed lines must be skipped.
         let untouched = """
-        [repo.example]:443 ssh-ed25519 fixture-alt-port
-        @cert-authority repo.example ssh-ed25519 fixture-ca
-        @revoked repo.example ssh-ed25519 fixture-revoked
-        |1|hash|hash ssh-ed25519 fixture-hashed
+        [repo.example]:443 \(key)
+        @cert-authority ca.example \(key)
+        @revoked revoked.example \(key)
+        @unknown-marker marker.example \(key)
+        malformed.example ssh-ed25519 not-a-key
+        |1|hash|hash \(key)
         """
-        let original = "# comment\r\nREPO.EXAMPLE,keep.example ssh-ed25519 fixture-shared\r\nrepo.example ssh-rsa fixture-second\r\n" + untouched
+        let original = "# comment\r\nREPO.EXAMPLE,keep.example \(key)\r\nold.example \(key)\r\n" + untouched
         try Data(original.utf8).write(to: realFile)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: realFile.path)
         try FileManager.default.createSymbolicLink(at: knownHosts, withDestinationURL: realFile)
-        let target = KnownHostTarget(host: "repo.example")
-        XCTAssertTrue(try RemoteSSHTools.removeKnownHost(target, sshDirectory: dir))
-        XCTAssertFalse(try RemoteSSHTools.removeKnownHost(target, sshDirectory: dir))
+
+        let old = try XCTUnwrap(KnownHostEndpoint(host: "old.example"))
+        let snapshot = try KnownHostsFile.load(from: knownHosts)
+        XCTAssertThrowsError(try snapshot.removeHost(old, fromRecords: [2], backupTo: backups), "line 2 does not name old.example")
+        XCTAssertThrowsError(try snapshot.removeHost(old, fromRecords: [99], backupTo: backups))
+        try snapshot.removeHost(old, fromRecords: [3], backupTo: backups)
+        XCTAssertThrowsError(try snapshot.removeHost(old, fromRecords: [3], backupTo: backups), "a stale snapshot must not write again")
         XCTAssertEqual(try String(contentsOf: realFile, encoding: .utf8),
-                       "# comment\r\nkeep.example ssh-ed25519 fixture-shared\r\n" + untouched)
+                       "# comment\r\nREPO.EXAMPLE,keep.example \(key)\r\n" + untouched)
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: knownHosts.path), realFile.path)
         let attributes = try FileManager.default.attributesOfItem(atPath: realFile.path)
         XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        // The write lock belongs to KeySentry's backup directory; nothing extra may appear next to known_hosts.
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)), ["known_hosts", "trust.txt"])
+
         let remaining = RemoteSSHTools.discoverKnownHostTargets(sshDirectory: dir, includeConfigOnlyTargets: false)
-        XCTAssertEqual(Set(remaining.map(\.address)), ["keep.example", "[repo.example]:443"])
+        XCTAssertEqual(Set(remaining.map(\.address)), ["repo.example", "keep.example", "[repo.example]:443"])
     }
 
-    func testKnownHostsManagerDeletesOnlySelectedLinesAndBacksUpExactBytes() throws {
-        let dir = try makeTempDir("known-hosts-manager")
+    func testKnownHostRemovalDropsOnlyTheEndpointsPatternsAndBacksUpExactBytes() throws {
+        let dir = try makeTempDir("known-host-scoped")
         let url = dir.appendingPathComponent("known_hosts")
         let backups = dir.appendingPathComponent("backups")
-        let first = try OpenSSHKeyCodec.generateEd25519()
-        let second = try OpenSSHKeyCodec.generateEd25519()
-        let firstKey = "ssh-ed25519 \(first.publicKeyBlob.base64EncodedString())"
-        let secondKey = "ssh-ed25519 \(second.publicKeyBlob.base64EncodedString())"
+        let firstKey = try OpenSSHKeyCodec.generateEd25519().publicKeyLine
+        let secondKey = try OpenSSHKeyCodec.generateEd25519().publicKeyLine
+        let endpoint = try XCTUnwrap(KnownHostEndpoint(host: "private.example", port: 2222))
         let salt = Data(repeating: 0x2B, count: 20)
-        let token = "[private.example]:2222"
-        let hash = HMAC<Insecure.SHA1>.authenticationCode(for: Data(token.utf8), using: SymmetricKey(data: salt))
+        let hash = HMAC<Insecure.SHA1>.authenticationCode(for: Data(endpoint.address.utf8), using: SymmetricKey(data: salt))
         let hashed = "|1|\(salt.base64EncodedString())|\(Data(hash).base64EncodedString())"
-        let shared = "repo.example,alias.example \(firstKey) first\r\n"
-        let duplicate = "repo.example,alias.example \(firstKey) repeated\r\n"
-        let protected = "@revoked repo.example \(secondKey)\r\n" + "@cert-authority *.example \(secondKey)\r\n"
-        let rest = protected + "\(hashed) \(secondKey)\r\n[repo.example]:443 \(secondKey)"
-        let original = Data(("# keep\r\n" + shared + duplicate + rest).utf8)
+        let shared = "[PRIVATE.example]:2222,alias.example \(firstKey) shared-comment\r\n"
+        let hashedLine = "\(hashed) \(secondKey)\r\n"
+        let protected = "@revoked [private.example]:2222 \(secondKey)\r\n@cert-authority *.example \(secondKey)"
+        let original = Data(("# keep\r\n" + shared + hashedLine + protected).utf8)
         try original.write(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
 
         let snapshot = try KnownHostsFile.load(from: url)
-        XCTAssertEqual(snapshot.records.filter(\.isDuplicate).map(\.id), [3])
-        XCTAssertEqual(snapshot.records.first?.fingerprint, first.fingerprintSHA256)
-        XCTAssertEqual(snapshot.records.first?.hosts, ["repo.example", "alias.example"])
-        XCTAssertTrue(snapshot.records.contains { $0.kind == .authority })
-        XCTAssertTrue(snapshot.records.contains { $0.kind == .revoked })
-        XCTAssertTrue(snapshot.records.contains { $0.isHashed && $0.matches(token) })
-        XCTAssertFalse(snapshot.records.contains { $0.isHashed && $0.matches("private.example") })
-
-        let backup = try XCTUnwrap(snapshot.remove([3], backupTo: backups))
+        XCTAssertEqual(snapshot.records.map(\.kind), [.hostKey, .hostKey, .revoked, .authority])
+        XCTAssertThrowsError(try snapshot.removeHost(endpoint, fromRecords: [4], backupTo: backups),
+                             "a revocation must never be removable through this path")
+        let backup = try snapshot.removeHost(endpoint, fromRecords: [2, 3], backupTo: backups)
         XCTAssertEqual(try Data(contentsOf: backup), original)
-        let updated = Data(("# keep\r\n" + shared + rest).utf8)
+        // Other hosts and the comment on a shared line keep their trust; a line left without patterns is dropped.
+        let updated = Data(("# keep\r\nalias.example \(firstKey) shared-comment\r\n" + protected).utf8)
         XCTAssertEqual(try Data(contentsOf: url), updated)
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, 0o600)
-        XCTAssertThrowsError(try snapshot.remove([2], backupTo: backups))
-        XCTAssertEqual(try Data(contentsOf: url), updated)
     }
 
-    func testKnownHostsManagerMarksExpiredHostCertificates() throws {
+    /// Choosing the wrong file is the most common import mistake; each kind gets a specific next step.
+    func testImportNamesCommonWrongFiles() throws {
+        let dir = try makeTempDir("wrong-import")
+        let key = dir.appendingPathComponent("id_test")
+        let ca = dir.appendingPathComponent("ca")
+        for path in [key, ca] {
+            let result = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-t", "ed25519", "-N", "", "-f", path.path], timeout: 10)
+            XCTAssertEqual(result.exitCode, 0, result.stderr)
+        }
+        let signed = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-s", ca.path, "-I", "fixture", key.path + ".pub"], timeout: 10)
+        XCTAssertEqual(signed.exitCode, 0, signed.stderr)
+        // ssh-keygen cannot write Ed25519 public keys as PKCS#8, so that fixture uses ECDSA.
+        let ecdsa = dir.appendingPathComponent("id_ecdsa")
+        XCTAssertEqual(try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-q", "-t", "ecdsa", "-N", "", "-f", ecdsa.path], timeout: 10).exitCode, 0)
+        func exported(_ format: String, from source: URL) throws -> Data {
+            let result = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: ["-e", "-m", format, "-f", source.path + ".pub"], timeout: 10)
+            XCTAssertEqual(result.exitCode, 0, result.stderr)
+            return Data(result.stdout.utf8)
+        }
+        let cases: [(String, Data, String)] = [
+            ("public key", try Data(contentsOf: URL(fileURLWithPath: key.path + ".pub")), "公钥"),
+            ("authorized_keys line", Data("command=\"true\" \(try String(contentsOfFile: key.path + ".pub", encoding: .utf8))".utf8), "公钥"),
+            ("RFC 4716 public key", try exported("RFC4716", from: key), "公钥"),
+            ("PEM public key", try exported("PKCS8", from: ecdsa), "公钥"),
+            ("certificate", try Data(contentsOf: URL(fileURLWithPath: key.path + "-cert.pub")), "-cert.pub"),
+            ("PuTTY key", Data("PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\n".utf8), "PuTTYgen"),
+            ("binary file", Data([0x30, 0x82, 0xFF, 0xFE, 0x00, 0x01]), "PEM"),
+        ]
+        for (label, data, hint) in cases {
+            XCTAssertThrowsError(try OpenSSHKeyCodec.importPrivateKey(data), label) { error in
+                guard case SSHKeyCodecError.notAPrivateKey = error else { return XCTFail("\(label): \(error)") }
+                XCTAssertTrue(error.localizedDescription.contains(hint), "\(label): \(error.localizedDescription)")
+            }
+        }
+        // The real private key still imports, and unknown text keeps the generic message.
+        XCTAssertNoThrow(try OpenSSHKeyCodec.importPrivateKey(Data(contentsOf: key)))
+        XCTAssertThrowsError(try OpenSSHKeyCodec.importPrivateKey(Data("just some notes".utf8))) { error in
+            XCTAssertEqual(error as? SSHKeyCodecError, .invalidPEM)
+        }
+    }
+
+    /// Retiring a rotated key must also revoke it on servers. The generated command is executed for real by
+    /// /bin/sh against a temporary HOME: it removes every line carrying the old key and nothing else.
+    func testRevokeCommandRemovesOnlyTheOldKeyAndKeepsABackup() throws {
+        let home = try makeTempDir("revoke-home")
+        let sshDir = home.appendingPathComponent(".ssh")
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let old = try OpenSSHKeyCodec.generateEd25519(comment: "old")
+        let kept = try OpenSSHKeyCodec.generateEd25519(comment: "kept")
+        let authorized = sshDir.appendingPathComponent("authorized_keys")
+        let original = """
+        # team keys
+        \(old.publicKeyLine)
+        \(kept.publicKeyLine)
+        no-port-forwarding,command="true" \(old.publicKeyLine)
+        """ + "\n"
+        try Data(original.utf8).write(to: authorized)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: authorized.path)
+
+        let command = RemoteSSHTools.revokeRemoteCommand(publicKeyLine: old.publicKeyLine)
+        var environment = ProcessInfo.processInfo.environment
+        environment["HOME"] = home.path
+        let result = try ProcessRunner.run("/bin/sh", arguments: ["-c", command], environment: environment, timeout: 10)
+        XCTAssertEqual(result.exitCode, 0, result.stderr)
+        XCTAssertTrue(result.stdout.contains("2"), result.stdout)
+        XCTAssertEqual(try String(contentsOf: authorized, encoding: .utf8), "# team keys\n\(kept.publicKeyLine)\n")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: authorized.path)[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(try String(contentsOf: sshDir.appendingPathComponent("authorized_keys.keysentry-bak"), encoding: .utf8), original)
+
+        // Running it again is harmless, and a server without authorized_keys is left alone.
+        XCTAssertEqual(try ProcessRunner.run("/bin/sh", arguments: ["-c", command], environment: environment, timeout: 10).exitCode, 0)
+        try FileManager.default.removeItem(at: authorized)
+        XCTAssertEqual(try ProcessRunner.run("/bin/sh", arguments: ["-c", command], environment: environment, timeout: 10).exitCode, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: authorized.path))
+
+        let snippet = RemoteSSHTools.revokeCommandSnippet(publicKeyLine: old.publicKeyLine, user: "deploy", host: "srv.example", port: 2222)
+        XCTAssertTrue(snippet.hasPrefix("ssh -p 2222 -- 'deploy@srv.example' "), snippet)
+        // The quoted remote part must reach the remote shell intact: run it locally in place of ssh.
+        try Data("\(old.publicKeyLine)\n\(kept.publicKeyLine)\n".utf8).write(to: authorized)
+        let local = "sh -c " + snippet.dropFirst("ssh -p 2222 -- 'deploy@srv.example' ".count)
+        XCTAssertEqual(try ProcessRunner.run("/bin/sh", arguments: ["-c", local], environment: environment, timeout: 10).exitCode, 0)
+        XCTAssertEqual(try String(contentsOf: authorized, encoding: .utf8), "\(kept.publicKeyLine)\n")
+        XCTAssertEqual(GitHostCatalog.sshKeySettings(forHost: "github.com")?.url?.absoluteString, "https://github.com/settings/keys")
+        XCTAssertNil(GitHostCatalog.sshKeySettings(forHost: "gitlab.com")?.url, "unverified URL must not be linked")
+        XCTAssertNotNil(GitHostCatalog.sshKeySettings(forHost: "gitlab.com")?.instruction)
+        XCTAssertNil(GitHostCatalog.sshKeySettings(forHost: "srv.example"))
+    }
+
+    /// People paste whole destinations into the host field; split them instead of saving a broken HostName.
+    func testPastedDestinationIsSplitAndUserInHostNameIsRejected() throws {
+        let cases: [(String, String?, String, Int?)] = [
+            ("root@1.2.3.4", "root", "1.2.3.4", nil),
+            ("root@1.2.3.4:2222", "root", "1.2.3.4", 2222),
+            ("ssh://deploy@srv.example:2200", "deploy", "srv.example", 2200),
+            ("ssh -p 2222 root@1.2.3.4", "root", "1.2.3.4", 2222),
+            ("  ssh -l admin -p 8022 box.example  ", "admin", "box.example", 8022),
+            ("git@[2001:db8::1]:22", "git", "2001:db8::1", 22),
+        ]
+        for (input, user, host, port) in cases {
+            let parsed = try XCTUnwrap(ProcessInspector.parseDestinationInput(input), input)
+            XCTAssertEqual(parsed.user, user, input)
+            XCTAssertEqual(parsed.host, host, input)
+            XCTAssertEqual(parsed.port, port, input)
+        }
+        // Plain hosts (including bare IPv6) are left for the user to keep typing.
+        for plain in ["1.2.3.4", "srv.example", "2001:db8::1", "ssh"] {
+            XCTAssertNil(ProcessInspector.parseDestinationInput(plain), plain)
+        }
+
+        XCTAssertThrowsError(try ManagedHost(alias: "web", hostName: "root@1.2.3.4", user: "root").validate()) { error in
+            XCTAssertEqual(error as? HostValidationError, .userInHostName("root@1.2.3.4"))
+            XCTAssertTrue(error.localizedDescription.contains("用户名"))
+        }
+        // A user name itself may contain @ (directory accounts such as user@corp).
+        XCTAssertNoThrow(try ManagedHost(alias: "web", hostName: "srv.example", user: "user@corp").validate())
+        XCTAssertThrowsError(try ManagedHost(alias: "web", hostName: "-oProxyCommand", user: "root").validate()) { error in
+            XCTAssertTrue(error.localizedDescription.contains("主机地址"), error.localizedDescription)
+        }
+    }
+
+    func testKnownHostsClassifiesHostCertificates() throws {
         let dir = try makeTempDir("known-host-cert")
         let ca = dir.appendingPathComponent("ca")
         let host = dir.appendingPathComponent("host")
@@ -975,18 +1129,15 @@ final class KeySentryKitTests: XCTestCase {
             XCTAssertEqual(result.exitCode, 0, result.stderr)
         }
         let result = try ProcessRunner.run("/usr/bin/ssh-keygen", arguments: [
-            "-q", "-s", ca.path, "-I", "known-host-fixture", "-h", "-n", "repo.example",
-            "-V", "20200101:20200102", host.path + ".pub",
+            "-q", "-s", ca.path, "-I", "known-host-fixture", "-h", "-n", "repo.example", host.path + ".pub",
         ], timeout: 10)
         XCTAssertEqual(result.exitCode, 0, result.stderr)
-        let certificateURL = dir.appendingPathComponent("host-cert.pub")
-        let cert = try String(contentsOf: certificateURL, encoding: .utf8)
-        XCTAssertThrowsError(try OpenSSHKeyCodec.parseCertificateLine(cert))
+        let cert = try String(contentsOf: dir.appendingPathComponent("host-cert.pub"), encoding: .utf8)
+        XCTAssertThrowsError(try OpenSSHKeyCodec.parseCertificateLine(cert), "only user certificates are imported as keys")
         let url = dir.appendingPathComponent("known_hosts")
         try Data(("repo.example " + cert).utf8).write(to: url)
         let record = try XCTUnwrap(KnownHostsFile.load(from: url).records.first)
         XCTAssertEqual(record.kind, .certificate)
-        XCTAssertTrue(record.isExpired())
         XCTAssertNotNil(record.fingerprint)
     }
 
@@ -1012,9 +1163,30 @@ final class KeySentryKitTests: XCTestCase {
         let comparison = RemoteSSHTools.compareKnownHostKeys(at: endpoint, local: local, scanOutput: output)
         XCTAssertEqual(comparison.remoteKeys.map(\.status), [.matches])
         XCTAssertEqual(comparison.localKeys.map(\.status), [.matches, .different, .notObserved])
+        XCTAssertEqual(comparison.staleRecordIDs, [2], "only the exact, disagreeing host-key line is offered for removal")
+        let wildcard = KnownHostsFile.parse(Data("[*.example]:2222 \(previous.publicKeyLine)\n".utf8))
+        let viaWildcard = RemoteSSHTools.compareKnownHostKeys(at: endpoint, local: wildcard, scanOutput: output)
+        XCTAssertEqual(viaWildcard.localKeys.map(\.status), [.different])
+        XCTAssertTrue(viaWildcard.staleRecordIDs.isEmpty, "a wildcard also covers other hosts, so it is left to the user")
         let revoked = KnownHostsFile.parse(Data("@revoked [*.example]:2222 \(current.publicKeyLine)\n".utf8))
         let afterRevocation = RemoteSSHTools.compareKnownHostKeys(at: endpoint, local: local + revoked, scanOutput: output)
         XCTAssertEqual(afterRevocation.remoteKeys.map(\.status), [.revoked])
+        XCTAssertTrue(afterRevocation.staleRecordIDs.isEmpty, "a revoked key must not unlock record removal")
+
+        // Trust is per host *and* port: records for the same host on another port explain a first-connection failure.
+        let portSalt = Data(repeating: 0x41, count: 20)
+        let portDigest = HMAC<Insecure.SHA1>.authenticationCode(for: Data("host.example".utf8), using: SymmetricKey(data: portSalt))
+        let hashedDefaultPort = "|1|\(portSalt.base64EncodedString())|\(Data(portDigest).base64EncodedString())"
+        let otherPorts = KnownHostsFile.parse(Data("""
+        HOST.example,unrelated.example \(previous.publicKeyLine)
+        [host.example]:443 \(previous.publicKeyLine)
+        \(hashedDefaultPort) \(other.publicKeyLine)
+        @revoked [host.example]:8022 \(previous.publicKeyLine)
+        """.utf8))
+        let firstContact = RemoteSSHTools.compareKnownHostKeys(at: endpoint, local: otherPorts, scanOutput: output)
+        XCTAssertTrue(firstContact.localKeys.isEmpty)
+        XCTAssertEqual(firstContact.otherPortAddresses, ["[host.example]:443", "host.example"])
+        XCTAssertTrue(comparison.otherPortAddresses.isEmpty)
         let empty = RemoteSSHTools.compareKnownHostKeys(at: endpoint, local: local, scanOutput: "")
         XCTAssertTrue(empty.remoteKeys.isEmpty)
         XCTAssertTrue(empty.localKeys.allSatisfy { $0.status == .notObserved })
@@ -1176,6 +1348,9 @@ final class KeySentryKitTests: XCTestCase {
         var iterator = prompts.stream.makeAsyncIterator()
         let firstPrompt = await iterator.next()
         XCTAssertEqual(firstPrompt?.policy, .approveForMinutes(5))
+        // The prompt carries the moment the agent will give up, so the UI can show a countdown.
+        let prompted = try XCTUnwrap(firstPrompt)
+        XCTAssertEqual(try XCTUnwrap(prompted.expiresAt).timeIntervalSince(prompted.requestedAt), 3, accuracy: 0.5)
         var changed = key
         changed.approvalPolicy = .alwaysAsk
         await coordinator.updateKeys([changed], unlocked: true)
@@ -1553,6 +1728,118 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(prompts.last?.policy, .alwaysAsk)
     }
 
+    // MARK: - Locked agent waits for unlock (1Password-style)
+
+    /// A locked agent holds a local client's identity request, asks once for unlock, and answers every waiter
+    /// with the real key list once unlocked — verified with the real /usr/bin/ssh-add over the socket.
+    func testLockedAgentHoldsSSHAddUntilUnlocked() async throws {
+        let dir = try makeTempDir("au")
+        let sockURL = dir.appendingPathComponent("agent.sock")
+        let server = SSHAgentServer(socketURL: sockURL)
+        try server.start()
+        defer { server.stop() }
+        let key = try approvalTestKey(policy: .alwaysAsk)
+        let prompts = AsyncStream<AgentUnlockRequest?>.makeStream()
+        await server.coordinator.setHandlers(approval: nil, audit: nil, unlockRequest: { prompts.continuation.yield($0) })
+        // Bounded: if no prompt ever comes, the stream ends and the assertions fail instead of hanging the suite.
+        let watchdog = Task { try? await Task.sleep(for: .seconds(20)); prompts.continuation.finish() }
+        defer { watchdog.cancel() }
+
+        func sshAddList() throws -> (Process, Pipe) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-add")
+            proc.arguments = ["-L"]
+            var env = ProcessInfo.processInfo.environment
+            env["SSH_AUTH_SOCK"] = sockURL.path
+            proc.environment = env
+            let out = Pipe()
+            proc.standardOutput = out
+            proc.standardError = Pipe()
+            try proc.run()
+            return (proc, out)
+        }
+        let (first, firstOut) = try sshAddList()
+        let (second, secondOut) = try sshAddList()
+        var events = prompts.stream.makeAsyncIterator()
+        let firstEvent = await events.next()
+        let prompt = try XCTUnwrap(firstEvent ?? nil, "a locked agent must ask the user to unlock")
+        XCTAssertTrue(first.isRunning && second.isRunning, "both clients wait instead of failing immediately")
+
+        await server.coordinator.updateKeys([key], unlocked: true)
+        let withdrawal = await events.next()
+        XCTAssertNil(withdrawal ?? prompt, "unlocking withdraws the prompt")
+        for (proc, out) in [(first, firstOut), (second, secondOut)] {
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0)
+            let listed = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            XCTAssertTrue(listed.contains(key.publicKeyLine.split(separator: " ")[1]), listed)
+        }
+
+        // A client that gives up (Ctrl-C) stops waiting at once; the prompt is withdrawn long before the timeout.
+        await server.coordinator.updateKeys([], unlocked: false)
+        let (aborted, _) = try sshAddList()
+        let abortPrompt = await events.next()
+        XCTAssertNotNil(abortPrompt ?? nil)
+        let abortedAt = ContinuousClock.now
+        aborted.interrupt()
+        let abortWithdrawal = await events.next()
+        XCTAssertNotNil(abortWithdrawal, "the stream must deliver a withdrawal")
+        XCTAssertNil(abortWithdrawal ?? nil)
+        XCTAssertLessThan(ContinuousClock.now - abortedAt, .seconds(5))
+        aborted.waitUntilExit()
+        prompts.continuation.finish()
+    }
+
+    func testLockedAgentUnlockWaitEndsOnTimeoutDeclineOrForwarding() async throws {
+        let coordinator = SSHAgentCoordinator(unlockWaitTimeout: .milliseconds(300))
+        let prompts = AsyncStream<AgentUnlockRequest?>.makeStream()
+        await coordinator.setHandlers(approval: nil, audit: nil, unlockRequest: { prompts.continuation.yield($0) })
+        let watchdog = Task { try? await Task.sleep(for: .seconds(20)); prompts.continuation.finish() }
+        defer { watchdog.cancel() }
+        var events = prompts.stream.makeAsyncIterator()
+        let terminal = ProcessInspector.inspect(argv: ["ssh", "host.example"], parentChain: ["ssh", "zsh", "Terminal"])
+        let editor = ProcessInspector.inspect(argv: ["ssh", "git@github.com"], parentChain: ["ssh", "git", "Code"])
+
+        // Timeout: the client gets the (empty) locked answer and the prompt is withdrawn.
+        let timedOut = await coordinator.awaitUnlock(for: terminal, bindings: [])
+        XCTAssertFalse(timedOut)
+        let timeoutPrompt = await events.next()
+        XCTAssertEqual((timeoutPrompt ?? nil)?.source, "Terminal")
+        let timeoutWithdrawal = await events.next()
+        XCTAssertNotNil(timeoutWithdrawal, "the stream must deliver a withdrawal")
+        XCTAssertNil(timeoutWithdrawal ?? nil)
+
+        // Decline: this waiter fails, and the same source stays quiet afterwards (IDE background fetches).
+        async let declined = coordinator.awaitUnlock(for: editor, bindings: [])
+        let editorEvent = await events.next()
+        let editorPrompt = try XCTUnwrap(editorEvent ?? nil)
+        XCTAssertEqual(editorPrompt.source, "Code")
+        await coordinator.declineUnlock(editorPrompt.id)
+        let declinedResult = await declined
+        XCTAssertFalse(declinedResult)
+        let declineWithdrawal = await events.next()
+        XCTAssertNotNil(declineWithdrawal, "the stream must deliver a withdrawal")
+        XCTAssertNil(declineWithdrawal ?? nil)
+        let suppressed = await coordinator.awaitUnlock(for: editor, bindings: [])
+        XCTAssertFalse(suppressed, "a declined source is not prompted again right away")
+
+        // A request arriving through agent forwarding comes from a remote host: it must never raise a prompt.
+        let hop = SessionBinding(hostKeyBlob: Data([1]), sessionID: Data([2]), isForwarding: true)
+        let forwarded = await coordinator.awaitUnlock(for: terminal, bindings: [hop])
+        XCTAssertFalse(forwarded)
+
+        // No unlock handler (e.g. headless use) keeps the previous immediate behavior.
+        let headless = SSHAgentCoordinator()
+        let headlessResult = await headless.awaitUnlock(for: terminal, bindings: [])
+        XCTAssertFalse(headlessResult)
+
+        prompts.continuation.finish()
+        // Only the two prompts above were raised: suppressed and forwarded requests never reached the user.
+        var extra = 0
+        while await events.next() != nil { extra += 1 }
+        XCTAssertEqual(extra, 0)
+    }
+
     private final class ApprovalRecorder: @unchecked Sendable {
         private let lock = NSLock()
         private var requests: [SigningApprovalRequest] = []
@@ -1752,7 +2039,7 @@ final class KeySentryKitTests: XCTestCase {
 
         let dst = VaultStore(vaultURL: dir.appendingPathComponent("dst.ks"), kdfParameters: .fastForTests)
         _ = try await dst.createNew(masterPassword: "Master#Password2026")
-        let res = try await dst.importEncryptedBundle(from: bundleURL, exportPassword: "Export#StrongPass99")
+        let res = try await dst.importEncryptedBundleWithReport(from: bundleURL, exportPassword: "Export#StrongPass99")
         XCTAssertEqual(res.addedKeys, 1, "broken key must be dropped, real key sanitized")
         let currentPayload = try await dst.currentPayload()
         let importedKey = try XCTUnwrap(currentPayload.keys.first)
@@ -1943,6 +2230,66 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertFalse(options.contains("StrictHostKeyChecking=accept-new"))
     }
 
+    /// An Include placed after a Host line only loads the managed snippet for that block — a classic ssh_config
+    /// trap. It must be pointed out with its line, while global placements must not be flagged.
+    /// Old vaults have no backup record; they decode as "never backed up", and the scanner reminds gently.
+    func testBackupRecordDecodesFromOldVaultsAndDrivesReminder() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var payload = try decoder.decode(VaultPayload.self, from: Data(#"{"keys": [], "updatedAt": "2026-12-09T00:00:00Z"}"#.utf8))
+        XCTAssertNil(payload.lastBackupAt)
+        XCTAssertTrue(payload.backedUpKeyIDs.isEmpty)
+
+        let first = try approvalTestKey(policy: .alwaysAsk)
+        let second = try approvalTestKey(policy: .alwaysAsk)
+        payload.keys = [first, second]
+        let scanDirectory = try makeTempDir("backup-scan")
+        func reminder(_ payload: VaultPayload) -> RiskFinding? {
+            RiskScanner.scan(sshDirectory: scanDirectory, vaultPayload: payload).findings.first { $0.category == .backup }
+        }
+        XCTAssertEqual(reminder(payload)?.title, "保险库从未导出备份")
+        XCTAssertEqual(reminder(payload)?.severity, .info)
+        XCTAssertEqual(reminder(payload)?.action, .exportBackup)
+
+        payload.recordBackup(at: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertNil(reminder(payload))
+        let third = try approvalTestKey(policy: .alwaysAsk)
+        payload.keys.append(third)
+        XCTAssertEqual(payload.keysMissingFromBackup.map(\.id), [third.id])
+        XCTAssertEqual(reminder(payload)?.title, "1 把密钥不在任何备份中")
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let reopened = try decoder.decode(VaultPayload.self, from: encoder.encode(payload))
+        XCTAssertEqual(reopened.lastBackupAt, payload.lastBackupAt)
+        XCTAssertEqual(reopened.backedUpKeyIDs, [first.id, second.id])
+    }
+
+    func testMisplacedManagedIncludeIsReportedWithItsLine() throws {
+        let dir = try makeTempDir("include-placement")
+        let config = dir.appendingPathComponent("config")
+        try Data().write(to: config)
+        try SSHConfigManager.syncManagedConfig(keys: [], hosts: [], sshDirectory: dir, pubDirectory: dir.appendingPathComponent("pub"))
+
+        try Data("Host myserver\n    HostName 10.0.0.1\n\nInclude config.d/keysentry.conf\n".utf8).write(to: config)
+        XCTAssertFalse(SSHConfigManager.managedConfigStatus(sshDirectory: dir).included)
+        let misplaced = SSHConfigManager.misplacedManagedIncludes(sshDirectory: dir)
+        XCTAssertEqual(misplaced.count, 1)
+        XCTAssertTrue(misplaced.first?.location.hasSuffix("/config:4") == true, misplaced.first?.location ?? "")
+        XCTAssertTrue(misplaced.first?.detail.contains("Host myserver") == true, misplaced.first?.detail ?? "")
+        XCTAssertEqual(misplaced.first?.sourceURL?.lastPathComponent, "config")
+
+        try Data("Match exec true\nInclude config.d/*.conf\n".utf8).write(to: config)
+        XCTAssertEqual(SSHConfigManager.misplacedManagedIncludes(sshDirectory: dir).count, 1, "a conditional Match block is not global")
+
+        for global in ["Include config.d/keysentry.conf\nHost myserver\n", "Host *\nInclude config.d/keysentry.conf\n",
+                       "Host myserver\nMatch all\nInclude config.d/keysentry.conf\n"] {
+            try Data(global.utf8).write(to: config)
+            XCTAssertTrue(SSHConfigManager.managedConfigStatus(sshDirectory: dir).included, global)
+            XCTAssertTrue(SSHConfigManager.misplacedManagedIncludes(sshDirectory: dir).isEmpty, global)
+        }
+    }
+
     func testWildcardIncludeNeedsConfirmationBeforeCreatingSnippet() throws {
         let dir = try makeTempDir("wildcard-activation")
         let config = dir.appendingPathComponent("config")
@@ -1983,7 +2330,13 @@ final class KeySentryKitTests: XCTestCase {
         try SSHConfigManager.syncManagedConfig(keys: [key], hosts: [], gitRoutes: [route], sshDirectory: dir,
                                                pubDirectory: dir.appendingPathComponent("pub"), agentSocketURL: socket,
                                                enableGlobalIdentityAgent: true)
-        XCTAssertEqual(try SSHConfigManager.gitRoutingConflicts(hosts: ["git.example.invalid"], configURL: config), ["git.example.invalid"])
+        // The conflict names the exact line; `ControlMaster no` on line 3 is harmless and must not be reported.
+        let conflicts = try SSHConfigManager.gitRoutingConflicts(hosts: ["git.example.invalid"], configURL: config)
+        let conflict = try XCTUnwrap(conflicts["git.example.invalid"]?.first)
+        XCTAssertEqual(conflicts["git.example.invalid"]?.count, 1)
+        XCTAssertTrue(conflict.location.hasSuffix("/config:4"), conflict.location)
+        XCTAssertEqual(conflict.detail, "controlpath ~/.ssh/control-%C")
+        XCTAssertEqual(conflict.sourceURL?.lastPathComponent, "config")
         let managed = try String(contentsOf: dir.appendingPathComponent("config.d/keysentry.conf"), encoding: .utf8)
         XCTAssertTrue(managed.contains("路由暂停"))
         XCTAssertFalse(managed.contains("IdentityFile none"))
@@ -2026,9 +2379,6 @@ final class KeySentryKitTests: XCTestCase {
             "-o", "userknownhostsfile=\"~/trust records/primary\" \"~/.ssh/other\"",
             "-o", "hostkeyalias=\"recorded-name\"",
         ])
-        XCTAssertEqual(RemoteSSHTools.preAuthenticationFailure(in: "Host key verification failed."), .hostIdentity)
-        XCTAssertEqual(RemoteSSHTools.preAuthenticationFailure(in: "Connection refused"), .network)
-        XCTAssertNil(RemoteSSHTools.preAuthenticationFailure(in: "Permission denied (publickey)."))
         try Data("Match exec false\n    UserKnownHostsFile ~/.ssh/dynamic\n".utf8).write(to: config)
         XCTAssertThrowsError(try SSHConfigManager.hostTrustArguments(for: "primary", configURL: config, systemConfig: nil))
     }
@@ -2038,7 +2388,50 @@ final class KeySentryKitTests: XCTestCase {
         let result = RemoteSSHTools.evaluateBoundKeyAuthentication(key: key, target: "git@host.example:22",
             exitCode: 255, stdout: "", stderr: "Host key verification failed.", isGitService: true)
         XCTAssertFalse(result.succeeded)
-        XCTAssertEqual(result.preAuthenticationFailure, .hostIdentity)
+        XCTAssertEqual(result.failureReason, .hostUnknown)
+    }
+
+    /// stderr captured from OpenSSH 10 against a throwaway local sshd (and a proxy with Fake-IP DNS).
+    func testFailureReasonClassifiesRealOpenSSHOutput() {
+        let cases: [(String, SSHFailureReason)] = [
+            ("No ED25519 host key is known for [127.0.0.1]:23601 and you have requested strict checking.\nHost key verification failed.",
+             .hostUnknown),
+            ("""
+            @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+            Offending ED25519 key in /tmp/kh:1
+            Host key for [127.0.0.1]:23601 has changed and you have requested strict checking.
+            Host key verification failed.
+            """, .hostKeyChanged),
+            ("Unable to negotiate with 127.0.0.1 port 23601: no matching host key type found. Their offer: ssh-ed25519",
+             .hostKeyAlgorithmMismatch(serverOffers: "ssh-ed25519")),
+            ("ssh: Could not resolve hostname nohost.invalid: nodename nor servname provided, or not known", .nameResolution),
+            ("ssh: connect to host 127.0.0.1 port 1: Connection refused", .connectionRefused),
+            ("ssh: connect to host 10.255.255.1 port 22: Operation timed out", .timedOut),
+            ("Connection closed by 198.18.42.47 port 22", .connectionClosed(viaProxyFakeIP: true)),
+            // With -v, ssh names the peer only after a "closed by remote host" line.
+            ("""
+            debug1: Connecting to nohost.invalid [198.18.42.47] port 22.
+            debug1: Connection established.
+            kex_exchange_identification: Connection closed by remote host
+            Connection closed by 198.18.42.47 port 22
+            """, .connectionClosed(viaProxyFakeIP: true)),
+            ("kex_exchange_identification: Connection closed by remote host\nConnection closed by 203.0.113.9 port 22",
+             .connectionClosed(viaProxyFakeIP: false)),
+            ("u@127.0.0.1: Permission denied (publickey).", .publicKeyRejected),
+            ("git@github.com: Permission denied (publickey,password).", .publicKeyRejected),
+        ]
+        for (stderr, expected) in cases {
+            XCTAssertEqual(RemoteSSHTools.failureReason(in: stderr), expected, stderr)
+        }
+        XCTAssertNil(RemoteSSHTools.failureReason(in: "Authenticated to host ([1.2.3.4]:22) using \"publickey\"."))
+        XCTAssertTrue(SSHFailureReason.hostUnknown.involvesHostIdentity)
+        XCTAssertFalse(SSHFailureReason.publicKeyRejected.precedesAuthentication)
+        XCTAssertFalse(SSHFailureReason.connectionClosed(viaProxyFakeIP: false).involvesHostIdentity)
+
+        let rejected = RemoteSSHTools.evaluateConnectivityOutput(target: "u@h:22", keyName: "k", exitCode: 255, stdout: "",
+                                                                 stderr: "u@h: Permission denied (publickey).", isGitService: false)
+        XCTAssertEqual(rejected.failureReason, .publicKeyRejected)
+        XCTAssertEqual(rejected.summary, SSHFailureReason.publicKeyRejected.message)
     }
 
     func testScanSkipsOversizedKeyFilesBeforeParsing() throws {
@@ -2253,7 +2646,7 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(prompts.count, 4)
 
         // ProcessInspector glued options: `-4lroot -p2222 -oSendEnv=TERM`
-        let glued = ProcessInspector.parseSSHIntent(
+        let glued = ProcessInspector.inspect(
             argv: ["ssh", "-4lroot", "-p2222", "-oSendEnv=TERM", "10.0.0.5"],
             parentChain: ["ssh", "zsh"]
         )
@@ -2325,10 +2718,10 @@ final class KeySentryKitTests: XCTestCase {
     }
 
     func testRemoteCommandFlagsArePreservedAsCommandArguments() {
-        let result = ProcessInspector.parseSSHIntent(argv: ["ssh", "-p", "2222", "fixture", "report-tool", "-p", "8443"], parentChain: ["ssh"])
+        let result = ProcessInspector.inspect(argv: ["ssh", "-p", "2222", "fixture", "report-tool", "-p", "8443"], parentChain: ["ssh"])
         XCTAssertEqual(result.targetHost, "fixture:2222")
         XCTAssertTrue(result.targetDetail.contains("report-tool -p 8443"))
-        let defaultPort = ProcessInspector.parseSSHIntent(argv: ["ssh", "fixture", "report-tool", "-p", "8443"], parentChain: ["ssh"])
+        let defaultPort = ProcessInspector.inspect(argv: ["ssh", "fixture", "report-tool", "-p", "8443"], parentChain: ["ssh"])
         XCTAssertEqual(defaultPort.targetHost, "fixture")
     }
 
@@ -2423,12 +2816,11 @@ final class KeySentryKitTests: XCTestCase {
     func testKnownHostTrustRecordRetainsBothConfiguredAccounts() throws {
         let dir = try makeTempDir("accounts")
         try Data("Host work\n HostName shared.invalid\n User alice\n Port 2222\nHost personal\n HostName shared.invalid\n User bob\n Port 2222".utf8).write(to: dir.appendingPathComponent("config"))
-        try Data("[shared.invalid]:2222 ssh-ed25519 AAAA\n".utf8).write(to: dir.appendingPathComponent("known_hosts"))
+        let key = try OpenSSHKeyCodec.generateEd25519().publicKeyLine
+        try Data("[shared.invalid]:2222 \(key)\n".utf8).write(to: dir.appendingPathComponent("known_hosts"))
         let accounts = RemoteSSHTools.discoverKnownHostTargets(sshDirectory: dir, includeConfigOnlyTargets: false)
         XCTAssertEqual(Set(accounts.map(\.user)), ["alice", "bob"])
         XCTAssertEqual(Set(accounts.compactMap(\.alias)), ["work", "personal"])
-        XCTAssertTrue(try RemoteSSHTools.removeKnownHost(XCTUnwrap(accounts.first), sshDirectory: dir))
-        XCTAssertTrue(RemoteSSHTools.discoverKnownHostTargets(sshDirectory: dir, includeConfigOnlyTargets: false).isEmpty)
     }
 
     func testStaticSSHDReportDoesNotInventEffectiveSettings() {
@@ -2670,7 +3062,7 @@ final class KeySentryKitTests: XCTestCase {
         )
 
         let restoredStore = VaultStore(vaultURL: dir.appendingPathComponent("restored.ks"), kdfParameters: .fastForTests)
-        let (restored, _) = try await restoredStore.restoreNewVault(
+        let (restored, _) = try await restoredStore.restoreNewVaultWithReport(
             from: partialBundle,
             exportPassword: "Export#Pass2026",
             newMasterPassword: "NewMaster#2026"
@@ -2751,6 +3143,55 @@ final class KeySentryKitTests: XCTestCase {
         let reopened = try JSONDecoder().decode(SigningAuditEntry.self, from: encoded)
         XCTAssertEqual(reopened.parsedDetail.sourceDisplayName, "Android Studio")
         XCTAssertEqual(reopened.parsedDetail.processChain, ["ssh", "git", "studio", "zsh"])
+    }
+
+    /// New entries carry structured context; they must render exactly like the same request did when only the
+    /// display string was stored, and the context must survive a vault round-trip.
+    func testStructuredAuditContextMatchesLegacyChainParsing() throws {
+        func caller(_ argv: [String], chain: [String], purpose: SigningPurpose = .sshLogin,
+                    configure: (inout AgentCallerInfo) -> Void = { _ in }) -> AgentCallerInfo {
+            var info = ProcessInspector.inspect(argv: argv, parentChain: chain)
+            info.processName = chain.first ?? "ssh"
+            info.commandLine = argv.joined(separator: " ")
+            info.signingPurpose = purpose
+            configure(&info)
+            return info
+        }
+        let callers = [
+            caller(["ssh", "git@github.com", "git-receive-pack 'acme/app.git'"], chain: ["ssh", "git", "zsh"]),
+            caller(["ssh", "git@github.com", "git-upload-pack 'acme/app.git'"], chain: ["ssh", "git", "Codex"]) {
+                $0.matchedGitRoute = "github.com/acme"
+            },
+            caller(["ssh", "-p", "2222", "root@10.0.0.5"], chain: ["ssh", "zsh", "Terminal"]) {
+                $0.boundHostKeyFingerprint = "SHA256:fixture"
+            },
+            caller(["ssh", "root@10.0.0.5", "uptime"], chain: ["ssh", "zsh"]),
+            caller(["ssh", "jump"], chain: ["ssh"]) { $0.isForwarded = true },
+            caller(["ssh-keygen", "-Y", "sign"], chain: ["ssh-keygen", "git"], purpose: .gitSignature),
+            caller(["ssh", "host"], chain: []),
+        ]
+        for info in callers {
+            let entry = SigningAuditEntry(caller: info, keyID: nil, keyName: "k", keyFingerprint: "SHA256:k",
+                                          decision: .approvedOnce, timestamp: Date(timeIntervalSince1970: 0))
+            XCTAssertNotNil(entry.context)
+            var legacy = entry
+            legacy.context = nil
+            XCTAssertEqual(entry.parsedDetail, legacy.parsedDetail, info.commandLine)
+            let reopened = try JSONDecoder().decode(SigningAuditEntry.self, from: JSONEncoder().encode(entry))
+            XCTAssertEqual(reopened, entry)
+        }
+        let push = SigningAuditEntry(caller: callers[0], keyID: nil, keyName: "k", keyFingerprint: "k", decision: .approvedOnce)
+        XCTAssertEqual(push.parsedDetail.actionKind, .gitPush)
+        XCTAssertEqual(push.parsedDetail.repository, "acme/app.git")
+
+        // A kind written by a newer version degrades to `.unknown` instead of failing the whole audit log.
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(push)) as? [String: Any])
+        var context = try XCTUnwrap(json["context"] as? [String: Any])
+        context["actionKind"] = "kindFromTheFuture"
+        json["context"] = context
+        let downgraded = try JSONDecoder().decode(SigningAuditEntry.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(downgraded.context?.actionKind, .unknown)
+        XCTAssertEqual(downgraded.parsedDetail.actionKind, .gitPush, "falls back to classifying the command line")
     }
 
     func testBackupHostConflictSkipsBindingOnRestoreAndMerge() async throws {
@@ -3287,7 +3728,7 @@ final class KeySentryKitTests: XCTestCase {
         try await storeA.exportEncryptedBundle(to: bundleURL, exportPassword: "exp", selectedKeyIDs: [key.id])
 
         let storeB = VaultStore(vaultURL: dir.appendingPathComponent("b.ks"), kdfParameters: .fastForTests)
-        let (restored, _) = try await storeB.restoreNewVault(from: bundleURL, exportPassword: "exp", newMasterPassword: "pw-b")
+        let (restored, _) = try await storeB.restoreNewVaultWithReport(from: bundleURL, exportPassword: "exp", newMasterPassword: "pw-b")
         XCTAssertEqual(restored.gitRoutes.count, 1)
         XCTAssertEqual(restored.gitRoutes[0].host, "github.com")
         XCTAssertEqual(restored.gitRoutes[0].pathPrefix, "acme")

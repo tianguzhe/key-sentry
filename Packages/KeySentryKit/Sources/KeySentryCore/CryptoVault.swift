@@ -4,13 +4,21 @@ import Darwin
 import Foundation
 import Security
 
-public enum VaultError: Error, LocalizedError, Sendable {
+public enum VaultError: Error, LocalizedError, Sendable, Equatable {
+    /// Why a file chosen as a migration backup cannot be one.
+    public enum NotABackupReason: Sendable, Equatable {
+        case missing, vaultFile, foreignFile
+    }
+
     case inUse
     case protectedDestination
     case alreadyExists
     case vaultNotFound
     case locked
     case invalidPasswordOrCorrupted
+    /// A backup is sealed with the password chosen at export, which users easily confuse with the master password.
+    case wrongBackupPassword
+    case notABackup(NotABackupReason)
     case invalidEnvelope(String)
     case kdfFailed(Int32)
     case ioFailed(String)
@@ -23,6 +31,11 @@ public enum VaultError: Error, LocalizedError, Sendable {
         case .vaultNotFound: return "未找到保险库文件"
         case .locked: return "保险库当前处于锁定状态，请先解锁"
         case .invalidPasswordOrCorrupted: return "主密码错误或密文校验失败"
+        case .wrongBackupPassword: return "备份密码错误，或备份文件已损坏。请输入导出这份备份时设置的密码，它不是保险库的登录密码。"
+        case .notABackup(.missing): return "找不到所选的备份文件，它可能已被移动或删除"
+        case .notABackup(.vaultFile):
+            return "所选文件是 KeySentry 保险库本身（vault.ks），不能直接恢复。请在原电脑的「备份与导出」中导出 .keysentry 备份后选择它"
+        case .notABackup(.foreignFile): return "所选文件不是 KeySentry 迁移备份，请选择导出的 .keysentry 文件"
         case .invalidEnvelope(let msg): return "保险库文件格式无效：\(msg)"
         case .kdfFailed(let code): return "Argon2id 密钥派生失败（错误码 \(code)）"
         case .ioFailed(let msg): return "文件读写失败：\(msg)"
@@ -429,16 +442,10 @@ public actor VaultStore {
 
     /// Imports keys and hosts from an encrypted `.keysentry` bundle, deduplicating by SHA-256 fingerprint.
     /// Bundles are untrusted input: keys are re-parsed and self-tested (recomputing public blobs/fingerprints/lines),
-    /// and hosts failing `ManagedHost.validate()` are dropped and counted in `skippedHosts`.
-    public func importEncryptedBundle(from sourceURL: URL, exportPassword: String) throws -> (addedKeys: Int, addedHosts: Int, skippedHosts: Int) {
-        let report = try importEncryptedBundleWithReport(from: sourceURL, exportPassword: exportPassword)
-        return (report.addedKeys, report.addedHosts, report.failedHosts.count)
-    }
-
+    /// and hosts failing `ManagedHost.validate()` are dropped and listed in `BackupImportReport.failedHosts`.
     public func importEncryptedBundleWithReport(from sourceURL: URL, exportPassword: String, localSSHHosts: [ManagedHost] = []) throws -> BackupImportReport {
         guard var current = payload, let activeKey, let salt, let vaultID else { throw VaultError.locked }
-        let envelope = try readEnvelope(from: sourceURL)
-        let imported = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
+        let imported = try openBackup(at: sourceURL, password: exportPassword).payload
         var report = BackupImportReport()
         _ = Self.mergeRecords(imported, into: &current, localSSHHosts: localSSHHosts, report: &report)
         current.updatedAt = Date()
@@ -456,16 +463,10 @@ public actor VaultStore {
 
     /// Creates a brand new vault directly from an encrypted `.keysentry` backup (migration to a new Mac).
     /// Keys are re-validated via sign/verify self-test and hosts failing `ManagedHost.validate()` are dropped.
-    public func restoreNewVault(from sourceURL: URL, exportPassword: String, newMasterPassword: String) throws -> (payload: VaultPayload, skippedHosts: Int) {
-        let restored = try restoreNewVaultWithReport(from: sourceURL, exportPassword: exportPassword, newMasterPassword: newMasterPassword)
-        return (restored.payload, restored.report.failedHosts.count)
-    }
-
     public func restoreNewVaultWithReport(from sourceURL: URL, exportPassword: String, newMasterPassword: String, localSSHHosts: [ManagedHost] = []) throws -> (payload: VaultPayload, report: BackupImportReport) {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         guard !isInitialized else { throw VaultError.alreadyExists }
-        let envelope = try readEnvelope(from: sourceURL)
-        let source = try VaultCrypto.open(envelope: envelope, password: exportPassword, expectedPurpose: "export")
+        let (source, sourceVaultID, sourceExportedAt) = try openBackup(at: sourceURL, password: exportPassword)
         var restored = source
         restored.keys = []
         restored.hosts = []
@@ -490,7 +491,10 @@ public actor VaultStore {
             }
             return copy
         }
-        let id = envelope.vaultID
+        // Every restored key came from this bundle, so it is backed up as of the bundle's own export time.
+        restored.lastBackupAt = sourceExportedAt ?? Date()
+        restored.backedUpKeyIDs = Set(restored.keys.map(\.id))
+        let id = sourceVaultID
         let salt = try VaultCrypto.randomBytes(16)
         let key = try VaultCrypto.deriveKey(password: newMasterPassword, salt: salt, params: kdfParameters)
         let vaultEnv = try VaultCrypto.sealWithKey(
@@ -646,7 +650,29 @@ public actor VaultStore {
         do {
             return try decoder.decode(VaultEnvelope.self, from: data)
         } catch {
-            throw VaultError.invalidEnvelope(error.localizedDescription)
+            // The decoder's own message is generic system English; the useful fact is that this is not our format.
+            throw VaultError.invalidEnvelope("文件内容不是 KeySentry 格式")
+        }
+    }
+
+    /// Opens a `.keysentry` migration bundle, naming the usual mistakes (wrong file, wrong password) precisely.
+    private func openBackup(at url: URL, password: String) throws -> (payload: VaultPayload, vaultID: UUID, exportedAt: Date?) {
+        guard FileManager.default.fileExists(atPath: url.path) else { throw VaultError.notABackup(.missing) }
+        let envelope: VaultEnvelope
+        do {
+            envelope = try readEnvelope(from: url)
+        } catch VaultError.invalidEnvelope {
+            throw VaultError.notABackup(.foreignFile)
+        }
+        guard envelope.magic == VaultEnvelope.magicHeader else { throw VaultError.notABackup(.foreignFile) }
+        guard envelope.purpose == "export" else {
+            throw VaultError.notABackup(envelope.purpose == "vault" ? .vaultFile : .foreignFile)
+        }
+        do {
+            return (try VaultCrypto.open(envelope: envelope, password: password, expectedPurpose: "export"),
+                    envelope.vaultID, envelope.exportedAt)
+        } catch VaultError.invalidPasswordOrCorrupted {
+            throw VaultError.wrongBackupPassword
         }
     }
 }
@@ -682,9 +708,5 @@ public enum KeySentryPaths {
 
     public static var sshConfigDDirectory: URL {
         sshDirectory.appendingPathComponent("config.d", isDirectory: true)
-    }
-
-    public static var managedSSHConfigURL: URL {
-        sshConfigDDirectory.appendingPathComponent("keysentry.conf")
     }
 }

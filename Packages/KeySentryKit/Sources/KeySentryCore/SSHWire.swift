@@ -104,11 +104,6 @@ public struct SSHWireWriter: Sendable {
         data.append(UInt8(value & 0xff))
     }
 
-    public mutating func writeUInt64(_ value: UInt64) {
-        writeUInt32(UInt32((value >> 32) & 0xffff_ffff))
-        writeUInt32(UInt32(value & 0xffff_ffff))
-    }
-
     public mutating func writeData(_ value: Data) {
         writeUInt32(UInt32(value.count))
         data.append(value)

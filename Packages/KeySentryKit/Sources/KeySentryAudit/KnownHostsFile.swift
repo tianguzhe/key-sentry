@@ -42,59 +42,45 @@ public struct KnownHostEndpoint: Sendable, Equatable {
 }
 
 public struct KnownHostRecord: Sendable, Equatable, Identifiable {
-    public enum Kind: String, Sendable {
-        case hostKey = "主机密钥"
-        case certificate = "主机证书"
-        case authority = "证书颁发机构"
-        case revoked = "已撤销"
-        case unrecognized = "未识别记录"
+    public enum Kind: Sendable {
+        case hostKey, certificate, authority, revoked, unrecognized
     }
 
+    /// 1-based line number in the snapshot the record was parsed from.
     public let id: Int
     public let hosts: [String]
     public let kind: Kind
     public let keyType: String
     public let fingerprint: String?
-    public let comment: String
-    public let expiresAt: Date?
-    public let isDuplicate: Bool
 
-    public var isHashed: Bool { hosts.contains { $0.hasPrefix("|1|") } }
-
-    public func isExpired(at date: Date = Date()) -> Bool {
-        expiresAt.map { $0 <= date } ?? false
-    }
-
-    public func matches(_ query: String) -> Bool {
-        if (hosts + [kind.rawValue, keyType, fingerprint ?? "", comment]).contains(where: { $0.localizedCaseInsensitiveContains(query) }) {
-            return true
-        }
-        if isHashed && ("哈希主机".localizedCaseInsensitiveContains(query) || hosts.contains(where: { Self.matchesHash($0, host: query) })) {
-            return true
-        }
-        return false
-    }
-
+    /// Whether this line applies to `endpoint`, following OpenSSH pattern rules (wildcards, `!` negation, hashes).
     func applies(to endpoint: KnownHostEndpoint) -> Bool {
         var matched = false
         for field in hosts {
             let negative = field.hasPrefix("!")
             let pattern = negative ? String(field.dropFirst()) : field
             let matches: Bool
-            if pattern.hasPrefix("|1|") {
-                matches = Self.matchesHash(pattern, host: endpoint.address)
-            } else if pattern.contains("*") || pattern.contains("?") {
+            if pattern.contains("*") || pattern.contains("?") {
                 let escaped = NSRegularExpression.escapedPattern(for: pattern)
                     .replacingOccurrences(of: "\\*", with: ".*")
                     .replacingOccurrences(of: "\\?", with: ".")
                 matches = endpoint.address.range(of: "^\(escaped)$", options: [.regularExpression, .caseInsensitive]) != nil
             } else {
-                matches = KnownHostEndpoint(recordHost: pattern) == endpoint
+                matches = Self.pattern(pattern, namesExactly: endpoint)
             }
             if matches && negative { return false }
             if matches { matched = true }
         }
         return matched
+    }
+
+    /// Whether a positive pattern on this line names `endpoint` itself rather than reaching it through a wildcard.
+    func namesExactly(_ endpoint: KnownHostEndpoint) -> Bool {
+        hosts.contains { Self.pattern($0, namesExactly: endpoint) }
+    }
+
+    static func pattern(_ pattern: String, namesExactly endpoint: KnownHostEndpoint) -> Bool {
+        pattern.hasPrefix("|1|") ? matchesHash(pattern, host: endpoint.address) : KnownHostEndpoint(recordHost: pattern) == endpoint
     }
 
     private static func matchesHash(_ field: String, host: String) -> Bool {
@@ -110,11 +96,11 @@ public struct KnownHostRecord: Sendable, Equatable, Identifiable {
 }
 
 public struct KnownHostsFile: Sendable {
-    public let url: URL
+    private let url: URL
     public let records: [KnownHostRecord]
     private let resolvedURL: URL
     private let source: KeyFileSnapshot?
-    let original: Data
+    private let original: Data
 
     public static var backupDirectory: URL {
         KeySentryPaths.baseDirectory.appendingPathComponent("known-hosts-backups", isDirectory: true)
@@ -134,22 +120,46 @@ public struct KnownHostsFile: Sendable {
         return Self(url: url, records: parse(file.data), resolvedURL: resolvedURL, source: file.snapshot, original: file.data)
     }
 
-    /// Line numbers belong to this snapshot. Deleting a row removes all patterns on that line.
-    public func remove(_ recordIDs: Set<KnownHostRecord.ID>, backupTo directory: URL = Self.backupDirectory) throws -> URL? {
-        let recordedIDs = Set(records.map(\.id))
-        guard !recordIDs.isEmpty, recordIDs.isSubset(of: recordedIDs) else { return nil }
-        let updated = original.split(separator: 0x0A, omittingEmptySubsequences: false)
-            .enumerated().filter { !recordIDs.contains($0.offset + 1) }.map(\.element)
-        return try replace(with: Data(updated.joined(separator: [0x0A])), backupTo: directory)
-    }
-
+    /// Stops trusting the saved keys on the given host-key lines for `endpoint` only: its exact (or hashed) patterns
+    /// are removed, other hosts sharing a line keep their trust, and a line left without patterns is dropped.
+    /// The original bytes are backed up first.
+    /// - Returns: The backup file written before the update.
+    /// - Throws: `RemoteSSHError.knownHostsChanged` when a record is not a host key naming `endpoint` in this snapshot
+    ///   or the file changed since it was loaded; `RemoteSSHError.knownHostsBusy` while another write holds the lock.
     @discardableResult
-    func replace(with updated: Data, backupTo directory: URL?) throws -> URL? {
-        guard let source, updated != original else { return nil }
-        // Use the resolved file for same-process and cross-process serialization while preserving the link.
-        let lockRoot = directory ?? resolvedURL.deletingLastPathComponent()
+    public func removeHost(_ endpoint: KnownHostEndpoint, fromRecords recordIDs: Set<KnownHostRecord.ID>,
+                           backupTo directory: URL = Self.backupDirectory) throws -> URL {
+        let targets = records.filter { recordIDs.contains($0.id) && $0.kind == .hostKey && $0.namesExactly(endpoint) }
+        guard let source, !recordIDs.isEmpty, targets.count == recordIDs.count else {
+            throw RemoteSSHError.knownHostsChanged
+        }
+
+        var updated: [Data] = []
+        for (offset, bytes) in original.split(separator: 0x0A, omittingEmptySubsequences: false).enumerated() {
+            guard recordIDs.contains(offset + 1) else {
+                updated.append(Data(bytes))
+                continue
+            }
+            // Host-key lines carry no marker, so the first field is the comma-separated pattern list.
+            let line = String(decoding: bytes, as: UTF8.self)
+            guard let start = line.firstIndex(where: { !$0.isWhitespace }),
+                  let end = line[start...].firstIndex(where: \.isWhitespace) else { throw RemoteSSHError.knownHostsChanged }
+            let kept = line[start..<end].split(separator: ",")
+                .filter { !KnownHostRecord.pattern(String($0), namesExactly: endpoint) }
+            if !kept.isEmpty {
+                updated.append(Data((String(line[..<start]) + kept.joined(separator: ",") + line[end...]).utf8))
+            }
+        }
+
+        // The lock lives in KeySentry's own backup directory, never next to the target, so nothing extra lands in
+        // ~/.ssh. It is keyed by the resolved path so writes through different symlinks still serialize.
         let lockName = "known-hosts-" + SHA256.hash(data: Data(resolvedURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
-        let lease = try ExclusiveFileLease(for: lockRoot.appendingPathComponent(lockName))
+        let lease: ExclusiveFileLease
+        do {
+            lease = try ExclusiveFileLease(for: directory.appendingPathComponent(lockName))
+        } catch VaultError.inUse {
+            throw RemoteSSHError.knownHostsBusy
+        }
         defer { withExtendedLifetime(lease) {} }
 
         func verifySource() throws {
@@ -160,66 +170,38 @@ public struct KnownHostsFile: Sendable {
         }
         try verifySource()
 
-        let backup: URL?
-        if let directory {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            let name = "known_hosts-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString).bak"
-            let destination = directory.appendingPathComponent(name)
-            guard FileManager.default.createFile(atPath: destination.path, contents: original,
-                                                 attributes: [.posixPermissions: 0o600]) else {
-                throw VaultError.ioFailed("无法备份 known_hosts，原文件已保留。")
-            }
-            backup = destination
-        } else {
-            backup = nil
+        let name = "known_hosts-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString).bak"
+        let backup = directory.appendingPathComponent(name)
+        guard FileManager.default.createFile(atPath: backup.path, contents: original,
+                                             attributes: [.posixPermissions: 0o600]) else {
+            throw VaultError.ioFailed("无法备份 known_hosts，原文件已保留。")
         }
 
         try verifySource()
-        try updated.write(to: resolvedURL, options: .atomic)
+        try Data(updated.joined(separator: [0x0A])).write(to: resolvedURL, options: .atomic)
         return backup
     }
 
-    private struct TrustKey: Hashable {
-        let hosts: [String]
-        let keyType: String
-        let key: Data
-    }
-
     static func parse(_ data: Data) -> [KnownHostRecord] {
-        var seen = Set<TrustKey>()
-        return data.split(separator: 0x0A, omittingEmptySubsequences: false).enumerated().compactMap { index, bytes in
-            let line = String(decoding: bytes, as: UTF8.self)
-            let fields = line.split(whereSeparator: \.isWhitespace)
+        data.split(separator: 0x0A, omittingEmptySubsequences: false).enumerated().compactMap { index, bytes in
+            let fields = String(decoding: bytes, as: UTF8.self).split(whereSeparator: \.isWhitespace)
             guard let first = fields.first, !first.hasPrefix("#") else { return nil }
             let marker = first.hasPrefix("@") ? String(first) : nil
             let body = marker == nil ? fields[...] : fields.dropFirst()
             let hosts = body.first.map { $0.split(separator: ",").map(String.init) } ?? []
             let keyType = body.dropFirst().first.map(String.init) ?? ""
-            let encoded = body.dropFirst(2).first.map(String.init)
-            let blob = encoded.flatMap { Data(base64Encoded: $0) }
+            let blob = body.dropFirst(2).first.flatMap { Data(base64Encoded: String($0)) }
             var wire = blob.map { SSHWireReader($0) }
             let validBlob = !keyType.isEmpty && (try? wire?.readString()) == keyType && (wire?.remaining ?? 0) > 0
-            let comment = body.dropFirst(3).joined(separator: " ")
-            let certificate = (marker == nil && keyType.hasSuffix("-cert-v01@openssh.com"))
-                ? encoded.flatMap { try? OpenSSHKeyCodec.parseCertificateLine("\(keyType) \($0)", kind: .host).info } : nil
             let kind: KnownHostRecord.Kind
             switch marker {
             case "@cert-authority": kind = .authority
             case "@revoked": kind = .revoked
-            case nil where certificate != nil: kind = .certificate
-            case nil where validBlob && !keyType.hasSuffix("-cert-v01@openssh.com"): kind = .hostKey
+            case nil where validBlob: kind = keyType.hasSuffix("-cert-v01@openssh.com") ? .certificate : .hostKey
             default: kind = .unrecognized
             }
-            var isDuplicate = false
-            if (kind == .hostKey || kind == .certificate), let blob {
-                let key = TrustKey(hosts: hosts, keyType: keyType, key: blob)
-                isDuplicate = !seen.insert(key).inserted
-            }
             return KnownHostRecord(id: index + 1, hosts: hosts, kind: kind, keyType: keyType,
-                                   fingerprint: validBlob ? blob.map(SSHFingerprint.sha256) : nil,
-                                   comment: kind == .unrecognized ? line : comment,
-                                   expiresAt: certificate?.validBefore, isDuplicate: isDuplicate)
+                                   fingerprint: validBlob ? blob.map(SSHFingerprint.sha256) : nil)
         }
     }
 }

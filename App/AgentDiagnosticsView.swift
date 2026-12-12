@@ -17,6 +17,7 @@ struct AgentDiagnosticsView: View {
         let configuration: SSHAgentConfiguration?
         let configurationError: String?
         let conflicts: [AgentConflict]
+        let misplacedIncludes: [AgentConflict]
     }
 
     private struct Probe: Equatable {
@@ -102,7 +103,7 @@ struct AgentDiagnosticsView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("现有通配 Include 若匹配 keysentry.conf，生成后 SSH 会立即载入。否则可以复制 Include 并自行加入 SSH 配置。")
+            Text("现有通配 Include 若匹配 keysentry.conf，生成后 SSH 会立即载入。否则请复制 Include，粘贴到 ~/.ssh/config 的第一行。")
         }
     }
 
@@ -126,9 +127,18 @@ struct AgentDiagnosticsView: View {
                 .disabled(!appState.isUnlocked)
             }
             if config.managedConfigExists && !config.includesManagedConfig {
+                // Already added but in the wrong place: copying it again would not help, so point at the line.
+                ForEach(status.misplacedIncludes) { include in
+                    row("Include 位置 · \(include.location)", detail: include.detail, passed: false)
+                    if let source = include.sourceURL {
+                        Button("在 Finder 中显示配置文件") { NSWorkspace.shared.activateFileViewerSelecting([source]) }
+                            .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                            .accessibilityHint(include.location)
+                    }
+                }
                 Button("复制 Include") { appState.copyManagedSSHInclude() }
                     .buttonStyle(WorkspaceButtonStyle())
-                    .help("由你自行加入 SSH 配置。")
+                    .help("粘贴到 ~/.ssh/config 的第一行，任何 Host 段之前。")
             }
             if selectedHost != nil {
                 switch config.selection {
@@ -160,8 +170,8 @@ struct AgentDiagnosticsView: View {
         return VStack(alignment: .leading, spacing: 7) {
             row("远端公钥认证", detail: check.map { appState.hostCheckLabel($0, kind: .publicKeyDiagnostic) } ?? "尚未执行",
                 passed: check.flatMap { $0.running ? nil : !$0.failed })
-            if let check, check.hostIdentityFailed {
-                HostFingerprintCheckButton(endpoint: check.hostKeyEndpoint)
+            if let check, let reason = check.failureReason, reason.involvesHostIdentity {
+                HostFingerprintCheckButton(endpoint: check.hostKeyEndpoint, reason: reason)
             }
             Button("测试实际登录") {
                 appState.performWorkspaceTask { await appState.testConfiguredLogin(host, diagnosePublicKey: true) }
@@ -206,9 +216,11 @@ struct AgentDiagnosticsView: View {
         }
         switch configuration {
         case .success(let config):
-            return LocalStatus(socket: socket.0, socketOK: socket.1, configuration: config, configurationError: nil, conflicts: conflicts)
+            return LocalStatus(socket: socket.0, socketOK: socket.1, configuration: config, configurationError: nil, conflicts: conflicts,
+                               misplacedIncludes: SSHConfigManager.misplacedManagedIncludes())
         case .failure(let error):
-            return LocalStatus(socket: socket.0, socketOK: socket.1, configuration: nil, configurationError: error.localizedDescription, conflicts: conflicts)
+            return LocalStatus(socket: socket.0, socketOK: socket.1, configuration: nil, configurationError: error.localizedDescription, conflicts: conflicts,
+                               misplacedIncludes: [])
         }
     }
 }

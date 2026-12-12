@@ -373,6 +373,8 @@ public enum HostValidationError: Error, LocalizedError, Sendable, Equatable {
     case invalidPortText
     case invalidPort(Int)
     case forbiddenOption(String)
+    /// `HostName user@host` is passed to ssh verbatim and fails as an unresolvable name.
+    case userInHostName(String)
 
     public var errorDescription: String? {
         switch self {
@@ -385,6 +387,8 @@ public enum HostValidationError: Error, LocalizedError, Sendable, Equatable {
             return "端口 \(port) 超出范围 1–65535"
         case .forbiddenOption(let keyword):
             return "附加选项不允许使用 \(keyword)：该指令会在本机执行命令/加载代码或破坏配置结构（跳板机请改用 ProxyJump）"
+        case .userInHostName(let value):
+            return "主机地址「\(value)」不能包含 @。请只填域名或 IP，用户名请填在「用户名」里"
         }
     }
 }
@@ -423,13 +427,15 @@ extension ManagedHost {
     /// Validates every field that is rendered into ssh_config or passed to `/usr/bin/ssh` argv.
     /// Throws `HostValidationError` on the first violation.
     public func validate() throws {
-        for (field, value) in [("别名", alias), ("HostName", hostName), ("User", user)] {
+        for (field, value) in [("别名", alias), ("主机地址", hostName), ("用户名", user)] {
             guard !value.isEmpty,
                   !value.hasPrefix("-"),
                   value.unicodeScalars.allSatisfy({ !Self.forbiddenTokenCharacters.contains($0) }) else {
                 throw HostValidationError.invalidField(field: field, value: value)
             }
         }
+        // User names may legitimately contain @ (directory accounts); a host address never does.
+        if hostName.contains("@") { throw HostValidationError.userInHostName(hostName) }
         guard (1...65_535).contains(port) else { throw HostValidationError.invalidPort(port) }
 
         for rawLine in extraOptions.components(separatedBy: .newlines) {
@@ -764,7 +770,8 @@ public enum SigningDecision: String, Codable, Sendable {
     }
 }
 
-public enum SigningAuditActionKind: String, Sendable, Equatable {
+/// Raw values are persisted in `SigningAuditContext`; never rename existing cases.
+public enum SigningAuditActionKind: String, Codable, Sendable, Equatable {
     case gitPush
     case gitFetch
     case gitTest
@@ -854,6 +861,47 @@ public struct SigningAuditDetail: Sendable, Equatable {
     }
 }
 
+/// Request facts captured when the entry is recorded. Entries written before this existed only carry the
+/// human-readable `callerChain`, which `SigningAuditEntry.parsedDetail` still parses as a fallback.
+public struct SigningAuditContext: Codable, Sendable, Equatable {
+    public var isForwarded: Bool
+    public var actionKind: SigningAuditActionKind
+    public var intentSummary: String
+    public var repository: String?
+    public var operationDetail: String?
+    public var hostKeyFingerprint: String?
+    /// Process chain ordered leaf → root.
+    public var processChain: [String]
+
+    public init(isForwarded: Bool, actionKind: SigningAuditActionKind, intentSummary: String, repository: String?,
+                operationDetail: String?, hostKeyFingerprint: String?, processChain: [String]) {
+        self.isForwarded = isForwarded
+        self.actionKind = actionKind
+        self.intentSummary = intentSummary
+        self.repository = repository
+        self.operationDetail = operationDetail
+        self.hostKeyFingerprint = hostKeyFingerprint
+        self.processChain = processChain
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isForwarded, actionKind, intentSummary, repository, operationDetail, hostKeyFingerprint, processChain
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isForwarded = try c.decode(Bool.self, forKey: .isForwarded)
+        // The audit log decodes as one array, so a kind added by a newer version must not make the whole vault
+        // unreadable here; the kind is display-only and `.unknown` falls back to the generic classification.
+        actionKind = (try? c.decode(SigningAuditActionKind.self, forKey: .actionKind)) ?? .unknown
+        intentSummary = try c.decode(String.self, forKey: .intentSummary)
+        repository = try c.decodeIfPresent(String.self, forKey: .repository)
+        operationDetail = try c.decodeIfPresent(String.self, forKey: .operationDetail)
+        hostKeyFingerprint = try c.decodeIfPresent(String.self, forKey: .hostKeyFingerprint)
+        processChain = try c.decode([String].self, forKey: .processChain)
+    }
+}
+
 public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var id: UUID
     public var timestamp: Date
@@ -861,7 +909,10 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var keyName: String
     public var keyFingerprint: String
     public var callerProcess: String
+    /// The caller's full command line, or its executable path when argv was unavailable. The key name is kept
+    /// for compatibility with existing vaults.
     public var callerPath: String
+    /// Human-readable " · "-joined summary, kept for search and export.
     public var callerChain: String
     public var callerPID: Int32
     public var decision: SigningDecision
@@ -872,6 +923,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var usesDefaultSSHConfig: Bool?
     /// Display metadata only. The verified identity describes the process connected to the Agent.
     public var sourceApplication: String?
+    /// Structured request facts; nil on entries recorded before it was introduced.
+    public var context: SigningAuditContext?
 
     public init(
         id: UUID = UUID(),
@@ -888,7 +941,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         purpose: SigningPurpose? = nil,
         verifiedCaller: SigningCallerIdentity? = nil,
         usesDefaultSSHConfig: Bool? = nil,
-        sourceApplication: String? = nil
+        sourceApplication: String? = nil,
+        context: SigningAuditContext? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -905,6 +959,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         self.verifiedCaller = verifiedCaller
         self.usesDefaultSSHConfig = usesDefaultSSHConfig
         self.sourceApplication = sourceApplication
+        self.context = context
     }
 
     /// Returns `targetHost` if stored structurally, or falls back to extracting a `user@host[:port]` token from
@@ -953,82 +1008,30 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         return (user, String(address), nil)
     }
 
-    /// Parses `callerChain`, `targetHost`, and `callerPath` into structured display fields for compact & expanded UI.
+    /// Structured display fields for compact & expanded UI. New entries use the recorded `context`; older ones
+    /// fall back to parsing `callerChain`. Both paths share the classification below.
     public var parsedDetail: SigningAuditDetail {
-        let segments = callerChain
-            .components(separatedBy: " · ")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
-        var isForwarded = false
-        var actionKind: SigningAuditActionKind = .unknown
-        var intentSummary = ""
-        var parsedTargetHost = resolvedTargetHost
-        var repository: String?
-        var operationDetail: String?
-        var hostKeyFingerprint: String?
-        var processChain: [String] = []
-
-        for segment in segments {
-            if segment.contains("Agent 转发") {
-                isForwarded = true
-                continue
-            }
-            if segment.hasPrefix("主机密钥 ") {
-                let fp = String(segment.dropFirst("主机密钥 ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !fp.isEmpty { hostKeyFingerprint = fp }
-                continue
-            }
-            if segment.contains(" ← ") {
-                processChain = segment
-                    .components(separatedBy: " ← ")
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                continue
-            }
-            if segment.hasPrefix("仓库：") || segment.hasPrefix("仓库:") {
-                let prefixLen = segment.hasPrefix("仓库：") ? "仓库：".count : "仓库:".count
-                let repo = String(segment.dropFirst(prefixLen)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !repo.isEmpty { repository = repo }
-                continue
-            }
-            if let detectedKind = Self.detectActionKind(fromIntent: segment) {
-                if actionKind == .unknown {
-                    actionKind = detectedKind
-                }
-                if intentSummary.isEmpty {
-                    intentSummary = segment
-                }
-                continue
-            }
-            if let resolved = parsedTargetHost, segment == resolved {
-                continue
-            }
-            if segment.contains("@"), !segment.contains(" "), !segment.hasPrefix("SHA256:") {
-                if parsedTargetHost == nil { parsedTargetHost = segment }
-                continue
-            }
-            if processChain.isEmpty && segment == callerProcess {
-                processChain = [segment]
-                continue
-            }
-            if operationDetail == nil {
-                operationDetail = segment
-            } else {
-                operationDetail = "\(operationDetail!) · \(segment)"
-            }
+        let recorded: SigningAuditContext
+        var targetHost: String?
+        if let context {
+            recorded = context
+            targetHost = resolvedTargetHost
+        } else {
+            (recorded, targetHost) = legacyContext()
         }
 
-        if processChain.isEmpty && !callerProcess.isEmpty {
-            processChain = [callerProcess]
-        }
+        var actionKind = recorded.actionKind
+        var intentSummary = recorded.intentSummary
+        var repository = recorded.repository
+        var operationDetail = recorded.operationDetail
+        let processChain = recorded.processChain.isEmpty && !callerProcess.isEmpty ? [callerProcess] : recorded.processChain
 
         let trimmedCommand = callerPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let commandLine = trimmedCommand.isEmpty ? nil : trimmedCommand
 
         if actionKind == .unknown {
             let lowerCmd = (commandLine ?? "").lowercased()
-            if isForwarded {
+            if recorded.isForwarded {
                 actionKind = .forwarded
             } else if lowerCmd.contains("git-receive-pack") {
                 actionKind = .gitPush
@@ -1036,7 +1039,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
                 actionKind = .gitFetch
             } else if processChain.contains(where: { $0.lowercased() == "git" }) {
                 actionKind = .git
-            } else if parsedTargetHost != nil {
+            } else if targetHost != nil {
                 actionKind = .login
             }
         }
@@ -1051,7 +1054,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
             }
             if purpose != .sshLogin {
                 intentSummary = purpose.label
-                parsedTargetHost = nil
+                targetHost = nil
                 repository = nil
                 operationDetail = nil
             }
@@ -1063,16 +1066,70 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
 
         return SigningAuditDetail(
             actionKind: actionKind,
-            isForwarded: isForwarded,
+            isForwarded: recorded.isForwarded,
             intentSummary: intentSummary,
-            targetHost: parsedTargetHost,
+            targetHost: targetHost,
             repository: repository,
             operationDetail: operationDetail,
-            hostKeyFingerprint: hostKeyFingerprint,
+            hostKeyFingerprint: recorded.hostKeyFingerprint,
             processChain: processChain,
             commandLine: commandLine,
             sourceApplication: sourceApplication
         )
+    }
+
+    /// Recovers request facts from the display text that entries stored before `context` existed.
+    /// It depends on the exact UI wording those versions wrote, so it must not be changed to follow new copy.
+    private func legacyContext() -> (context: SigningAuditContext, targetHost: String?) {
+        var context = SigningAuditContext(isForwarded: false, actionKind: .unknown, intentSummary: "", repository: nil,
+                                          operationDetail: nil, hostKeyFingerprint: nil, processChain: [])
+        var targetHost = resolvedTargetHost
+        let segments = callerChain
+            .components(separatedBy: " · ")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        for segment in segments {
+            if segment.contains("Agent 转发") {
+                context.isForwarded = true
+                continue
+            }
+            if segment.hasPrefix("主机密钥 ") {
+                let fp = String(segment.dropFirst("主机密钥 ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fp.isEmpty { context.hostKeyFingerprint = fp }
+                continue
+            }
+            if segment.contains(" ← ") {
+                context.processChain = segment
+                    .components(separatedBy: " ← ")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                continue
+            }
+            if let prefix = ["仓库：", "仓库:"].first(where: segment.hasPrefix) {
+                let repo = String(segment.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !repo.isEmpty { context.repository = repo }
+                continue
+            }
+            if let detectedKind = Self.detectActionKind(fromIntent: segment) {
+                if context.actionKind == .unknown { context.actionKind = detectedKind }
+                if context.intentSummary.isEmpty { context.intentSummary = segment }
+                continue
+            }
+            if let targetHost, segment == targetHost {
+                continue
+            }
+            if segment.contains("@"), !segment.contains(" "), !segment.hasPrefix("SHA256:") {
+                if targetHost == nil { targetHost = segment }
+                continue
+            }
+            if context.processChain.isEmpty && segment == callerProcess {
+                context.processChain = [segment]
+                continue
+            }
+            context.operationDetail = context.operationDetail.map { "\($0) · \(segment)" } ?? segment
+        }
+        return (context, targetHost)
     }
 
     private static func detectActionKind(fromIntent segment: String) -> SigningAuditActionKind? {
@@ -1252,6 +1309,19 @@ public struct VaultPayload: Codable, Sendable, Equatable {
     public var verifiedSSHIdentities: [VerifiedSSHIdentity]
     public var rotationPlans: [KeyRotationPlan]
     public var updatedAt: Date
+    /// When this vault was last exported as a `.keysentry` backup; nil if never (including vaults predating this).
+    public var lastBackupAt: Date?
+    /// Every key that has been in an exported backup. Private keys exist only in the vault, so a key missing here
+    /// is lost for good if this Mac or the master password is lost.
+    public var backedUpKeyIDs: Set<UUID>
+
+    public var keysMissingFromBackup: [ManagedSSHKey] { keys.filter { !backedUpKeyIDs.contains($0.id) } }
+
+    /// Marks the current keys as contained in a backup exported at `date`.
+    public mutating func recordBackup(at date: Date) {
+        lastBackupAt = date
+        backedUpKeyIDs.formUnion(keys.map(\.id))
+    }
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -1262,6 +1332,8 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         case verifiedSSHIdentities
         case rotationPlans
         case updatedAt
+        case lastBackupAt
+        case backedUpKeyIDs
     }
 
     public init(
@@ -1272,7 +1344,9 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         auditLog: [SigningAuditEntry] = [],
         verifiedSSHIdentities: [VerifiedSSHIdentity] = [],
         rotationPlans: [KeyRotationPlan] = [],
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        lastBackupAt: Date? = nil,
+        backedUpKeyIDs: Set<UUID> = []
     ) {
         self.version = version
         self.keys = keys
@@ -1282,6 +1356,8 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         self.verifiedSSHIdentities = verifiedSSHIdentities
         self.rotationPlans = rotationPlans
         self.updatedAt = updatedAt
+        self.lastBackupAt = lastBackupAt
+        self.backedUpKeyIDs = backedUpKeyIDs
     }
 
     public init(from decoder: Decoder) throws {
@@ -1294,6 +1370,8 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         verifiedSSHIdentities = Array((try c.decodeIfPresent([VerifiedSSHIdentity].self, forKey: .verifiedSSHIdentities) ?? []).prefix(100))
         rotationPlans = try c.decodeIfPresent([KeyRotationPlan].self, forKey: .rotationPlans) ?? []
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        lastBackupAt = try c.decodeIfPresent(Date.self, forKey: .lastBackupAt)
+        backedUpKeyIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .backedUpKeyIDs) ?? []
     }
 }
 
@@ -1452,6 +1530,31 @@ public enum GitHostCatalog {
         Preset(alias: "bitbucket", label: "Bitbucket (bitbucket.org)", host: "bitbucket.org", keywords: ["bitbucket"]),
         Preset(alias: "codeberg", label: "Codeberg (codeberg.org)", host: "codeberg.org", keywords: ["codeberg"]),
     ]
+
+    /// Where a user removes an SSH key from a hosted Git account.
+    public struct SSHKeySettingsGuide: Sendable, Equatable {
+        public let url: URL?
+        public let instruction: String
+    }
+
+    /// Only links confirmed to exist (checked against each site's 404 behavior in 2026-12); GitLab's URL could not
+    /// be confirmed that way, so it gets its documented menu path instead.
+    public static func sshKeySettings(forHost host: String) -> SSHKeySettingsGuide? {
+        switch host.lowercased() {
+        case "github.com", "ssh.github.com":
+            return SSHKeySettingsGuide(url: URL(string: "https://github.com/settings/keys"), instruction: "GitHub → Settings → SSH and GPG keys")
+        case "bitbucket.org":
+            return SSHKeySettingsGuide(url: URL(string: "https://bitbucket.org/account/settings/ssh-keys/"), instruction: "Bitbucket → Personal settings → SSH keys")
+        case "codeberg.org":
+            return SSHKeySettingsGuide(url: URL(string: "https://codeberg.org/user/settings/keys"), instruction: "Codeberg → Settings → SSH / GPG Keys")
+        case "gitee.com":
+            return SSHKeySettingsGuide(url: URL(string: "https://gitee.com/profile/sshkeys"), instruction: "Gitee → 设置 → SSH 公钥")
+        case "gitlab.com":
+            return SSHKeySettingsGuide(url: nil, instruction: "GitLab：头像 → Edit profile → Access → SSH keys")
+        default:
+            return nil
+        }
+    }
 
     public static func isGitService(host: String, user: String = "") -> Bool {
         let lower = host.lowercased()

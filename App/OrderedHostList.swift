@@ -129,7 +129,7 @@ private struct HostRow: View {
     let selected: Bool
 
     var body: some View {
-        let git = AppState.isGitServiceHost(host.hostName, user: host.user)
+        let git = GitHostCatalog.isGitService(host: host.hostName, user: host.user)
         WorkspaceRecordRow(title: host.alias, detail: "\(git ? "Git 服务" : "SSH 主机") · \(host.user)@\(host.hostName):\(host.port)",
                            icon: git ? "chevron.left.forwardslash.chevron.right" : "server.rack",
                            selected: selected, reorderable: true)

@@ -1,4 +1,5 @@
 import AppKit
+import KeySentryAgent
 import SwiftUI
 
 // "Key cabinet" palette: cool brushed-steel chrome, a dark blued-steel sidebar, and brass as the only brand hue.
@@ -101,6 +102,44 @@ extension View {
             .frame(minHeight: 32)
             .background(Color.ksSurface, in: RoundedRectangle(cornerRadius: 6))
             .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(Color.ksLine).allowsHitTesting(false) }
+    }
+}
+
+extension View {
+    /// Splits a pasted `user@host[:port]`, `ssh://…` or `ssh -p N user@host` typed into a host field into the
+    /// separate fields, instead of saving it as a HostName ssh cannot resolve.
+    func splitsPastedDestination(host: Binding<String>, user: Binding<String>?, port: Binding<String>) -> some View {
+        onChange(of: host.wrappedValue) { _, value in
+            guard let parsed = ProcessInspector.parseDestinationInput(value) else { return }
+            host.wrappedValue = parsed.host
+            if let name = parsed.user, let user { user.wrappedValue = name }
+            if let number = parsed.port { port.wrappedValue = String(number) }
+        }
+    }
+}
+
+enum WorkspaceClipboard {
+    @MainActor @discardableResult
+    static func copy(_ text: String) -> Bool {
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+extension Binding where Value == Bool {
+    /// Presents while `item` is non-nil; dismissing the presentation clears it.
+    init<Item: Sendable>(isPresent item: Binding<Item?>) {
+        self.init(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
+    }
+}
+
+struct WorkspaceErrorLabel: View {
+    let message: String
+
+    var body: some View {
+        Label(message, systemImage: "exclamationmark.circle")
+            .font(.ksDetail)
+            .foregroundStyle(Color.ksDanger)
     }
 }
 

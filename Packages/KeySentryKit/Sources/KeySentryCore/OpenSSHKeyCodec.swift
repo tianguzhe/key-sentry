@@ -2,8 +2,10 @@ import CryptoKit
 import Foundation
 import Security
 
-public enum SSHKeyCodecError: Error, LocalizedError, Sendable {
+public enum SSHKeyCodecError: Error, LocalizedError, Sendable, Equatable {
     case invalidPEM
+    /// The file is recognizably something else (public key, certificate, PuTTY key…); the message says what to do.
+    case notAPrivateKey(String)
     case passphraseRequired
     case wrongPassphrase
     case unsupportedKeyType(String)
@@ -15,6 +17,7 @@ public enum SSHKeyCodecError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidPEM: return "无法识别的 SSH 密钥或证书格式"
+        case .notAPrivateKey(let hint): return hint
         case .passphraseRequired: return "该私钥已设置口令，需要输入口令后才能导入保险库"
         case .wrongPassphrase: return "私钥口令不正确"
         case .unsupportedKeyType(let t): return "暂不支持的密钥类型：\(t)"
@@ -85,6 +88,31 @@ public enum OpenSSHKeyCodec {
         let material = try generateRSAInMemory(bits: bits, comment: comment)
         try selfTest(material)
         return material
+    }
+
+    /// Recognizes files people commonly pick instead of a private key, so import can say what to choose instead.
+    static func wrongKeyFileHint(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("PuTTY-User-Key-File-") {
+            return "这是 PuTTY 私钥（.ppk）。请在 PuTTYgen 中选择「Conversions → Export OpenSSH key」导出后再导入。"
+        }
+        let publicKeyHint = "这是公钥，不是私钥。请选择对应的私钥文件（通常是同名但不带 .pub 的文件）。"
+        if ["---- BEGIN SSH2 PUBLIC KEY ----", "-----BEGIN PUBLIC KEY-----", "-----BEGIN RSA PUBLIC KEY-----"]
+            .contains(where: trimmed.contains) {
+            return publicKeyHint
+        }
+        // authorized_keys lines may carry options before the key type, so look at the first two fields.
+        let leading = trimmed.prefix { !$0.isNewline }.split(whereSeparator: \.isWhitespace).prefix(2).map(String.init)
+        if leading.contains(where: { $0.hasSuffix("-cert-v01@openssh.com") }) {
+            return "这是 SSH 证书，不是私钥。请导入对应的私钥；同目录下名为「私钥文件名-cert.pub」的证书会自动关联。"
+        }
+        let publicKeyTypes = ["ssh-ed25519", "ssh-rsa", "ssh-dss", "ecdsa-sha2-", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-"]
+        if leading.contains(where: { field in publicKeyTypes.contains { field.hasPrefix($0) } }) {
+            return publicKeyHint
+        }
+        if trimmed.contains("-----BEGIN CERTIFICATE-----") { return "这是 X.509（TLS）证书，不是 SSH 私钥。" }
+        if trimmed.contains("-----BEGIN PGP") { return "这是 PGP 密钥，不是 SSH 私钥。" }
+        return nil
     }
 
     // MARK: - Inspection (Safe Read-Only, Works Even for Encrypted or Legacy Weak Keys)
@@ -206,7 +234,12 @@ public enum OpenSSHKeyCodec {
     /// sign/verify self-test before it is returned.
     /// - Throws: `passphraseRequired`, `wrongPassphrase`, `unsupportedKeyType`, `corruptedKey`, `invalidPEM`.
     public static func importPrivateKey(_ data: Data, passphrase: String? = nil) throws -> ParsedPrivateKeyMaterial {
-        guard let text = String(data: data, encoding: .utf8) else { throw SSHKeyCodecError.invalidPEM }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw SSHKeyCodecError.notAPrivateKey("所选文件不是文本格式的私钥（可能是 .p12 或 DER 文件），请先转换为 PEM 或 OpenSSH 格式再导入。")
+        }
+        if !text.contains("PRIVATE KEY-----"), let hint = wrongKeyFileHint(text) {
+            throw SSHKeyCodecError.notAPrivateKey(hint)
+        }
         let material: ParsedPrivateKeyMaterial
         if text.contains("-----BEGIN OPENSSH PRIVATE KEY-----") {
             let meta = try inspectPrivateKeyData(data)
@@ -256,12 +289,7 @@ public enum OpenSSHKeyCodec {
         return (alg, blob, comment)
     }
 
-    public enum CertificateKind: UInt32, Sendable {
-        case user = 1
-        case host = 2
-    }
-
-    public static func parseCertificateLine(_ line: String, kind: CertificateKind = .user) throws -> (info: CertificateInfo, innerPublicKeyBlob: Data) {
+    public static func parseCertificateLine(_ line: String) throws -> (info: CertificateInfo, innerPublicKeyBlob: Data) {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
         guard parts.count >= 2 else { throw SSHKeyCodecError.invalidPEM }
@@ -318,8 +346,8 @@ public enum OpenSSHKeyCodec {
 
         let serial = try r.readUInt64()
         let certKind = try r.readUInt32() // 1 = SSH2_CERT_TYPE_USER, 2 = SSH2_CERT_TYPE_HOST
-        guard certKind == kind.rawValue else {
-            throw SSHKeyCodecError.unsupportedKeyType("证书类型不匹配（期望 \(kind.rawValue)，实际 \(certKind)）")
+        guard certKind == 1 else {
+            throw SSHKeyCodecError.unsupportedKeyType("仅支持用户证书（SSH2_CERT_TYPE_USER），当前证书类型为 \(certKind)")
         }
         let keyID = try r.readString()
 

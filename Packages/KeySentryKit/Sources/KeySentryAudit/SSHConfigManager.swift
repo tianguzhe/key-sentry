@@ -285,6 +285,32 @@ public enum SSHConfigManager {
         return references
     }
 
+    /// Include lines that load the managed snippet from inside a Host or conditional Match block. ssh only applies
+    /// them to that block, so every other connection silently bypasses KeySentry; the result names the line to move.
+    /// Placements that apply to every host (top of file, `Host *`, after `Match all`) are not reported.
+    public static func misplacedManagedIncludes(sshDirectory: URL = KeySentryPaths.sshDirectory) -> [AgentConflict] {
+        let managed = sshDirectory.appendingPathComponent("config.d/keysentry.conf").resolvingSymlinksInPath().path
+        guard let records = try? configRecords(from: sshDirectory.appendingPathComponent("config"), includeManaged: false) else {
+            return []
+        }
+        let home = KeySentryPaths.homeDirectory.path
+        return records.compactMap { record -> AgentConflict? in
+            guard record.keyword == "include", let file = record.file,
+                  // Same test as `agentConfiguration`: does the line apply to an arbitrary destination?
+                  !ConfigRecord(keyword: record.keyword, values: [], scopes: record.scopes).applies(to: ""),
+                  record.values.contains(where: { token in
+                      let expanded = expandTilde(token)
+                      let pattern = expanded.hasPrefix("/") ? expanded : sshDirectory.appendingPathComponent(expanded).path
+                      return globPaths(pattern).contains { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path == managed }
+                  }) else { return nil }
+            let block = record.scopes.last.map { $0.isEmpty ? "Match 条件块内，只在条件满足时生效" : "「Host \($0.joined(separator: " "))」段内，只对这些主机生效" } ?? ""
+            let path = file.path
+            let shown = path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+            return AgentConflict(location: "\(shown):\(record.line)", detail: "Include 位于\(block)。请把它移到文件开头。",
+                                 sourceURL: file)
+        }
+    }
+
     public static func managedIncludeDirective(sshDirectory: URL = KeySentryPaths.sshDirectory) -> String {
         "Include \(quoteIfNeeded(sshDirectory.appendingPathComponent("config.d/keysentry.conf").path))"
     }
@@ -308,10 +334,24 @@ public enum SSHConfigManager {
         }
     }
 
-    public static func gitRoutingConflicts(hosts: Set<String>, configURL: URL = KeySentryPaths.sshConfigURL) throws -> Set<String> {
-        guard !hosts.isEmpty else { return [] }
+    /// Directives in the user's or system ssh config that would override per-route key selection, keyed by host,
+    /// so the UI can point at the exact file and line to change.
+    public static func gitRoutingConflicts(hosts: Set<String>,
+                                           configURL: URL = KeySentryPaths.sshConfigURL) throws -> [String: [AgentConflict]] {
+        guard !hosts.isEmpty else { return [:] }
         let records = try userAndSystemRecords(from: configURL)
-        return Set(hosts.filter { hasGitRoutingConflict(for: $0, in: records) })
+        let home = KeySentryPaths.homeDirectory.path
+        var result: [String: [AgentConflict]] = [:]
+        for host in hosts {
+            let conflicts = gitRoutingConflictRecords(for: host, in: records).map { record in
+                let path = record.file?.path ?? ""
+                let shown = path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+                return AgentConflict(location: "\(shown):\(record.line)",
+                                     detail: ([record.keyword] + record.values).joined(separator: " "), sourceURL: record.file)
+            }
+            if !conflicts.isEmpty { result[host] = conflicts }
+        }
+        return result
     }
 
     /// Captures the parsed configuration used by migration verification. Reading it never evaluates Match exec.
@@ -377,7 +417,11 @@ public enum SSHConfigManager {
     }
 
     private static func hasGitRoutingConflict(for host: String, in records: [ConfigRecord]) -> Bool {
-        records.contains { record in
+        !gitRoutingConflictRecords(for: host, in: records).isEmpty
+    }
+
+    private static func gitRoutingConflictRecords(for host: String, in records: [ConfigRecord]) -> [ConfigRecord] {
+        records.filter { record in
             guard record.possiblyApplies(to: host) else { return false }
             switch record.keyword {
             case "identityagent", "identityfile", "identitiesonly", "certificatefile": return true

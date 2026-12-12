@@ -39,6 +39,7 @@ bash Scripts/build.sh
   - `SSHWire.swift`：SSH 线协议读写与指纹；`ProcessRunner`：带超时、并发抽取管道的外部命令执行（用于 `ssh` 等只读工具）。
 - **KeySentryAgent**
   - `SSHAgentServer`：Unix socket 上的 ssh-agent 协议实现；`SSHAgentCoordinator`（actor）持有解锁后的密钥，决定每次签名是否放行。审批缓存按 *密钥 + 调用程序 + 目标主机* 三元组生效；支持 `session-bind@openssh.com`（`SessionBinding`），经转发的 agent 请求一律弹窗、不走缓存。actor 在等待审批期间可重入，审批返回后会重新校验锁定状态与密钥。
+  - 锁定时按需解锁（类似 1Password）：本机客户端请求密钥列表会被挂起并弹出主密码框（`awaitUnlock`），解锁后原请求继续；等待最长 60 秒，客户端断开即结束；多个等待者共用一个弹窗；用户点「暂不解锁」后同一来源应用 5 分钟内不再弹框；经转发的请求永不触发解锁框（防止远端索取主密码）。
   - `ProcessInspector`：通过 `LOCAL_PEERPID` 追溯调用进程链（如 `ssh ← zsh ← Terminal`），并从 argv 推断目标。
 - **KeySentryAudit**
   - `RiskScanner`：扫描 `~/.ssh` 的弱算法、宽权限、无口令私钥、证书过期等。
@@ -52,8 +53,8 @@ bash Scripts/build.sh
   - 审批请求走 FIFO `approvalQueue`，并发签名各自获得答复；锁定/退出时全部拒绝。
   - 系统休眠/屏幕休眠自动锁定；锁定时同时清空 coordinator 中的密钥与审批缓存。
   - 解锁状态或密钥变化后需调用 `syncAgentState()` 同步到 agent 并重写托管 ssh config。
-- `KeySentryApp.swift`：App 入口、菜单栏常驻（关窗/Cmd+Q 不退出）、`SigningApprovalPanelController`（锚定状态栏的审批弹窗）。
-- 其余视图按侧边栏分区组织（`KeysAndHostsViews`、`MigrationAndAuditViews`、`VaultGateView`）；通用 UI 组件与尺寸常量在 `WorkspaceDesign.swift`（`Workspace*` 前缀），新视图应复用它们。
+- `KeySentryApp.swift`：App 入口、菜单栏常驻（关窗/Cmd+Q 不退出）、`SigningApprovalPanelController`（锚定状态栏的审批弹窗，内容视图在 `SigningApprovalViews.swift`）。
+- 其余视图按功能分文件组织（如 `KeysWorkspaceViews`、`HostsWorkspaceViews`、`SigningAuditLogView`、`SigningApprovalViews`、`HostFingerprintCheckViews`）；通用 UI 组件与尺寸常量在 `WorkspaceDesign.swift`（`Workspace*` 前缀），新视图应复用它们。
 
 ## 约定
 

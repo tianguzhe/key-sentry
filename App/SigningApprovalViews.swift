@@ -1,0 +1,378 @@
+import AppKit
+import KeySentryAgent
+import KeySentryAudit
+import KeySentryCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Process-Aware Signing Approval Modal
+
+struct SigningApprovalModal: View {
+    let request: SigningApprovalRequest
+    let appState: AppState
+    var configuredHost: ParsedSSHHostEntry? = nil
+    var arrowCenterX: CGFloat = 215
+    let onResolve: (SigningApprovalOutcome) -> Void
+
+    private var caller: AgentCallerInfo { request.caller }
+
+    private var heading: (title: String, detail: String, icon: String) {
+        if caller.isForwarded { return ("转发的 SSH 签名请求", "请求来自远端服务器", "exclamationmark.shield") }
+        switch caller.signingPurpose {
+        case .gitSignature: return (caller.signingPurpose.label, "Git · SSH 签名", "signature")
+        case .fileSignature: return (caller.signingPurpose.label, "SSH · 文件签名", "doc.badge.checkmark")
+        case .other: return (caller.signingPurpose.label, "使用下方密钥签名", "key")
+        case .sshLogin: break
+        }
+        switch caller.requestKind {
+        case .gitPush: return ("推送代码", "Git · git push", "arrow.up.right")
+        case .gitFetch: return ("读取 Git 仓库", "Git · clone / pull / fetch", "arrow.down.left")
+        case .gitTest: return ("测试 Git SSH 连接", "Git · SSH 认证", "link")
+        case .git: return ("访问 Git 仓库", "Git · SSH 认证", "point.3.connected.trianglepath.dotted")
+        case .login: return ("登录 SSH 主机", "服务器登录", "server.rack")
+        case .remoteCommand: return ("执行远端命令", "SSH · 服务器", "terminal")
+        case .transfer: return ("传输文件", "SSH · SCP / SFTP / rsync", "arrow.left.arrow.right")
+        case .unknown: return ("登录 SSH 主机", "SSH 公钥认证", "server.rack")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 8) {
+                WorkspaceSheetHeader(title: heading.title, icon: heading.icon, detail: heading.detail)
+                Spacer(minLength: 4)
+                Button {
+                    onResolve(.deny)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.ksMuted)
+                        .frame(width: 22, height: 22)
+                        .background(Color.ksInset.opacity(0.75), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("拒绝并关闭")
+            }
+
+            if caller.isForwarded {
+                Label("只有在预期从远端服务器继续跳转时，才批准此请求。", systemImage: "exclamationmark.triangle.fill")
+                    .font(.ksBody.weight(.semibold))
+                    .foregroundStyle(Color.ksDanger)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.ksDanger.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            requestSummary
+
+            DisclosureGroup("请求详情") {
+                ScrollView {
+                    technicalDetails
+                }
+                .frame(height: 156)
+            }
+            .font(.ksDetail)
+
+            WorkspaceSheetFooter {
+                Button("拒绝", role: .destructive) { onResolve(.deny) }
+                    .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
+                    .keyboardShortcut(.cancelAction)
+
+                if let expiresAt = request.expiresAt {
+                    // Unanswered requests are denied by the agent; saying when avoids a silent "Permission denied".
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text("\(max(0, Int(expiresAt.timeIntervalSince(context.date).rounded(.up)))) 秒后自动拒绝")
+                            .font(.ksDetail)
+                            .monospacedDigit()
+                            .foregroundStyle(Color.ksMuted)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if case .approveForMinutes(let minutes) = request.policy {
+                    Button("放行 \(minutes) 分钟") { onResolve(.approveForMinutes(minutes)) }
+                        .buttonStyle(WorkspaceButtonStyle())
+                }
+
+                // A Return key intended for Terminal must never approve a signature.
+                Button("批准本次") { onResolve(.approveOnce) }
+                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+            }
+        }
+        .padding(18)
+        .padding(.top, 9)
+        .frame(width: 430)
+        .background(
+            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
+                .fill(Color.ksSurface)
+        )
+        .overlay(
+            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
+                .stroke(Color.ksLine.opacity(0.95), lineWidth: 1)
+        )
+        .clipShape(PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX))
+    }
+
+    private var requestSummary: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            summaryField("签名用途", value: caller.signingPurpose.label)
+            summaryField(caller.isForwarded ? "本机转发进程" : "调用进程", value: caller.processName)
+            if let identity = caller.verifiedIdentity {
+                summaryField("已验证代码签名", value: identity.label)
+            } else {
+                Label("调用方身份未验证 · 仅可批准本次", systemImage: "exclamationmark.shield")
+                    .font(.ksDetail.weight(.medium))
+                    .foregroundStyle(Color.ksWarning)
+            }
+            if appState.queuedApprovalCount > 1 {
+                Text("另有 \(appState.queuedApprovalCount - 1) 个请求等待审批")
+                    .font(.ksDetail).foregroundStyle(Color.ksMuted)
+            }
+            switch caller.signingPurpose == .sshLogin ? caller.requestKind : .unknown {
+            case .gitPush, .gitFetch, .gitTest, .git:
+                if !caller.targetDetail.isEmpty {
+                    let repo = caller.targetDetail.hasPrefix("仓库：") ? String(caller.targetDetail.dropFirst(3)) : caller.targetDetail
+                    summaryField("仓库", value: repo)
+                }
+                if let route = caller.matchedGitRoute, !route.isEmpty {
+                    summaryField("路径路由", value: route, note: "自动选键")
+                }
+                if !caller.targetHost.isEmpty {
+                    summaryField("Git 目标", value: caller.targetHost, note: "来自命令行")
+                }
+            case .login, .remoteCommand, .transfer:
+                if let host = configuredHost {
+                    summaryField("主机别名", value: host.alias, note: "本地 SSH 配置")
+                    let port = caller.requestedPort ?? host.port
+                    let user = caller.signingUser ?? host.user
+                    let address = host.hostName.contains(":") ? "[\(host.hostName)]" : host.hostName
+                    summaryField("配置中的登录地址", value: "\(user)@\(address):\(port)")
+                } else if !caller.targetHost.isEmpty {
+                    summaryField("SSH 目标", value: caller.targetHost, note: "来自命令行")
+                }
+            case .unknown:
+                if caller.signingPurpose == .sshLogin, !caller.targetHost.isEmpty {
+                    summaryField("SSH 目标", value: caller.targetHost, note: "来自命令行")
+                }
+            }
+
+            Divider()
+            ApprovalValue(label: "签名密钥") {
+                HStack(spacing: 7) {
+                    Text(verbatim: request.keyName)
+                        .font(.ksLabel)
+                    Text(request.keyAlgorithm)
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
+                }
+                .lineLimit(2)
+            }
+
+            if !caller.boundHostKeyFingerprint.isEmpty {
+                ApprovalValue(label: "主机校验") {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("会话已绑定主机密钥", systemImage: "checkmark.shield")
+                        Text(verbatim: caller.boundHostKeyFingerprint).font(.ksMono).textSelection(.enabled)
+                    }
+                        .font(.ksBody)
+                        .foregroundStyle(Color.ksSuccess)
+                }
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.ksCanvas, in: RoundedRectangle(cornerRadius: 8))
+        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.ksLine).allowsHitTesting(false) }
+    }
+
+    private var technicalDetails: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !caller.boundHostKeyFingerprint.isEmpty {
+                summaryField("会话主机密钥指纹", value: caller.boundHostKeyFingerprint, limit: nil)
+            }
+            if configuredHost != nil, !caller.targetHost.isEmpty {
+                summaryField("原始目标 · 来自命令行", value: caller.targetHost, limit: nil)
+            }
+            if !caller.targetDetail.isEmpty {
+                summaryField("操作详情", value: caller.targetDetail, limit: nil)
+            }
+            summaryField("发起进程链", value: caller.chainDescription, limit: nil)
+            if let source = caller.sourceApplication {
+                summaryField("来源应用线索", value: source, note: "来自进程链", limit: nil)
+            }
+            if !caller.commandLine.isEmpty {
+                summaryField("完整命令", value: caller.commandLine, limit: nil)
+            }
+            summaryField("所用密钥的 SHA-256 指纹", value: request.keyFingerprint, limit: nil)
+        }
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func summaryField(_ title: String, value: String, note: String? = nil, limit: Int? = 2) -> some View {
+        ApprovalValue(label: title) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: value)
+                    .font(.ksMono)
+                    .foregroundStyle(Color.ksInk)
+                    .lineLimit(limit)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                if let note {
+                    Text(note).font(.ksDetail).foregroundStyle(Color.ksMuted)
+                }
+            }
+        }
+    }
+}
+
+private struct ApprovalValue<Value: View>: View {
+    var label: String
+    @ViewBuilder var value: Value
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .font(.ksDetail)
+                .foregroundStyle(Color.ksMuted)
+                .frame(width: 86, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            value.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// Seamless macOS menu-bar popover bubble with an integrated top caret pointing at the status bar icon.
+struct PopoverBubbleShape: Shape {
+    var cornerRadius: CGFloat = 14
+    var arrowWidth: CGFloat = 22
+    var arrowHeight: CGFloat = 9
+    var arrowCenterX: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let r = min(cornerRadius, min(w, h - arrowHeight) / 2)
+        let top = arrowHeight
+        let hw = arrowWidth / 2
+        let minArrowX = r + hw + 6
+        let maxArrowX = max(minArrowX, w - r - hw - 6)
+        let ax = min(max(arrowCenterX, minArrowX), maxArrowX)
+
+        var p = Path()
+        p.move(to: CGPoint(x: r, y: top))
+
+        // Lead-in to top caret with smooth base fillets and slightly softened apex
+        p.addLine(to: CGPoint(x: ax - hw - 3, y: top))
+        p.addQuadCurve(to: CGPoint(x: ax - hw + 2, y: top - 2.4), control: CGPoint(x: ax - hw, y: top))
+        p.addLine(to: CGPoint(x: ax - 1.5, y: 1.4))
+        p.addQuadCurve(to: CGPoint(x: ax + 1.5, y: 1.4), control: CGPoint(x: ax, y: 0))
+        p.addLine(to: CGPoint(x: ax + hw - 2, y: top - 2.4))
+        p.addQuadCurve(to: CGPoint(x: ax + hw + 3, y: top), control: CGPoint(x: ax + hw, y: top))
+
+        // Top-right corner
+        p.addLine(to: CGPoint(x: w - r, y: top))
+        p.addArc(center: CGPoint(x: w - r, y: top + r), radius: r, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+
+        // Bottom-right corner
+        p.addLine(to: CGPoint(x: w, y: h - r))
+        p.addArc(center: CGPoint(x: w - r, y: h - r), radius: r, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+
+        // Bottom-left corner
+        p.addLine(to: CGPoint(x: r, y: h))
+        p.addArc(center: CGPoint(x: r, y: h - r), radius: r, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+
+        // Top-left corner
+        p.addLine(to: CGPoint(x: 0, y: top + r))
+        p.addArc(center: CGPoint(x: r, y: top + r), radius: r, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+
+        p.closeSubpath()
+        return p
+    }
+}
+
+// MARK: - Unlock on Demand
+
+/// Master-password prompt, either for a local ssh/git client waiting on the locked vault (the agent holds its
+/// request meanwhile, so the original command continues after unlock) or opened from the menu bar (`request` nil).
+struct AgentUnlockPrompt: View {
+    let request: AgentUnlockRequest?
+    let appState: AppState
+    var arrowCenterX: CGFloat
+    let onDecline: () -> Void
+    @State private var password = ""
+    @FocusState private var passwordFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 8) {
+                WorkspaceSheetHeader(title: "解锁 KeySentry", icon: "lock",
+                                     detail: request.map { "「\($0.source)」正在请求 SSH 密钥" } ?? "输入主密码以使用保险库中的 SSH 密钥")
+                Spacer(minLength: 4)
+                Button(action: onDecline) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.ksMuted)
+                        .frame(width: 22, height: 22)
+                        .background(Color.ksInset.opacity(0.75), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("暂不解锁")
+            }
+
+            if let request {
+                Text("解锁后请求会自动继续，无需重新执行命令。")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+                Text(verbatim: request.callerChain)
+                    .font(.ksMono)
+                    .foregroundStyle(Color.ksMuted)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+
+            SecureField("主密码", text: $password)
+                .workspaceTextInput()
+                .focused($passwordFocused)
+                .onSubmit(unlock)
+                .accessibilityLabel("主密码")
+            if let error = appState.gateError {
+                WorkspaceErrorLabel(message: error)
+            }
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button("暂不解锁", action: onDecline)
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                Button("解锁", action: unlock)
+                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(password.isEmpty || appState.isBusy)
+            }
+        }
+        .padding(18)
+        .padding(.top, 9)
+        .frame(width: 430)
+        .background(
+            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
+                .fill(Color.ksSurface)
+        )
+        .overlay(
+            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
+                .stroke(Color.ksLine.opacity(0.95), lineWidth: 1)
+        )
+        .clipShape(PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX))
+        .onAppear { passwordFocused = true }
+    }
+
+    private func unlock() {
+        guard !password.isEmpty, !appState.isBusy else { return }
+        let input = password
+        password = ""
+        // On success the agent answers every waiting client and withdraws this prompt; a wrong password shows gateError.
+        Task { await appState.unlockVault(masterPassword: input) }
+    }
+}

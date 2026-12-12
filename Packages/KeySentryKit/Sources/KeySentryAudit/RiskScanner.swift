@@ -15,6 +15,7 @@ public enum FindingCategory: String, Codable, Sendable {
     case staleKey
     case weakSSHConfig
     case remoteSSHD
+    case backup
 
     public var label: String {
         switch self {
@@ -31,6 +32,7 @@ public enum FindingCategory: String, Codable, Sendable {
         case .staleKey: return "长期未轮换"
         case .weakSSHConfig: return "SSH 弱算法配置"
         case .remoteSSHD: return "远端 sshd 配置"
+        case .backup: return "备份"
         }
     }
 }
@@ -42,6 +44,7 @@ public enum FindingAction: Sendable, Equatable {
     case shredPlaintextFile(DiscoveredLocalKey)
     case rotateWeakKey(keyID: UUID)
     case tightenApprovalPolicy(keyID: UUID)
+    case exportBackup
 }
 
 public struct RiskFinding: Sendable, Identifiable, Equatable {
@@ -119,7 +122,6 @@ public struct SecurityScanReport: Sendable, Equatable {
 
     public var criticalCount: Int { findings.filter { $0.severity == .critical }.count }
     public var warningCount: Int { findings.filter { $0.severity == .warning }.count }
-    public var infoCount: Int { findings.filter { $0.severity == .info }.count }
 
     public var isZeroPlaintextAchieved: Bool {
         score != nil && localPrivateKeys.isEmpty
@@ -307,8 +309,12 @@ public enum RiskScanner {
                         category: .weakAlgorithm,
                         title: "本地弱算法私钥：\(name)（\(meta.algorithm.displayName)）",
                         detail: meta.algorithm.securityReason,
-                        recommendation: "立即在 KeySentry 生成新的 ECDSA P-384 密钥替换该旧密钥，并销毁本地文件。",
-                        targetPath: url.path
+                        // Rotation only works on vault keys, so a key still on disk has to be migrated first.
+                        recommendation: inVault
+                            ? "该密钥已在保险库托管，可在保险库弱算法提醒中一键生成替代密钥并按轮换清单替换。"
+                            : "先迁入 KeySentry 保险库，再一键生成替代密钥并按轮换清单替换，最后销毁本地文件。",
+                        targetPath: url.path,
+                        action: inVault ? .none : .migrateToVault(path: url.path)
                     ))
                 }
 
@@ -426,6 +432,23 @@ public enum RiskScanner {
                         keyID: key.id
                     ))
                 }
+            }
+
+            // A gentle reminder (info, like key age): private keys exist only in the vault, so an unexported key
+            // is lost with this Mac or the master password.
+            let missing = vaultPayload.keysMissingFromBackup
+            if !missing.isEmpty {
+                let never = vaultPayload.lastBackupAt == nil
+                findings.append(RiskFinding(
+                    severity: .info,
+                    category: .backup,
+                    title: never ? "保险库从未导出备份" : "\(missing.count) 把密钥不在任何备份中",
+                    detail: never
+                        ? "私钥只保存在本机保险库中。更换电脑、硬盘损坏或忘记主密码时，没有备份的密钥将无法恢复。"
+                        : "上次导出备份后新增了：\(missing.map(\.name).joined(separator: "、"))。",
+                    recommendation: "在「备份与导出」中导出一份加密备份，并保存在这台 Mac 以外的地方。",
+                    action: .exportBackup
+                ))
             }
         }
 
