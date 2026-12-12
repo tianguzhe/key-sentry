@@ -18,6 +18,22 @@ final class KeySentryKitTests: XCTestCase {
 
     // MARK: - 1. Argon2id + AES-256-GCM Vault & Dual-Mode Export
 
+    func testPasswordStrengthFlagsGuessablePasswordsAndAcceptsPassphrases() {
+        // Below the 8-character minimum the vault refuses the password; the hint must not call it acceptable.
+        XCTAssertEqual(PasswordStrength.evaluate("abc12").level, .tooShort)
+        // Meets the minimum but is trivially guessable.
+        for weak in ["12345678", "password", "aaaaaaaaaa", "qwertyuiop", "abcdefgh1", "11112222", "Password1"] {
+            XCTAssertEqual(PasswordStrength.evaluate(weak).level, .weak, weak)
+        }
+        // Mixed classes but short: acceptable, not strong.
+        XCTAssertEqual(PasswordStrength.evaluate("k7#Rw2pQ").level, .fair)
+        // Long or multi-word passphrases are strong even with a single character class.
+        for strong in ["Master#Password2026", "correct horse battery staple", "柜子里的钥匙要锁好别弄丢", "tR4!vq9#Lm2@xZ"] {
+            XCTAssertEqual(PasswordStrength.evaluate(strong).level, .strong, strong)
+        }
+        XCTAssertFalse(PasswordStrength.evaluate("12345678").hint.isEmpty)
+    }
+
     func testVaultCreateUnlockLockAndBundleMigration() async throws {
         let dir = try makeTempDir("vault")
         let vaultURL = dir.appendingPathComponent("vault.ks")
@@ -465,6 +481,31 @@ final class KeySentryKitTests: XCTestCase {
 
     /// Idle clients (ControlMaster / ForwardAgent / stuck sockets) must not starve the agent.
     /// Deliberately synchronous so the test itself never occupies a cooperative-pool thread.
+    func testAgentRestartRecreatesExternallyRemovedSocket() throws {
+        let dir = try makeTempDir("ar")
+        let sockURL = dir.appendingPathComponent("a.sock")
+        let server = SSHAgentServer(socketURL: sockURL)
+        try server.start()
+        defer { server.stop() }
+
+        // start() is a no-op while listening, so a socket deleted out from under the agent stays gone.
+        try FileManager.default.removeItem(at: sockURL)
+        try server.start()
+        XCTAssertThrowsError(try Self.connectUnixSocket(sockURL.path))
+
+        server.stop()
+        try server.start()
+        XCTAssertTrue(server.isRunning)
+        let fd = try Self.connectUnixSocket(sockURL.path)
+        close(fd)
+
+        // Restarting a healthy agent keeps it reachable too.
+        server.stop()
+        try server.start()
+        let again = try Self.connectUnixSocket(sockURL.path)
+        close(again)
+    }
+
     func testAgentStaysResponsiveWithManyIdleClients() throws {
         let dir = try makeTempDir("agent-idle")
         let sockURL = dir.appendingPathComponent("a.sock")
@@ -1566,6 +1607,41 @@ final class KeySentryKitTests: XCTestCase {
         idleLock.schedule(after: nil) { locks.append("disabled") }
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(locks, ["active"])
+    }
+
+    @MainActor
+    func testIdleLockWarnsBeforeLockingAndRescheduleCancelsWarning() async throws {
+        let idleLock = VaultIdleLock()
+        var events = [String]()
+        idleLock.schedule(after: .milliseconds(120), warnBefore: .milliseconds(80), warn: { events.append("warn") }) {
+            events.append("lock")
+        }
+        try await Task.sleep(for: .milliseconds(70))
+        XCTAssertEqual(events, ["warn"])
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(events, ["warn", "lock"])
+
+        // Activity after the warning pushes the deadline out; neither the old lock nor a second warning fires early.
+        events.removeAll()
+        idleLock.schedule(after: .milliseconds(200), warnBefore: .milliseconds(100), warn: { events.append("warn1") }) {
+            events.append("lock1")
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(events, ["warn1"])
+        idleLock.schedule(after: .milliseconds(1000), warnBefore: .milliseconds(100), warn: { events.append("warn2") }) {
+            events.append("lock2")
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(events, ["warn1"])
+        idleLock.cancel()
+
+        // A lead time longer than the delay warns immediately rather than never.
+        events.removeAll()
+        idleLock.schedule(after: .milliseconds(30), warnBefore: .seconds(60), warn: { events.append("warn") }) {
+            events.append("lock")
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(events, ["warn", "lock"])
     }
 
     func testAuditHostDraftUsesLoginEndpointAndRejectsOtherResults() throws {

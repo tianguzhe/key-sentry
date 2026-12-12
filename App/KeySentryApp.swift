@@ -645,7 +645,7 @@ struct MenuBarContentView: View {
                         .font(.ksLabel)
                         .foregroundStyle(Color.ksMuted)
                         .padding(.bottom, 3)
-                    ForEach(appState.payload.keys.prefix(4)) { key in
+                    ForEach(menuBarKeys) { key in
                         Button {
                             if WorkspaceClipboard.copy(key.publicKeyLine) {
                                 copiedKeyID = key.id
@@ -713,6 +713,18 @@ struct MenuBarContentView: View {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+    }
+
+    /// The keys most likely to be copied: recently used first, then vault order (newest first) for ties and
+    /// never-used keys. The index tie-break keeps the list from reshuffling between renders.
+    private var menuBarKeys: [ManagedSSHKey] {
+        appState.payload.keys.enumerated()
+            .sorted { lhs, rhs in
+                let l = lhs.element.lastUsedAt ?? .distantPast, r = rhs.element.lastUsedAt ?? .distantPast
+                return l != r ? l > r : lhs.offset < rhs.offset
+            }
+            .prefix(4)
+            .map(\.element)
     }
 
     private var signingGrantList: some View {

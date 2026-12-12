@@ -75,6 +75,16 @@ struct AgentDiagnosticsView: View {
                     refreshCount += 1
                 }
                     .buttonStyle(WorkspaceButtonStyle())
+                // Offered only when the socket is unreachable: restarting cuts every live ssh/git connection.
+                if !appState.isAgentRunning || status?.socketOK == false {
+                    Button("重启 Agent") {
+                        Task {
+                            await appState.restartAgent()
+                            refreshCount += 1
+                        }
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                }
                 Spacer()
                 Button("完成") { dismiss() }
                     .buttonStyle(WorkspaceButtonStyle(kind: .primary))

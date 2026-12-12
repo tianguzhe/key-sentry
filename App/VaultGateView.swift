@@ -75,6 +75,7 @@ struct VaultGateView: View {
                         }
 
                         if !appState.isInitialized {
+                            PasswordStrengthLabel(password: password)
                             WorkspaceFieldGroup(title: "确认主密码") {
                                 SecureField("再次输入主密码", text: $confirmPassword)
                                     .workspaceTextInput()
@@ -181,6 +182,7 @@ struct BackupPasswordSheet: View {
     @FocusState private var passwordFocused: Bool
     @State private var password = ""
     @State private var newMaster = ""
+    @State private var confirmNewMaster = ""
     @State private var working = false
     @State private var errorText: String?
 
@@ -196,6 +198,17 @@ struct BackupPasswordSheet: View {
             if restoring {
                 WorkspaceFieldGroup(title: "本机新主密码") {
                     SecureField("至少 8 位", text: $newMaster).workspaceTextInput()
+                        .accessibilityLabel("本机新主密码")
+                }
+                PasswordStrengthLabel(password: newMaster)
+                // The restored vault is re-encrypted with this password and it cannot be recovered, so a typo here
+                // would lose every key just restored; require it twice like every other new-password form.
+                WorkspaceFieldGroup(title: "确认新主密码") {
+                    SecureField("再次输入新主密码", text: $confirmNewMaster).workspaceTextInput()
+                        .accessibilityLabel("确认新主密码")
+                }
+                if !confirmNewMaster.isEmpty && newMaster != confirmNewMaster {
+                    WorkspaceErrorLabel(message: "两次输入的密码不一致")
                 }
             }
             if let errorText {
@@ -227,7 +240,7 @@ struct BackupPasswordSheet: View {
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                 .keyboardShortcut(.defaultAction)
-                .disabled(password.isEmpty || (restoring && newMaster.count < 8))
+                .disabled(password.isEmpty || (restoring && (newMaster.count < 8 || newMaster != confirmNewMaster)))
             }
         }
         .disabled(working)

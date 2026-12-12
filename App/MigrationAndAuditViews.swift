@@ -676,9 +676,13 @@ struct BackupAndExportView: View {
                 SecureField("至少 8 位", text: $exportPassword).workspaceTextInput()
                     .accessibilityLabel("备份密码")
             }
+            PasswordStrengthLabel(password: exportPassword)
             WorkspaceFieldGroup(title: "确认备份密码") {
                 SecureField("再次输入备份密码", text: $exportConfirm).workspaceTextInput()
                     .accessibilityLabel("确认备份密码")
+            }
+            if !exportConfirm.isEmpty && exportPassword != exportConfirm {
+                WorkspaceErrorLabel(message: "两次输入的密码不一致")
             }
 
             if let exportError { Text(exportError).font(.ksDetail).foregroundStyle(Color.ksDanger) }
@@ -717,9 +721,13 @@ struct BackupAndExportView: View {
                 SecureField("至少 8 位", text: $newMasterPassword).workspaceTextInput()
                     .accessibilityLabel("新主密码")
             }
+            PasswordStrengthLabel(password: newMasterPassword)
             WorkspaceFieldGroup(title: "确认新主密码") {
                 SecureField("再次输入新主密码", text: $confirmNewMasterPassword).workspaceTextInput()
                     .accessibilityLabel("确认新主密码")
+            }
+            if !confirmNewMasterPassword.isEmpty && newMasterPassword != confirmNewMasterPassword {
+                WorkspaceErrorLabel(message: "两次输入的密码不一致")
             }
             Button("更新主密码") {
                 let current = currentMasterPassword

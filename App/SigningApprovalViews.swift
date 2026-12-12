@@ -304,11 +304,21 @@ struct AgentUnlockPrompt: View {
     @State private var password = ""
     @FocusState private var passwordFocused: Bool
 
+    /// Read live: the panel is reused when the waiting client goes away, so `request` alone would go stale.
+    private var endedRequest: AgentUnlockRequest? {
+        if case .ended(let request) = appState.unlockPrompt { return request }
+        return nil
+    }
+
+    private var headerDetail: String {
+        if let endedRequest { return "「\(endedRequest.source)」的请求已结束" }
+        return request.map { "「\($0.source)」正在请求 SSH 密钥" } ?? "输入主密码以使用保险库中的 SSH 密钥"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 8) {
-                WorkspaceSheetHeader(title: "解锁 KeySentry", icon: "lock",
-                                     detail: request.map { "「\($0.source)」正在请求 SSH 密钥" } ?? "输入主密码以使用保险库中的 SSH 密钥")
+                WorkspaceSheetHeader(title: "解锁 KeySentry", icon: "lock", detail: headerDetail)
                 Spacer(minLength: 4)
                 Button(action: onDecline) {
                     Image(systemName: "xmark")
@@ -321,7 +331,12 @@ struct AgentUnlockPrompt: View {
                 .help("暂不解锁")
             }
 
-            if let request {
+            if endedRequest != nil {
+                Label("原命令已超时或被取消。解锁后，请重新执行该命令。", systemImage: "clock.arrow.circlepath")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksWarning)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let request {
                 Text("解锁后请求会自动继续，无需重新执行命令。")
                     .font(.ksDetail)
                     .foregroundStyle(Color.ksMuted)
@@ -337,6 +352,7 @@ struct AgentUnlockPrompt: View {
                 .workspaceTextInput()
                 .focused($passwordFocused)
                 .onSubmit(unlock)
+                .onChange(of: password) { _, value in appState.unlockPromptHasInput = !value.isEmpty }
                 .accessibilityLabel("主密码")
             if let error = appState.gateError {
                 WorkspaceErrorLabel(message: error)
@@ -347,7 +363,13 @@ struct AgentUnlockPrompt: View {
                 Button("暂不解锁", action: onDecline)
                     .buttonStyle(WorkspaceButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                Button("解锁", action: unlock)
+                Button(action: unlock) {
+                    // Argon2id takes about a second; without feedback the greyed-out button reads as a hang.
+                    HStack(spacing: 6) {
+                        if appState.isBusy { ProgressView().controlSize(.small) }
+                        Text(appState.isBusy ? "正在解锁…" : "解锁")
+                    }
+                }
                     .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                     .keyboardShortcut(.defaultAction)
                     .disabled(password.isEmpty || appState.isBusy)

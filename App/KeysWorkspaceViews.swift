@@ -12,6 +12,11 @@ struct KeysWorkspaceView: View {
     @State private var showImportSheet = false
     @State private var editingKey: ManagedSSHKey?
     @State private var keyPendingDeletion: ManagedSSHKey?
+    @FocusState private var gridFocused: Bool
+    @State private var gridColumns = 1
+
+    private static let cardMinWidth: CGFloat = 214
+    private static let cardSpacing: CGFloat = 14
 
     private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -110,36 +115,80 @@ struct KeysWorkspaceView: View {
 
     private var keyGrid: some View {
         let hosts = matchedHostByKey
-        return ScrollView {
-            if filteredKeys.isEmpty {
-                WorkspaceEmptyState(title: "没有匹配的密钥", detail: "试试名称、主机地址、标签或部分指纹。", icon: "magnifyingglass") {}
-                    .padding(.top, 60)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 214), spacing: 14)], spacing: 14) {
-                    ForEach(filteredKeys) { key in
-                        let selected = appState.selectedKeyID == key.id
-                        Button {
-                            appState.selectedKeyID = selected ? nil : key.id
-                        } label: {
-                            KeyTagCard(key: key, detail: hosts[key.id] ?? keyListDetail(for: key), selected: selected)
-                        }
-                        .buttonStyle(KeyTagButtonStyle(selected: selected))
-                        .accessibilityAddTraits(selected ? [.isSelected] : [])
-                        .accessibilityHint(selected ? "关闭详情" : "打开详情")
-                        .contextMenu {
-                            Button("编辑密钥信息…") { editingKey = key }
-                            Button("复制公钥") { copyPublicKey(key, in: appState) }
-                            Divider()
-                            Button("删除", role: .destructive) { keyPendingDeletion = key }
+        return ScrollViewReader { proxy in
+            ScrollView {
+                if filteredKeys.isEmpty {
+                    WorkspaceEmptyState(title: "没有匹配的密钥", detail: "试试名称、主机地址、标签或部分指纹。", icon: "magnifyingglass") {}
+                        .padding(.top, 60)
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.cardMinWidth), spacing: Self.cardSpacing)],
+                              spacing: Self.cardSpacing) {
+                        ForEach(filteredKeys) { key in
+                            let selected = appState.selectedKeyID == key.id
+                            Button {
+                                appState.selectedKeyID = selected ? nil : key.id
+                                gridFocused = true
+                            } label: {
+                                KeyTagCard(key: key, detail: hosts[key.id] ?? keyListDetail(for: key), selected: selected)
+                            }
+                            .buttonStyle(KeyTagButtonStyle(selected: selected))
+                            .accessibilityAddTraits(selected ? [.isSelected] : [])
+                            .accessibilityHint(selected ? "关闭详情" : "打开详情")
+                            .contextMenu {
+                                Button("编辑密钥信息…") { editingKey = key }
+                                Button("复制公钥") { copyPublicKey(key, in: appState) }
+                                Divider()
+                                Button("删除", role: .destructive) { keyPendingDeletion = key }
+                            }
+                            .id(key.id)
                         }
                     }
+                    .padding(.horizontal, WorkspaceMetrics.pageInset)
+                    .padding(.top, 4)
+                    .padding(.bottom, WorkspaceMetrics.pageBottomInset)
                 }
-                .padding(.horizontal, WorkspaceMetrics.pageInset)
-                .padding(.top, 4)
-                .padding(.bottom, WorkspaceMetrics.pageBottomInset)
+            }
+            // Same rule `GridItem.adaptive` uses, so ↑/↓ move exactly one visual row as the drawer opens and closes.
+            .onGeometryChange(for: Int.self) { geometry in
+                let available = geometry.size.width - 2 * WorkspaceMetrics.pageInset
+                return max(1, Int((available + Self.cardSpacing) / (Self.cardMinWidth + Self.cardSpacing)))
+            } action: { gridColumns = $0 }
+            .focusable(interactions: .edit)
+            .focused($gridFocused)
+            .focusEffectDisabled()
+            .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
+                moveSelection(press.key)
+            }
+            // Only while the grid has focus, so Cmd-C in the search field still copies its text.
+            .onCopyCommand {
+                guard let key = filteredKeys.first(where: { $0.id == appState.selectedKeyID }) else { return [] }
+                appState.statusBanner = "已复制「\(key.name)」的公钥"
+                return [NSItemProvider(object: key.publicKeyLine as NSString)]
+            }
+            .onChange(of: appState.selectedKeyID) { _, id in
+                if let id, gridFocused { withAnimation { proxy.scrollTo(id) } }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Arrow keys walk the visible (filtered) keys; the first press selects the first key. Stops at the edges
+    /// instead of wrapping, matching Finder's icon view.
+    private func moveSelection(_ key: KeyEquivalent) -> KeyPress.Result {
+        let ids = filteredKeys.map(\.id)
+        guard !ids.isEmpty else { return .ignored }
+        guard let current = appState.selectedKeyID.flatMap({ ids.firstIndex(of: $0) }) else {
+            appState.selectedKeyID = ids[0]
+            return .handled
+        }
+        let step = switch key {
+        case .leftArrow: -1
+        case .rightArrow: 1
+        case .upArrow: -gridColumns
+        default: gridColumns
+        }
+        if ids.indices.contains(current + step) { appState.selectedKeyID = ids[current + step] }
+        return .handled
     }
 
     private func keyDrawer(_ key: ManagedSSHKey) -> some View {
@@ -322,7 +371,6 @@ struct KeyDetailInspector: View {
     @State private var showExportSheet = false
     @State private var showCertSheet = false
     @State private var showLinkRotationSheet = false
-    @State private var certInput = ""
     @State private var confirmDelete = false
     @State private var showPublicKey = false
 
@@ -500,7 +548,6 @@ struct KeyDetailInspector: View {
                                 .foregroundStyle(Color.ksMuted)
                         }
                         Button(key.certificate == nil ? "导入 CA 证书 (*-cert.pub)" : "更新 CA 证书") {
-                            certInput = ""
                             showCertSheet = true
                         }
                         .buttonStyle(WorkspaceButtonStyle())
@@ -530,32 +577,7 @@ struct KeyDetailInspector: View {
             LinkRotationPairSheet(appState: appState, currentKey: key)
         }
         .sheet(isPresented: $showCertSheet) {
-            VStack(alignment: .leading, spacing: 12) {
-                WorkspaceSheetHeader(title: "关联 CA 证书", icon: "checkmark.seal",
-                                     detail: "粘贴 OpenSSH 公钥证书（*-cert.pub）。")
-                TextEditor(text: $certInput)
-                    .font(.ksMono)
-                    .frame(height: 120)
-                    .padding(6)
-                    .workspaceSurface(cornerRadius: 8)
-                    .accessibilityLabel("OpenSSH 公钥证书")
-                WorkspaceSheetFooter {
-                    Spacer()
-                    Button("取消") { showCertSheet = false }
-                        .buttonStyle(WorkspaceButtonStyle())
-                        .keyboardShortcut(.cancelAction)
-                    Button("校验证书公钥并关联") {
-                        let txt = certInput
-                        showCertSheet = false
-                        appState.performWorkspaceTask { await appState.attachCertificate(to: key.id, certText: txt) }
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                    .disabled(certInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .padding(24)
-            .frame(width: 460)
-            .background(Color.ksSurface)
+            AttachCertificateSheet(appState: appState, key: key)
         }
         .confirmationDialog("确认删除密钥「\(key.name)」？", isPresented: $confirmDelete) {
             Button("确认删除", role: .destructive) {
@@ -777,6 +799,7 @@ struct GenerateKeySheet: View {
             Picker("默认审批策略", selection: $policyTag) {
                 Text("每次弹窗确认").tag(0)
                 Text("批准后免确认 5 分钟").tag(1)
+                Text("批准后免确认 30 分钟").tag(3)
                 Text("解锁期间自动放行").tag(2)
             }
 
@@ -786,7 +809,12 @@ struct GenerateKeySheet: View {
                     .buttonStyle(WorkspaceButtonStyle())
                     .keyboardShortcut(.cancelAction)
                 Button("生成并存入保险库") {
-                    let pol: ApprovalPolicy = policyTag == 0 ? .alwaysAsk : (policyTag == 1 ? .approveForMinutes(5) : .autoWhileUnlocked)
+                    let pol: ApprovalPolicy = switch policyTag {
+                    case 1: .approveForMinutes(5)
+                    case 3: .approveForMinutes(30)
+                    case 2: .autoWhileUnlocked
+                    default: .alwaysAsk
+                    }
                     dismiss()
                     appState.performWorkspaceTask {
                         await appState.generateKey(name: name, kind: kind, category: category, comment: comment, policy: pol)
@@ -805,24 +833,42 @@ struct ImportKeySheet: View {
     @Bindable var appState: AppState
     @Environment(\.dismiss) private var dismiss
 
-    @State private var fileURL: URL?
+    /// Where the private key comes from. Pasted text is held only in this view's state until imported, and the
+    /// pasteboard change count tells whether the clipboard still holds that key when it is time to clear it.
+    private enum Source {
+        case file(URL)
+        case pasted(text: String, pasteboardChangeCount: Int)
+    }
+
+    @State private var source: Source?
     @State private var name = ""
     @State private var passphrase = ""
     @State private var category: KeyCategory = .vps
     @State private var localError: String?
+    @State private var dropTargeted = false
+
+    private var sourceDescription: String {
+        switch source {
+        case .file(let url): url.path
+        case .pasted: "已从剪贴板读取私钥文本"
+        case nil: "未选择私钥 · 可将私钥文件拖到此处"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             WorkspaceSheetHeader(title: "导入私钥", icon: "square.and.arrow.down",
-                                 detail: "选择本机的私钥文件并加密存入保险库。")
+                                 detail: "选择、拖入或粘贴私钥，加密存入保险库。")
 
             HStack {
-                Text(fileURL?.path ?? "未选择私钥文件")
+                Text(sourceDescription)
                     .font(.ksDetail)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
+                Button("粘贴") { pasteFromClipboard() }
+                    .help("从剪贴板读取私钥文本，导入成功后清空剪贴板")
                 Button("选择文件...") {
                     let panel = NSOpenPanel()
                     panel.directoryURL = KeySentryPaths.sshDirectory
@@ -830,10 +876,15 @@ struct ImportKeySheet: View {
                     panel.canChooseFiles = true
                     panel.canChooseDirectories = false
                     if panel.runModal() == .OK, let url = panel.url {
-                        fileURL = url
-                        if name.isEmpty { name = url.lastPathComponent }
+                        selectFile(url)
                     }
                 }
+            }
+            .padding(8)
+            .background(dropTargeted ? Color.ksSelection : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(dropTargeted ? Color.ksAccent : Color.ksLine, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
             }
 
             WorkspaceFieldGroup(title: "显示名称") {
@@ -859,39 +910,168 @@ struct ImportKeySheet: View {
                 Button("取消") { dismiss() }
                     .buttonStyle(WorkspaceButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                Button("导入") {
-                    guard let url = fileURL else { return }
-                    let pass = passphrase
-                    appState.performWorkspaceTask {
-                        do {
-                            // importPrivateKeyFile returns the stored key when the fingerprint is already in the
-                            // vault; the chosen name and category are then ignored, so say so instead of "imported".
-                            let existingIDs = Set(appState.payload.keys.map(\.id))
-                            let (imported, _) = try await appState.importPrivateKeyFile(
-                                url: url,
-                                passphrase: pass.isEmpty ? nil : pass,
-                                name: name,
-                                category: category,
-                                policy: category.isHighValue ? .alwaysAsk : .approveForMinutes(5)
-                            )
-                            passphrase = ""
-                            appState.selectedKeyID = imported.id
-                            appState.statusBanner = existingIDs.contains(imported.id)
-                                ? "该密钥已在保险库中（「\(imported.name)」），未重复导入"
-                                : "已导入「\(imported.name)」"
-                            dismiss()
-                        } catch {
-                            localError = error.localizedDescription
-                        }
-                    }
-                }
-                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                .disabled(fileURL == nil)
+                Button("导入", action: submit)
+                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    .disabled(source == nil)
             }
         }
         .padding(24)
         .frame(width: 460)
         .background(Color.ksSurface)
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first, url.isFileURL else { return false }
+            selectFile(url)
+            return true
+        } isTargeted: { dropTargeted = $0 }
+    }
+
+    private func selectFile(_ url: URL) {
+        source = .file(url)
+        localError = nil
+        if name.isEmpty { name = url.lastPathComponent }
+    }
+
+    private func pasteFromClipboard() {
+        let pasteboard = NSPasteboard.general
+        guard let text = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              text.hasPrefix("-----BEGIN") || text.hasPrefix("PuTTY-User-Key-File") else {
+            // The codec explains wrong PEM types (public key, certificate, .ppk); this only catches non-key text.
+            localError = "剪贴板中没有私钥文本，私钥应以「-----BEGIN … PRIVATE KEY-----」开头。"
+            return
+        }
+        source = .pasted(text: text, pasteboardChangeCount: pasteboard.changeCount)
+        localError = nil
+    }
+
+    private func submit() {
+        guard let source else { return }
+        let pass = passphrase.isEmpty ? nil : passphrase
+        let policy: ApprovalPolicy = category.isHighValue ? .alwaysAsk : .approveForMinutes(5)
+        appState.performWorkspaceTask {
+            do {
+                // Both import paths return the stored key when the fingerprint is already in the vault; the
+                // chosen name and category are then ignored, so say so instead of "imported".
+                let existingIDs = Set(appState.payload.keys.map(\.id))
+                let imported: ManagedSSHKey
+                switch source {
+                case .file(let url):
+                    imported = try await appState.importPrivateKeyFile(
+                        url: url, passphrase: pass, name: name, category: category, policy: policy
+                    ).key
+                case .pasted(let text, let changeCount):
+                    imported = try await appState.importPrivateKeyText(
+                        text, passphrase: pass, name: name, category: category, policy: policy
+                    )
+                    // Leave the clipboard alone if the user copied something else meanwhile.
+                    if NSPasteboard.general.changeCount == changeCount { NSPasteboard.general.clearContents() }
+                }
+                passphrase = ""
+                self.source = nil
+                appState.selectedKeyID = imported.id
+                appState.statusBanner = existingIDs.contains(imported.id)
+                    ? "该密钥已在保险库中（「\(imported.name)」），未重复导入"
+                    : "已导入「\(imported.name)」"
+                dismiss()
+            } catch {
+                localError = error.localizedDescription
+            }
+        }
+    }
+}
+
+struct AttachCertificateSheet: View {
+    @Bindable var appState: AppState
+    let key: ManagedSSHKey
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var certText = ""
+    @State private var localError: String?
+    @State private var working = false
+    @State private var dropTargeted = false
+
+    /// A certificate line is well under 16 KiB even with many principals; refuse anything far larger so a mis-dropped
+    /// file is not read into a text view.
+    private static let maxCertificateFileSize = 64 * 1024
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            WorkspaceSheetHeader(title: "关联 CA 证书", icon: "checkmark.seal",
+                                 detail: "粘贴、选择或拖入 OpenSSH 公钥证书（*-cert.pub）。")
+            TextEditor(text: $certText)
+                .font(.ksMono)
+                .frame(height: 120)
+                .padding(6)
+                .workspaceSurface(cornerRadius: 8)
+                .overlay {
+                    if dropTargeted {
+                        RoundedRectangle(cornerRadius: 8).strokeBorder(Color.ksAccent, lineWidth: 2).allowsHitTesting(false)
+                    }
+                }
+                .accessibilityLabel("OpenSSH 公钥证书")
+            if let localError {
+                WorkspaceErrorLabel(message: localError)
+            }
+            WorkspaceSheetFooter {
+                Button("选择文件…", action: chooseFile)
+                    .buttonStyle(WorkspaceButtonStyle())
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                Button("校验证书公钥并关联", action: submit)
+                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    .disabled(certText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || working)
+            }
+        }
+        .disabled(working)
+        .interactiveDismissDisabled(working)
+        .padding(24)
+        .frame(width: 460)
+        .background(Color.ksSurface)
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first, url.isFileURL else { return false }
+            load(url)
+            return true
+        } isTargeted: { dropTargeted = $0 }
+    }
+
+    private func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = KeySentryPaths.sshDirectory
+        panel.showsHiddenFiles = true
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url { load(url) }
+    }
+
+    private func load(_ url: URL) {
+        do {
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size <= Self.maxCertificateFileSize else {
+                localError = "「\(url.lastPathComponent)」太大，不像 OpenSSH 证书文件（*-cert.pub）。"
+                return
+            }
+            certText = try String(contentsOf: url, encoding: .utf8)
+            localError = nil
+        } catch {
+            localError = "无法读取「\(url.lastPathComponent)」：\(error.localizedDescription)"
+        }
+    }
+
+    private func submit() {
+        let text = certText
+        working = true
+        localError = nil
+        appState.performWorkspaceTask {
+            do {
+                try await appState.attachCertificate(to: key.id, certText: text)
+                dismiss()
+            } catch {
+                // Keep the sheet and its input so a wrong file can be replaced without starting over.
+                localError = error.localizedDescription
+                working = false
+            }
+        }
     }
 }
 
@@ -1020,9 +1200,13 @@ struct HighStrengthOpenSSHExportSheet: View {
                 SecureField("至少 8 位", text: $passphrase).workspaceTextInput()
                     .accessibilityLabel("导出口令")
             }
+            PasswordStrengthLabel(password: passphrase)
             WorkspaceFieldGroup(title: "确认导出口令") {
                 SecureField("再次输入口令", text: $confirm).workspaceTextInput()
                     .accessibilityLabel("确认导出口令")
+            }
+            if !confirm.isEmpty && passphrase != confirm {
+                WorkspaceErrorLabel(message: "两次输入的密码不一致")
             }
 
             if let exportError { Text(exportError).font(.ksDetail).foregroundStyle(Color.ksDanger) }

@@ -1,5 +1,6 @@
 import AppKit
 import KeySentryAgent
+import KeySentryCore
 import SwiftUI
 
 // "Key cabinet" palette: cool brushed-steel chrome, a dark blued-steel sidebar, and brass as the only brand hue.
@@ -140,6 +141,26 @@ struct WorkspaceErrorLabel: View {
         Label(message, systemImage: "exclamationmark.circle")
             .font(.ksDetail)
             .foregroundStyle(Color.ksDanger)
+    }
+}
+
+/// Advisory strength line under a new-password field. Hidden until typing starts so an empty form is not red.
+struct PasswordStrengthLabel: View {
+    let password: String
+
+    var body: some View {
+        if !password.isEmpty {
+            let strength = PasswordStrength.evaluate(password)
+            let style: (icon: String, color: Color) = switch strength.level {
+            case .tooShort, .weak: ("exclamationmark.triangle", .ksWarning)
+            case .fair: ("checkmark.circle", .ksMuted)
+            case .strong: ("checkmark.shield", .ksSuccess)
+            }
+            Label(strength.hint, systemImage: style.icon)
+                .font(.ksDetail)
+                .foregroundStyle(style.color)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -548,6 +569,10 @@ struct WorkspaceSearchField: View {
                 .textFieldStyle(.plain)
                 .foregroundStyle(Color.ksInk)
                 .focused($focused)
+                // Standard macOS search behaviour: Esc clears a query, then leaves the field.
+                .onExitCommand {
+                    if query.isEmpty { focused = false } else { query = "" }
+                }
             if !query.isEmpty {
                 Button {
                     query = ""
@@ -568,6 +593,14 @@ struct WorkspaceSearchField: View {
                     .strokeBorder(Color.ksAccent, lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
+        }
+        // Cmd-F needs a Button to carry the shortcut; it is invisible and only one search field is on screen at a time.
+        .background {
+            Button("搜索") { focused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 }

@@ -40,6 +40,26 @@ struct MainWorkspaceView: View {
 
     private var workspace: some View {
         VStack(spacing: 0) {
+            if let deadline = appState.idleLockDeadline {
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.badge.exclamationmark")
+                        .foregroundStyle(Color.ksWarning)
+                        .accessibilityHidden(true)
+                    // One interpolated Text so the sentence wraps and is read by VoiceOver as a whole.
+                    Text("保险库将在 \(Text(timerInterval: Date.now...max(Date.now, deadline), countsDown: true).monospacedDigit()) 后因空闲自动锁定，未保存的编辑会丢失。")
+                    .foregroundStyle(Color.ksInk)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // Any click already counts as activity; the button makes the way out explicit.
+                    Button("保持解锁") { appState.noteVaultActivity() }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                }
+                .font(.ksBody)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.ksWarning.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, WorkspaceMetrics.pageInset)
+                .padding(.top, 12)
+            }
             if let issue = appState.configSyncError {
                 HStack {
                     Text(issue).foregroundStyle(Color.ksDanger)
@@ -105,7 +125,7 @@ struct MainWorkspaceView: View {
             .fixedSize()
 
             HStack(spacing: 2) {
-                ForEach(SidebarSection.allCases) { section in
+                ForEach(Array(SidebarSection.allCases.enumerated()), id: \.element) { index, section in
                     let selected = appState.selectedSection == section
                     Button {
                         appState.noteVaultActivity()
@@ -119,6 +139,8 @@ struct MainWorkspaceView: View {
                             .frame(minHeight: 28)
                     }
                     .buttonStyle(CabinetTabStyle(selected: selected))
+                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+                    .help("\(section.title)（⌘\(index + 1)）")
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
@@ -169,6 +191,18 @@ struct MainWorkspaceView: View {
         VStack(alignment: .leading, spacing: 16) {
             WorkspaceSheetHeader(title: "SSH Agent 设置", icon: "bolt.horizontal",
                                  detail: "管理 SSH 客户端如何连接 KeySentry。")
+
+            if !appState.isAgentRunning {
+                HStack {
+                    Label("SSH Agent 未在运行，ssh 无法使用保险库中的密钥。", systemImage: "exclamationmark.circle")
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksDanger)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("重启 Agent") { Task { await appState.restartAgent() } }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                }
+            }
 
             Divider()
 

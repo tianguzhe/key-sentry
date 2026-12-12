@@ -6,6 +6,7 @@ import KeySentryCore
 import Observation
 import ServiceManagement
 import SwiftUI
+import UserNotifications
 
 public enum SidebarSection: String, CaseIterable, Identifiable {
     case keys
@@ -70,10 +71,13 @@ private final class LaunchedProcess {
 public enum UnlockPrompt: Equatable, Identifiable {
     case agent(AgentUnlockRequest)
     case manual(UUID)
+    /// The client behind an `.agent` prompt stopped waiting (timed out or was cancelled) while the user was typing.
+    /// Keeps the request's id so the panel on screen, and the password typed into it, stays in place.
+    case ended(AgentUnlockRequest)
 
     public var id: UUID {
         switch self {
-        case .agent(let request): request.id
+        case .agent(let request), .ended(let request): request.id
         case .manual(let id): id
         }
     }
@@ -173,6 +177,9 @@ public final class AppState {
         return saved.flatMap { AppState.idleLockChoices.contains($0) ? $0 : nil } ?? 15
     }()
     @ObservationIgnored private let idleLock = VaultIdleLock()
+    private static let idleLockWarningLead = Duration.seconds(60)
+    /// When the idle lock will fire, set only during the final warning window; any activity clears it.
+    private(set) var idleLockDeadline: Date?
 
     public var payload = VaultPayload()
     public var scanReport: SecurityScanReport = SecurityScanReport(findings: [], localPrivateKeys: [], hasScanned: false)
@@ -192,6 +199,8 @@ public final class AppState {
     /// opened by the user from the menu bar.
     public private(set) var unlockPrompt: UnlockPrompt?
     public var onUnlockPromptChanged: (@MainActor (UnlockPrompt?) -> Void)?
+    /// Whether the unlock panel's password field holds text; decides if a withdrawn agent prompt stays open.
+    @ObservationIgnored var unlockPromptHasInput = false
     /// FIFO of requests waiting for the user. Concurrent ssh/git operations each get their own answer instead of
     /// a new request silently denying the one on screen.
     private var approvalQueue: [(request: SigningApprovalRequest, continuation: CheckedContinuation<SigningApprovalOutcome, Never>)] = []
@@ -293,7 +302,14 @@ public final class AppState {
     func noteVaultActivity() {
         guard isUnlocked, !isLocking, !isShuttingDown else { return }
         let session = vaultSessionGeneration
-        idleLock.schedule(after: idleLockMinutes > 0 ? .seconds(idleLockMinutes * 60) : nil) { [weak self] in
+        // Called on every key press and click; assigning unconditionally would invalidate observers each time.
+        if idleLockDeadline != nil { idleLockDeadline = nil }
+        let delay = idleLockMinutes > 0 ? Duration.seconds(idleLockMinutes * 60) : nil
+        // Locking dismisses any open sheet and its unsaved input, so warn a minute ahead while it can still be avoided.
+        idleLock.schedule(after: delay, warnBefore: Self.idleLockWarningLead, warn: { [weak self] in
+            guard let self, self.isUnlocked, session == self.vaultSessionGeneration else { return }
+            self.idleLockDeadline = Date().addingTimeInterval(TimeInterval(min(Self.idleLockWarningLead, delay ?? .zero).components.seconds))
+        }) { [weak self] in
             guard let self, self.isUnlocked, session == self.vaultSessionGeneration else { return }
             await self.lockVault(reason: "保险库空闲超过 \(self.idleLockMinutes) 分钟，已自动锁定")
         }
@@ -323,6 +339,28 @@ public final class AppState {
             if isUnlocked { errorBanner = message } else { gateError = message }
         }
         await refreshScan()
+    }
+
+    /// Stops and re-binds the agent socket. Recovers both a failed start (e.g. the path was briefly in use) and a
+    /// socket deleted from disk while listening, which `start()` alone cannot fix because it is a no-op then.
+    /// Live client connections are cut, so prompts on screen for them are denied first, as on quit. Keys and
+    /// approval grants live in the coordinator and survive the restart.
+    @discardableResult
+    func restartAgent() async -> Bool {
+        guard !isShuttingDown else { return false }
+        denyAllPendingApprovals()
+        agentServer.stop()
+        do {
+            try agentServer.start()
+            isAgentRunning = agentServer.isRunning
+            if isUnlocked { statusBanner = "SSH Agent 已重启" } else { gateStatus = "SSH Agent 已重启" }
+            return true
+        } catch {
+            isAgentRunning = false
+            let message = "SSH Agent 重启失败：\(error.localizedDescription)"
+            if isUnlocked { errorBanner = message } else { gateError = message }
+            return false
+        }
     }
 
     private func withBusy<T>(_ work: () async throws -> T) async rethrows -> T {
@@ -468,6 +506,7 @@ public final class AppState {
     public func lockVault(reason: String? = nil) async {
         guard !isLocking else { return }
         idleLock.cancel()
+        idleLockDeadline = nil
         isLocking = true
         busyEpoch &+= 1
         busyCount = 0
@@ -557,8 +596,10 @@ public final class AppState {
             guard !isUnlocked else { return }
             gateError = nil
             setUnlockPrompt(.agent(request))
-        } else if case .agent = unlockPrompt {
-            setUnlockPrompt(nil)
+        } else if case .agent(let request) = unlockPrompt {
+            // Closing the panel under the user's fingers loses what they typed and hides why; keep it as a plain
+            // unlock instead. Nothing waits on it any more, so the command has to be run again afterwards.
+            setUnlockPrompt(unlockPromptHasInput ? .ended(request) : nil)
         }
     }
 
@@ -580,6 +621,7 @@ public final class AppState {
     }
 
     private func setUnlockPrompt(_ prompt: UnlockPrompt?) {
+        if prompt == nil { unlockPromptHasInput = false }
         unlockPrompt = prompt
         onUnlockPromptChanged?(prompt)
     }
@@ -654,12 +696,34 @@ public final class AppState {
            let idx = payload.keys.firstIndex(where: { $0.id == kid }) {
             payload.keys[idx].lastUsedAt = entry.timestamp
         }
+        if entry.decision == .timedOut { notifyApprovalTimedOut(entry) }
         pendingAuditEntries.append(entry)
         guard auditFlushTask == nil, !isShuttingDown else { return }
         auditFlushTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1500))
             guard !Task.isCancelled else { return }
             await self?.flushPendingAuditNow()
+        }
+    }
+
+    /// A request that times out was asked while nobody watched the panel; ssh then only reports
+    /// "Permission denied", so tell the user it was KeySentry. Permission is requested on first use, and the
+    /// notification is posted once the user answers. Keys, hosts and process names are shown on the lock screen
+    /// per the user's notification settings, so the body names the key and app but not the full command line.
+    private func notifyApprovalTimedOut(_ entry: SigningAuditEntry) {
+        let center = UNUserNotificationCenter.current()
+        let content = UNMutableNotificationContent()
+        content.title = "已自动拒绝签名请求"
+        let app = entry.sourceApplication ?? entry.callerProcess
+        let target = entry.targetHost.map { " → \($0)" } ?? ""
+        content.body = "\(app) 请求使用「\(entry.keyName)」\(target)，超时未审批，已自动拒绝。"
+        content.threadIdentifier = "signing-timeout"
+        let request = UNNotificationRequest(identifier: entry.id.uuidString, content: content, trigger: nil)
+        // Best effort: the denial itself is already in the signing log, and a banner about a failed notification
+        // would just repeat it, so a refused permission or delivery error is deliberately not surfaced.
+        Task {
+            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+            try? await center.add(request)
         }
     }
 
@@ -776,12 +840,33 @@ public final class AppState {
             certInfo = parsedCert.info
         }
 
+        let stored = try await storeImportedKey(material, certificate: certInfo, name: name.isEmpty ? url.lastPathComponent : name,
+                                                category: category, policy: policy, sourcePath: url.path,
+                                                refreshAfterImport: refreshAfterImport)
+        return (stored, source)
+    }
+
+    /// Imports a private key pasted as text (e.g. copied from a password manager). Same parsing and vault
+    /// handling as a file import, minus the companion `-cert.pub` lookup and source snapshot, which need a path.
+    /// The caller owns clearing the pasteboard; this never writes the text anywhere but the encrypted vault.
+    public func importPrivateKeyText(_ text: String, passphrase: String?, name: String, category: KeyCategory,
+                                     policy: ApprovalPolicy) async throws -> ManagedSSHKey {
+        let data = Data(text.utf8)
+        let material = try await Self.offMainActor { try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase) }
+        return try await storeImportedKey(material, certificate: nil, name: name.isEmpty ? "粘贴的私钥" : name,
+                                          category: category, policy: policy, sourcePath: nil, refreshAfterImport: true)
+    }
+
+    /// Returns the vault's existing key when the fingerprint is already stored (name and category are then ignored).
+    private func storeImportedKey(_ material: ParsedPrivateKeyMaterial, certificate certInfo: CertificateInfo?,
+                                  name: String, category: KeyCategory, policy: ApprovalPolicy, sourcePath: String?,
+                                  refreshAfterImport: Bool) async throws -> ManagedSSHKey {
         if let existing = payload.keys.first(where: { $0.fingerprintSHA256 == material.fingerprintSHA256 }) {
-            return (existing, source)
+            return existing
         }
 
         let key = ManagedSSHKey(
-            name: name.isEmpty ? url.lastPathComponent : name,
+            name: name,
             comment: material.comment,
             category: category,
             algorithm: material.algorithm,
@@ -791,7 +876,7 @@ public final class AppState {
             privateKeyOpenSSH: material.normalizedOpenSSHPEM,
             certificate: certInfo,
             approvalPolicy: policy,
-            sourcePath: url.path
+            sourcePath: sourcePath
         )
         // Re-check inside the vault actor: another import of the same key may have completed while this one was
         // decrypting off the main actor.
@@ -803,7 +888,7 @@ public final class AppState {
         selectedKeyID = stored.id
         await syncAgentState()
         if refreshAfterImport { await refreshScan() }
-        return (stored, source)
+        return stored
     }
 
     /// Runs CPU-heavy key crypto (bcrypt_pbkdf with many rounds, PBKDF2, RSA-4096 generation) off the main actor so
@@ -812,26 +897,23 @@ public final class AppState {
         try await Task.detached(priority: .userInitiated) { try work() }.value
     }
 
-    public func attachCertificate(to keyID: UUID, certText: String) async {
+    /// Throws instead of setting `errorBanner` so the sheet can stay open with the input and show the error there.
+    public func attachCertificate(to keyID: UUID, certText: String) async throws {
         clearBanners()
-        do {
-            let parsed = try OpenSSHKeyCodec.parseCertificateLine(certText)
-            guard let target = payload.keys.first(where: { $0.id == keyID }) else { return }
-            guard parsed.innerPublicKeyBlob == target.publicKeyBlob else {
-                throw SSHKeyCodecError.certificateMismatch
-            }
-            try await updateVault { p in
-                if let idx = p.keys.firstIndex(where: { $0.id == keyID }) {
-                    p.keys[idx].certificate = parsed.info
-                    p.keys[idx].updatedAt = Date()
-                }
-            }
-            await syncAgentState()
-            await refreshScan()
-            statusBanner = "已关联 OpenSSH CA 证书（Key ID：\(parsed.info.keyID)）"
-        } catch {
-            errorBanner = error.localizedDescription
+        let parsed = try OpenSSHKeyCodec.parseCertificateLine(certText)
+        guard let target = payload.keys.first(where: { $0.id == keyID }) else { return }
+        guard parsed.innerPublicKeyBlob == target.publicKeyBlob else {
+            throw SSHKeyCodecError.certificateMismatch
         }
+        try await updateVault { p in
+            if let idx = p.keys.firstIndex(where: { $0.id == keyID }) {
+                p.keys[idx].certificate = parsed.info
+                p.keys[idx].updatedAt = Date()
+            }
+        }
+        await syncAgentState()
+        await refreshScan()
+        statusBanner = "已关联 OpenSSH CA 证书（Key ID：\(parsed.info.keyID)）"
     }
 
     @discardableResult
