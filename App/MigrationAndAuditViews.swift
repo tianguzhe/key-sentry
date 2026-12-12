@@ -338,7 +338,7 @@ struct MigrationWizardView: View {
 
     private func defaultSuggestedName(for item: DiscoveredLocalKey) -> String {
         let comment = item.metadata.comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !comment.isEmpty && comment != item.fileName {
+        if !comment.isEmpty, comment != item.fileName {
             return "\(item.fileName) (\(comment))"
         }
         return item.fileName
@@ -694,7 +694,7 @@ struct BackupAndExportView: View {
                 SecureField("再次输入备份密码", text: $exportConfirm).workspaceTextInput()
                     .accessibilityLabel("确认备份密码")
             }
-            if !exportConfirm.isEmpty && exportPassword != exportConfirm {
+            if !exportConfirm.isEmpty, exportPassword != exportConfirm {
                 WorkspaceErrorLabel(message: "两次输入的密码不一致")
             }
 
@@ -742,7 +742,7 @@ struct BackupAndExportView: View {
                 SecureField("再次输入新主密码", text: $confirmNewMasterPassword).workspaceTextInput()
                     .accessibilityLabel("确认新主密码")
             }
-            if !confirmNewMasterPassword.isEmpty && newMasterPassword != confirmNewMasterPassword {
+            if !confirmNewMasterPassword.isEmpty, newMasterPassword != confirmNewMasterPassword {
                 WorkspaceErrorLabel(message: "两次输入的密码不一致")
             }
             Button("更新主密码") {

@@ -63,10 +63,10 @@ public enum SSHAgentError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .socketPathTooLong: return "Agent Socket 路径超过 Unix 套接字长度限制"
-        case let .socketCreateFailed(e): return "创建 Unix Socket 失败（errno \(e)）"
-        case let .socketBindFailed(e): return "绑定 Agent Socket 失败（errno \(e)）"
-        case let .socketListenFailed(e): return "监听 Agent Socket 失败（errno \(e)）"
+        case .socketPathTooLong: "Agent Socket 路径超过 Unix 套接字长度限制"
+        case let .socketCreateFailed(e): "创建 Unix Socket 失败（errno \(e)）"
+        case let .socketBindFailed(e): "绑定 Agent Socket 失败（errno \(e)）"
+        case let .socketListenFailed(e): "监听 Agent Socket 失败（errno \(e)）"
         }
     }
 }
@@ -466,11 +466,10 @@ public actor SSHAgentCoordinator {
             cacheKey = CacheKey(keyID: matched.id, callerPath: caller.executablePath, identity: identity, destination: destination)
         }
 
-        let approval: ApprovalResolution
-        if matched.approvalPolicy == .autoWhileUnlocked && canApproveAutomatically {
-            approval = ApprovalResolution(decision: .approvedAuto)
+        let approval: ApprovalResolution = if matched.approvalPolicy == .autoWhileUnlocked && canApproveAutomatically {
+            ApprovalResolution(decision: .approvedAuto)
         } else {
-            approval = await decideApproval(for: matched, caller: enrichedCaller, cacheKey: cacheKey, revision: revision)
+            await decideApproval(for: matched, caller: enrichedCaller, cacheKey: cacheKey, revision: revision)
         }
         defer {
             if approval.ownsPrompt, let cacheKey, let waiters = inflightApprovals.removeValue(forKey: cacheKey) {
@@ -478,25 +477,24 @@ public actor SSHAgentCoordinator {
             }
         }
         let decision = approval.decision
-        let refusal: SigningDecision?
-        if Task.isCancelled {
-            refusal = .clientDisconnected
+        let refusal: SigningDecision? = if Task.isCancelled {
+            .clientDisconnected
         } else if !isUnlocked {
-            refusal = .deniedLocked
+            .deniedLocked
         } else if approvalRevisions[matched.id] != revision {
-            refusal = .deniedPolicyChanged
+            .deniedPolicyChanged
         } else if decision != .approvedOnce && decision != .approvedCached && decision != .approvedAuto {
-            refusal = decision
+            decision
         } else if let cert = matched.certificate, cert.rawCertBlob == keyBlob,
                   cert.isExpired() || cert.isNotYetValid()
         {
-            refusal = .failed
+            .failed
         } else if !enrichedCaller.isForwarded, let currentRoute = matchedGitRoute(for: enrichedCaller),
                   !currentRoute.isHostDefault, currentRoute.keyID != matched.id
         {
-            refusal = .deniedPolicyChanged
+            .deniedPolicyChanged
         } else {
-            refusal = nil
+            nil
         }
         if let refusal {
             await emitAudit(keyID: matched.id, keyName: matched.name, fingerprint: matched.fingerprintSHA256, caller: enrichedCaller, decision: refusal)
@@ -687,7 +685,7 @@ public extension SigningAuditEntry {
         let intentSummary = isLogin ? caller.intentSummary : caller.signingPurpose.label
         // Git commands put "仓库：<repo>" in targetDetail; the repository is recorded on its own instead.
         let repository = isLogin && !caller.gitRepository.isEmpty ? caller.gitRepository : nil
-        let operationDetail = [repository == nil ? targetDetail : nil, routeDetail].compactMap { $0 }.joined(separator: " · ")
+        let operationDetail = [repository == nil ? targetDetail : nil, routeDetail].compactMap(\.self).joined(separator: " · ")
 
         self.init(
             timestamp: timestamp,
@@ -704,7 +702,7 @@ public extension SigningAuditEntry {
                 routeDetail,
                 hostKey.map { "主机密钥 \($0)" },
                 caller.chainDescription,
-            ].compactMap { $0 }.joined(separator: " · "),
+            ].compactMap(\.self).joined(separator: " · "),
             callerPID: caller.pid,
             decision: decision,
             targetHost: targetHost,
@@ -1087,7 +1085,7 @@ public final class SSHAgentServer: @unchecked Sendable {
         let box = BlockingResultBox<T>()
         let done = DispatchSemaphore(value: 0)
         let task = Task {
-            box.set(await operation())
+            await box.set(operation())
             done.signal()
         }
         if peerEvents >= 0 {
@@ -1151,7 +1149,7 @@ public final class SSHAgentServer: @unchecked Sendable {
                 return Darwin.write(fd, base.advanced(by: written), bytes.count - written)
             }
             if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
+                if n < 0, errno == EINTR { continue }
                 return false
             }
             written += n

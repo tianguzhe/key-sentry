@@ -77,7 +77,7 @@ extension AppState {
                         do {
                             guard isUnlocked, session == vaultSessionGeneration else { throw VaultError.locked }
                             let keyID = migrationKeyID(for: entry, importedPaths: result.importedPaths)
-                            if keyID == nil && entry.identityFiles.contains(where: { failedPaths.contains(Self.identityPath($0)) }) {
+                            if keyID == nil, entry.identityFiles.contains(where: { failedPaths.contains(Self.identityPath($0)) }) {
                                 throw VaultError.ioFailed("关联私钥尚未迁入")
                             }
                             var host = ManagedHost(alias: entry.alias, hostName: entry.hostName, user: entry.user,

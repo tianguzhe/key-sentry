@@ -97,7 +97,7 @@ struct MainWorkspaceView: View {
                     .task(id: StatusBannerTimer(text: status, paused: statusBannerHovered)) {
                         guard !statusBannerHovered else { return }
                         let seconds = min(15, 4 + Double(status.count) / 10)
-                        guard (try? await Task.sleep(for: .seconds(seconds))) != nil else { return }
+                        guard await (try? Task.sleep(for: .seconds(seconds))) != nil else { return }
                         if appState.statusBanner == status { appState.statusBanner = nil }
                     }
             }
@@ -364,7 +364,7 @@ private struct StatusBannerTimer: Equatable {
 struct BannerBar: View {
     let text: String
     let isError: Bool
-    var revealFile: URL? = nil
+    var revealFile: URL?
     let dismiss: () -> Void
 
     var body: some View {
@@ -410,10 +410,10 @@ struct RiskBadge: View {
 
     private var color: Color {
         switch severity {
-        case .critical: return .ksDanger
-        case .warning: return .ksWarning
-        case .info: return .ksInfo
-        case .safe: return .ksSuccess
+        case .critical: .ksDanger
+        case .warning: .ksWarning
+        case .info: .ksInfo
+        case .safe: .ksSuccess
         }
     }
 }
@@ -464,7 +464,7 @@ struct SigningActivityStrip: View {
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .frame(height: 42)
 
-            if expanded && !entries.isEmpty {
+            if expanded, !entries.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(entries.prefix(Self.expandedLimit)) { entry in
                         SigningActivityRow(entry: entry, compact: false)

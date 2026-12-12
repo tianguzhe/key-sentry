@@ -127,7 +127,7 @@ struct AgentDiagnosticsView: View {
             }
             row("SSH 配置 Include", detail: config.includesManagedConfig ? "已载入 KeySentry 托管配置" : "未载入 KeySentry 托管配置",
                 passed: config.includesManagedConfig)
-            if config.managedFile != .foreign && (!config.managedConfigExists || appState.configSyncError != nil) {
+            if config.managedFile != .foreign, !config.managedConfigExists || appState.configSyncError != nil {
                 if let error = appState.configSyncError { row("同步结果", detail: error, passed: false) }
                 let wasEnabled = appState.hasManagedSSHConfig || config.managedConfigExists
                 Button(wasEnabled ? "重试同步" : "生成托管配置…") {
@@ -136,7 +136,7 @@ struct AgentDiagnosticsView: View {
                 .buttonStyle(WorkspaceButtonStyle())
                 .disabled(!appState.isUnlocked)
             }
-            if config.managedConfigExists && !config.includesManagedConfig {
+            if config.managedConfigExists, !config.includesManagedConfig {
                 // Already added but in the wrong place: copying it again would not help, so point at the line.
                 ForEach(status.misplacedIncludes) { include in
                     row("Include 位置 · \(include.location)", detail: include.detail, passed: false)

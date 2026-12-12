@@ -20,23 +20,23 @@ public enum SidebarSection: String, CaseIterable, Identifiable {
 
     public var title: String {
         switch self {
-        case .keys: return "密钥与证书"
-        case .hosts: return "SSH 主机"
-        case .migration: return "零明文迁移"
-        case .audit: return "风险扫描"
-        case .logs: return "签名记录"
-        case .backup: return "备份与导出"
+        case .keys: "密钥与证书"
+        case .hosts: "SSH 主机"
+        case .migration: "零明文迁移"
+        case .audit: "风险扫描"
+        case .logs: "签名记录"
+        case .backup: "备份与导出"
         }
     }
 
     public var icon: String {
         switch self {
-        case .keys: return "key"
-        case .hosts: return "server.rack"
-        case .migration: return "arrow.right.doc.on.clipboard"
-        case .audit: return "shield.lefthalf.filled"
-        case .logs: return "list.bullet.rectangle"
-        case .backup: return "lock.doc"
+        case .keys: "key"
+        case .hosts: "server.rack"
+        case .migration: "arrow.right.doc.on.clipboard"
+        case .audit: "shield.lefthalf.filled"
+        case .logs: "list.bullet.rectangle"
+        case .backup: "lock.doc"
         }
     }
 }
@@ -137,8 +137,8 @@ public enum HostsSubTab: String, CaseIterable, Identifiable {
 
     public var title: String {
         switch self {
-        case .hosts: return "受管主机"
-        case .gitRoutes: return "Git 路径路由"
+        case .hosts: "受管主机"
+        case .gitRoutes: "Git 路径路由"
         }
     }
 }
@@ -352,11 +352,11 @@ public final class AppState {
         let delay = idleLockMinutes > 0 ? Duration.seconds(idleLockMinutes * 60) : nil
         // Locking dismisses any open sheet and its unsaved input, so warn a minute ahead while it can still be avoided.
         idleLock.schedule(after: delay, warnBefore: Self.idleLockWarningLead, warn: { [weak self] in
-            guard let self, self.isUnlocked, session == self.vaultSessionGeneration else { return }
-            self.idleLockDeadline = Date().addingTimeInterval(TimeInterval(min(Self.idleLockWarningLead, delay ?? .zero).components.seconds))
+            guard let self, isUnlocked, session == vaultSessionGeneration else { return }
+            idleLockDeadline = Date().addingTimeInterval(TimeInterval(min(Self.idleLockWarningLead, delay ?? .zero).components.seconds))
         }) { [weak self] in
-            guard let self, self.isUnlocked, session == self.vaultSessionGeneration else { return }
-            await self.lockVault(reason: "保险库空闲超过 \(self.idleLockMinutes) 分钟，已自动锁定")
+            guard let self, isUnlocked, session == vaultSessionGeneration else { return }
+            await lockVault(reason: "保险库空闲超过 \(idleLockMinutes) 分钟，已自动锁定")
         }
     }
 
@@ -367,11 +367,11 @@ public final class AppState {
         await agentServer.coordinator.setHandlers(
             approval: { [weak self] req in
                 guard let self else { return .deny }
-                return await self.requestUserApproval(req)
+                return await requestUserApproval(req)
             },
             audit: { [weak self] entry in
                 guard let self else { return }
-                await self.recordAudit(entry)
+                await recordAudit(entry)
             },
             unlockRequest: { [weak self] request in
                 await self?.presentUnlockRequest(request)
@@ -500,7 +500,7 @@ public final class AppState {
                 } catch {
                     gateError = "签名审计恢复失败：\(error.localizedDescription)"
                 }
-                if !pendingAuditEntries.isEmpty, !(await flushPendingAuditNow()) {
+                if !pendingAuditEntries.isEmpty, await !flushPendingAuditNow() {
                     gateError = "已有签名审计记录尚未保存，请确认磁盘可写后重试。"
                 }
                 await repairLegacyRotationAccounts()
@@ -599,7 +599,7 @@ public final class AppState {
         statusBannerFileURL = nil
         workspaceError = nil
         gateError = nil
-        gateStatus = [reason, auditSaved ? nil : "部分签名审计记录将在下次解锁后重试保存"].compactMap { $0 }.joined(separator: "；")
+        gateStatus = [reason, auditSaved ? nil : "部分签名审计记录将在下次解锁后重试保存"].compactMap(\.self).joined(separator: "；")
         configSyncError = nil
         remoteAuditReports.removeAll()
         hostChecks.removeAll()

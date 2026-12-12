@@ -123,7 +123,7 @@ public enum ProcessInspector {
         var chain: [String] = [name]
         var cursor = parentPID(of: pid)
         var hops = 0
-        while cursor > 1 && hops < 4 {
+        while cursor > 1, hops < 4 {
             let pPath = executablePath(for: cursor)
             if sourceApplication == nil { sourceApplication = applicationName(from: pPath) }
             let pName = pPath.isEmpty ? processNameFallback(for: cursor) : URL(fileURLWithPath: pPath).lastPathComponent
@@ -293,7 +293,7 @@ public enum ProcessInspector {
                             if lowerOpt.hasPrefix("identityfile=") || lowerOpt.hasPrefix("identityfile ") {
                                 let val = lowerOpt.dropFirst("identityfile".count)
                                     .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "=\"'")))
-                                if !val.isEmpty && val != "none" {
+                                if !val.isEmpty, val != "none" {
                                     hasExplicitIdentityFlag = true
                                 }
                             }
@@ -370,7 +370,7 @@ public enum ProcessInspector {
         }
 
         // 4. Git connectivity test (ssh -T git@...)
-        if hasNoTTYFlag && remoteCmd.isEmpty && (targetHost.lowercased().hasPrefix("git@") || lowerChain.contains("git")) {
+        if hasNoTTYFlag, remoteCmd.isEmpty, targetHost.lowercased().hasPrefix("git@") || lowerChain.contains("git") {
             return request(.gitTest, "Git SSH 连通测试")
         }
 
@@ -477,7 +477,7 @@ public enum ProcessInspector {
         args.reserveCapacity(Int(argc))
         while idx < size, args.count < Int(argc) {
             let start = idx
-            while idx < size && buffer[idx] != 0 { idx += 1 }
+            while idx < size, buffer[idx] != 0 { idx += 1 }
             let slice = buffer[start ..< idx]
             if let str = String(bytes: slice, encoding: .utf8) {
                 args.append(str)

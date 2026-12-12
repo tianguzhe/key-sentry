@@ -34,12 +34,11 @@ extension Color {
     private static func adaptive(_ light: UInt32, _ dark: UInt32, increasedContrast: (UInt32, UInt32)? = nil) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let match = appearance.bestMatch(from: [.accessibilityHighContrastDarkAqua, .accessibilityHighContrastAqua, .darkAqua, .aqua])
-            let hex: UInt32
-            switch match {
-            case .accessibilityHighContrastDarkAqua: hex = increasedContrast?.1 ?? dark
-            case .accessibilityHighContrastAqua: hex = increasedContrast?.0 ?? light
-            case .darkAqua: hex = dark
-            default: hex = light
+            let hex: UInt32 = switch match {
+            case .accessibilityHighContrastDarkAqua: increasedContrast?.1 ?? dark
+            case .accessibilityHighContrastAqua: increasedContrast?.0 ?? light
+            case .darkAqua: dark
+            default: light
             }
             return NSColor(
                 srgbRed: Double((hex >> 16) & 0xFF) / 255,
@@ -129,7 +128,7 @@ enum WorkspaceClipboard {
 
 extension Binding where Value == Bool {
     /// Presents while `item` is non-nil; dismissing the presentation clears it.
-    init<Item: Sendable>(isPresent item: Binding<Item?>) {
+    init(isPresent item: Binding<(some Sendable)?>) {
         self.init(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
     }
 }
@@ -372,7 +371,7 @@ private struct WorkspaceSectionLabelStyle: LabelStyle {
 
 struct WorkspacePill: View {
     let title: String
-    var icon: String? = nil
+    var icon: String?
     var color: Color = .ksAccent
 
     var body: some View {
@@ -608,7 +607,7 @@ struct WorkspaceSearchField: View {
 struct WorkspaceSheetHeader: View {
     var title: String
     var icon: String
-    var detail: String? = nil
+    var detail: String?
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -652,7 +651,7 @@ struct WorkspaceFieldGroup<Content: View>: View {
 
 struct WorkspaceSelectionStyle: ButtonStyle {
     var selected: Bool
-    var listFocused: Bool? = nil
+    var listFocused: Bool?
     @Environment(\.isFocused) private var isFocused
     @State private var hovering = false
 
@@ -662,7 +661,7 @@ struct WorkspaceSelectionStyle: ButtonStyle {
             .contentShape(Rectangle())
             .background(background(isPressed: configuration.isPressed), in: shape)
             .overlay(alignment: .leading) {
-                if selected && listFocused == true {
+                if selected, listFocused == true {
                     Capsule().fill(Color.ksAccent)
                         .frame(width: 3, height: 20)
                         .allowsHitTesting(false)
@@ -670,7 +669,7 @@ struct WorkspaceSelectionStyle: ButtonStyle {
                 }
             }
             .overlay {
-                if listFocused == nil && isFocused {
+                if listFocused == nil, isFocused {
                     shape.strokeBorder(Color.ksAccent, lineWidth: 2).allowsHitTesting(false)
                 }
             }
@@ -710,7 +709,7 @@ struct WorkspaceRecordList<Record: Identifiable, Row: View>: View {
             .focused($listFocused)
             .focusEffectDisabled()
             .onChange(of: listFocused) { _, focused in
-                if focused && selection == nil { selection = records.first?.id }
+                if focused, selection == nil { selection = records.first?.id }
             }
             .onKeyPress(keys: [.upArrow, .downArrow]) { press in
                 guard !records.isEmpty else { return .ignored }

@@ -8,9 +8,9 @@ public enum SSHWireError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .truncated: return "SSH 二进制数据不完整"
-        case .invalidUTF8: return "SSH 字段包含非法 UTF-8 编码"
-        case let .invalidFormat(msg): return "SSH 数据格式无效：\(msg)"
+        case .truncated: "SSH 二进制数据不完整"
+        case .invalidUTF8: "SSH 字段包含非法 UTF-8 编码"
+        case let .invalidFormat(msg): "SSH 数据格式无效：\(msg)"
         }
     }
 }
@@ -66,7 +66,7 @@ public struct SSHWireReader: Sendable {
     /// Reads an SSH mpint and returns its positive big-endian magnitude bytes (without leading zero padding).
     public mutating func readMPIntMagnitude() throws -> Data {
         var raw = try readData()
-        while raw.count > 1 && raw.first == 0 {
+        while raw.count > 1, raw.first == 0 {
             raw.removeFirst()
         }
         return Data(raw)

@@ -617,19 +617,18 @@ struct KeyDetailInspector: View {
         Binding(
             get: {
                 switch key.approvalPolicy {
-                case .alwaysAsk: return 0
-                case let .approveForMinutes(m) where m <= 10: return 1
-                case .approveForMinutes: return 2
-                case .autoWhileUnlocked: return 3
+                case .alwaysAsk: 0
+                case let .approveForMinutes(m) where m <= 10: 1
+                case .approveForMinutes: 2
+                case .autoWhileUnlocked: 3
                 }
             },
             set: { newVal in
-                let policy: ApprovalPolicy
-                switch newVal {
-                case 0: policy = .alwaysAsk
-                case 1: policy = .approveForMinutes(5)
-                case 2: policy = .approveForMinutes(30)
-                default: policy = .autoWhileUnlocked
+                let policy: ApprovalPolicy = switch newVal {
+                case 0: .alwaysAsk
+                case 1: .approveForMinutes(5)
+                case 2: .approveForMinutes(30)
+                default: .autoWhileUnlocked
                 }
                 appState.performWorkspaceTask { await appState.editKey(key.id) { $0.approvalPolicy = policy } }
             }
@@ -1241,7 +1240,7 @@ struct HighStrengthOpenSSHExportSheet: View {
                 SecureField("再次输入口令", text: $confirm).workspaceTextInput()
                     .accessibilityLabel("确认导出口令")
             }
-            if !confirm.isEmpty && passphrase != confirm {
+            if !confirm.isEmpty, passphrase != confirm {
                 WorkspaceErrorLabel(message: "两次输入的密码不一致")
             }
 

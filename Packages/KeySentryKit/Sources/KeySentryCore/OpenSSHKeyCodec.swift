@@ -16,15 +16,15 @@ public enum SSHKeyCodecError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidPEM: return "无法识别的 SSH 密钥或证书格式"
-        case let .notAPrivateKey(hint): return hint
-        case .passphraseRequired: return "该私钥已设置口令，需要输入口令后才能导入保险库"
-        case .wrongPassphrase: return "私钥口令不正确"
-        case let .unsupportedKeyType(t): return "暂不支持的密钥类型：\(t)"
-        case let .corruptedKey(msg): return "密钥解析失败：\(msg)"
-        case .certificateMismatch: return "证书内的公钥与当前密钥不匹配"
-        case let .signingFailed(msg): return "SSH 签名失败：\(msg)"
-        case let .exportFailed(msg): return "高强度导出失败：\(msg)"
+        case .invalidPEM: "无法识别的 SSH 密钥或证书格式"
+        case let .notAPrivateKey(hint): hint
+        case .passphraseRequired: "该私钥已设置口令，需要输入口令后才能导入保险库"
+        case .wrongPassphrase: "私钥口令不正确"
+        case let .unsupportedKeyType(t): "暂不支持的密钥类型：\(t)"
+        case let .corruptedKey(msg): "密钥解析失败：\(msg)"
+        case .certificateMismatch: "证书内的公钥与当前密钥不匹配"
+        case let .signingFailed(msg): "SSH 签名失败：\(msg)"
+        case let .exportFailed(msg): "高强度导出失败：\(msg)"
         }
     }
 }
@@ -675,7 +675,7 @@ public enum OpenSSHKeyCodec {
     /// instead of silently truncating high-order key bits.
     static func leftPadStrict(_ data: Data, to length: Int) throws -> Data {
         var trimmed = data
-        while trimmed.count > 1 && trimmed.first == 0 {
+        while trimmed.count > 1, trimmed.first == 0 {
             trimmed.removeFirst()
         }
         guard trimmed.count <= length else {
@@ -851,7 +851,7 @@ private enum BigUInt {
 
     private static func trim(_ data: Data) -> Data {
         var b = data
-        while b.count > 1 && b.first == 0 { b.removeFirst() }
+        while b.count > 1, b.first == 0 { b.removeFirst() }
         return Data(b)
     }
 

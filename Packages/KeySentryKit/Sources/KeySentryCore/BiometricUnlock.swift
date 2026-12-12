@@ -15,10 +15,10 @@ public enum BiometricUnlockError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .notEnabled: return "尚未开启 Touch ID 解锁"
-        case .cancelled: return "已取消 Touch ID"
-        case .invalidated: return "Touch ID 设置已变化，Touch ID 解锁已自动关闭。请用主密码解锁后重新开启。"
-        case let .unavailable(reason): return reason
+        case .notEnabled: "尚未开启 Touch ID 解锁"
+        case .cancelled: "已取消 Touch ID"
+        case .invalidated: "Touch ID 设置已变化，Touch ID 解锁已自动关闭。请用主密码解锁后重新开启。"
+        case let .unavailable(reason): reason
         }
     }
 }

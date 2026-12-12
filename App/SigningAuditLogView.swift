@@ -729,7 +729,7 @@ private struct AuditTagFlowLayout: Layout {
 
         for subview in subviews {
             let size = subview.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
+            if x > 0, x + size.width > maxWidth {
                 x = 0
                 y += rowHeight + lineSpacing
                 rowHeight = 0

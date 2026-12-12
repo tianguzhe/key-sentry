@@ -61,11 +61,10 @@ extension OpenSSHKeyCodec {
 
     static func ecdsaMaterial(curve: ECCurve, scalar: Data, comment: String) throws -> ParsedPrivateKeyMaterial {
         let d = try leftPadStrict(scalar, to: curve.scalarLength)
-        let q: Data
-        switch curve {
-        case .p256: q = try P256.Signing.PrivateKey(rawRepresentation: d).publicKey.x963Representation
-        case .p384: q = try P384.Signing.PrivateKey(rawRepresentation: d).publicKey.x963Representation
-        case .p521: q = try P521.Signing.PrivateKey(rawRepresentation: d).publicKey.x963Representation
+        let q: Data = switch curve {
+        case .p256: try P256.Signing.PrivateKey(rawRepresentation: d).publicKey.x963Representation
+        case .p384: try P384.Signing.PrivateKey(rawRepresentation: d).publicKey.x963Representation
+        case .p521: try P521.Signing.PrivateKey(rawRepresentation: d).publicKey.x963Representation
         }
         return buildMaterial(
             algorithm: curve.algorithm,
@@ -120,17 +119,17 @@ enum ECCurve {
 
     var scalarLength: Int {
         switch self {
-        case .p256: return 32
-        case .p384: return 48
-        case .p521: return 66
+        case .p256: 32
+        case .p384: 48
+        case .p521: 66
         }
     }
 
     var sshCurveName: String {
         switch self {
-        case .p256: return "nistp256"
-        case .p384: return "nistp384"
-        case .p521: return "nistp521"
+        case .p256: "nistp256"
+        case .p384: "nistp384"
+        case .p521: "nistp521"
         }
     }
 
@@ -138,18 +137,18 @@ enum ECCurve {
 
     var algorithm: KeyAlgorithm {
         switch self {
-        case .p256: return .ecdsaP256
-        case .p384: return .ecdsaP384
-        case .p521: return .ecdsaP521
+        case .p256: .ecdsaP256
+        case .p384: .ecdsaP384
+        case .p521: .ecdsaP521
         }
     }
 
     static func from(oid: Data) -> ECCurve? {
         switch [UInt8](oid) {
-        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]: return .p256 // prime256v1
-        case [0x2B, 0x81, 0x04, 0x00, 0x22]: return .p384 // secp384r1
-        case [0x2B, 0x81, 0x04, 0x00, 0x23]: return .p521 // secp521r1
-        default: return nil
+        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]: .p256 // prime256v1
+        case [0x2B, 0x81, 0x04, 0x00, 0x22]: .p384 // secp384r1
+        case [0x2B, 0x81, 0x04, 0x00, 0x23]: .p521 // secp521r1
+        default: nil
         }
     }
 
@@ -757,7 +756,7 @@ private enum OID {
     static let desEDE3CBC = Data([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x03, 0x07])
 }
 
-extension Array where Element == UInt8 {
+extension [UInt8] {
     /// Best-effort wipe of derived key material using `memset_s` so the compiler won't elide the store.
     /// (Swift may still have made copies elsewhere; see README "known limitations".)
     mutating func resetBytes() {

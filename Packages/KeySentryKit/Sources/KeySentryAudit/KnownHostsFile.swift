@@ -68,7 +68,7 @@ public struct KnownHostRecord: Sendable, Equatable, Identifiable {
             } else {
                 matches = Self.pattern(pattern, namesExactly: endpoint)
             }
-            if matches && negative { return false }
+            if matches, negative { return false }
             if matches { matched = true }
         }
         return matched
@@ -193,12 +193,11 @@ public struct KnownHostsFile: Sendable {
             let blob = body.dropFirst(2).first.flatMap { Data(base64Encoded: String($0)) }
             var wire = blob.map { SSHWireReader($0) }
             let validBlob = !keyType.isEmpty && (try? wire?.readString()) == keyType && (wire?.remaining ?? 0) > 0
-            let kind: KnownHostRecord.Kind
-            switch marker {
-            case "@cert-authority": kind = .authority
-            case "@revoked": kind = .revoked
-            case nil where validBlob: kind = keyType.hasSuffix("-cert-v01@openssh.com") ? .certificate : .hostKey
-            default: kind = .unrecognized
+            let kind: KnownHostRecord.Kind = switch marker {
+            case "@cert-authority": .authority
+            case "@revoked": .revoked
+            case nil where validBlob: keyType.hasSuffix("-cert-v01@openssh.com") ? .certificate : .hostKey
+            default: .unrecognized
             }
             return KnownHostRecord(id: index + 1, hosts: hosts, kind: kind, keyType: keyType,
                                    fingerprint: validBlob ? blob.map(SSHFingerprint.sha256) : nil)

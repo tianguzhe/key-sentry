@@ -24,10 +24,10 @@ public extension AppState {
             do {
                 let material = try await Self.offMainActor {
                     switch kind {
-                    case "ecdsaP384": return try OpenSSHKeyCodec.generateECDSAP384(comment: comment)
-                    case "rsa4096": return try OpenSSHKeyCodec.generateRSA(bits: 4096, comment: comment)
-                    case "ed25519": return try OpenSSHKeyCodec.generateEd25519(comment: comment)
-                    default: return try OpenSSHKeyCodec.generateECDSAP384(comment: comment)
+                    case "ecdsaP384": try OpenSSHKeyCodec.generateECDSAP384(comment: comment)
+                    case "rsa4096": try OpenSSHKeyCodec.generateRSA(bits: 4096, comment: comment)
+                    case "ed25519": try OpenSSHKeyCodec.generateEd25519(comment: comment)
+                    default: try OpenSSHKeyCodec.generateECDSAP384(comment: comment)
                     }
                 }
                 let safeComment = OpenSSHKeyCodec.sanitizePublicKeyComment(comment)

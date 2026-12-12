@@ -79,10 +79,10 @@ public extension AppState {
             guard isCurrent(gen) else { return }
             presentBackupResult(res, action: "合并")
             Task { [weak self] in
-                guard let self, self.isCurrent(gen) else { return }
-                _ = await self.syncManagedConfig(requested: false)
-                guard self.isCurrent(gen) else { return }
-                await self.refreshScan()
+                guard let self, isCurrent(gen) else { return }
+                _ = await syncManagedConfig(requested: false)
+                guard isCurrent(gen) else { return }
+                await refreshScan()
             }
         }
     }

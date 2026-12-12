@@ -20,6 +20,7 @@ bash Scripts/build.sh
 # 产物：.build/DerivedData/Build/Products/Release/KeySentry.app
 ```
 
+- 每次改完 Swift 代码后，在仓库根目录执行 `swiftformat .`（规则见 `.swiftformat`），格式化后再跑测试/构建并提交。
 - `KeySentry.xcodeproj` 由 XcodeGen 根据 `project.yml` 生成，不要手改 `project.pbxproj`；改 target/设置请改 `project.yml` 后执行 `xcodegen generate`。
 - 测试会调用真实的 `/usr/bin/ssh-add`、`/usr/bin/ssh-keygen`（及可选的 `openssl`，缺失时 `XCTSkip`）做交叉验证，需在 macOS 上运行。测试用 `makeTempDir` 隔离文件，Vault 用 `Argon2Parameters.fastForTests` 加速 KDF。
 - 编译开启 `SWIFT_STRICT_CONCURRENCY: complete` 与 Swift 6 语言模式：新增类型需正确满足 `Sendable` / actor 隔离。

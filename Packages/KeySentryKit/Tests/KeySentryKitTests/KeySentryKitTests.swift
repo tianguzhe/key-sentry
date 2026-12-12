@@ -2261,7 +2261,7 @@ final class KeySentryKitTests: XCTestCase {
                                 privateKeyOpenSSH: ed.normalizedOpenSSHPEM)
         _ = try await store.update { $0.keys = [key] }
         try ed.normalizedOpenSSHPEM.write(to: url)
-        let report = try RiskScanner.scan(sshDirectory: dir, vaultPayload: await store.currentPayload())
+        let report = try await RiskScanner.scan(sshDirectory: dir, vaultPayload: store.currentPayload())
         let item = try XCTUnwrap(report.localPrivateKeys.first)
         let snapshot = try XCTUnwrap(item.snapshot)
         XCTAssertTrue(item.alreadyInVault)

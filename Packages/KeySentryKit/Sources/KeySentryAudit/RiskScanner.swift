@@ -19,20 +19,20 @@ public enum FindingCategory: String, Codable, Sendable {
 
     public var label: String {
         switch self {
-        case .publicIdentity: return "公钥引用"
-        case .uncheckedFile: return "未检查"
-        case .weakAlgorithm: return "弱加密算法"
-        case .plaintextOnDisk: return "磁盘残余私钥"
-        case .noPassphrase: return "无口令明文私钥"
-        case .loosePermissions: return "文件权限过宽"
-        case .pendingCertificate: return "证书尚未生效"
-        case .expiredCertificate: return "证书已过期"
-        case .expiringCertificate: return "证书即将过期"
-        case .keyReuseOrPolicy: return "策略 / 复用风险"
-        case .staleKey: return "长期未轮换"
-        case .weakSSHConfig: return "SSH 弱算法配置"
-        case .remoteSSHD: return "远端 sshd 配置"
-        case .backup: return "备份"
+        case .publicIdentity: "公钥引用"
+        case .uncheckedFile: "未检查"
+        case .weakAlgorithm: "弱加密算法"
+        case .plaintextOnDisk: "磁盘残余私钥"
+        case .noPassphrase: "无口令明文私钥"
+        case .loosePermissions: "文件权限过宽"
+        case .pendingCertificate: "证书尚未生效"
+        case .expiredCertificate: "证书已过期"
+        case .expiringCertificate: "证书即将过期"
+        case .keyReuseOrPolicy: "策略 / 复用风险"
+        case .staleKey: "长期未轮换"
+        case .weakSSHConfig: "SSH 弱算法配置"
+        case .remoteSSHD: "远端 sshd 配置"
+        case .backup: "备份"
         }
     }
 }
@@ -208,13 +208,12 @@ public enum RiskScanner {
                     continue
                 }
                 let resolvedPath = url.resolvingSymlinksInPath().path
-                let relativeName: String
-                if url.deletingLastPathComponent().resolvingSymlinksInPath().path == resolvedSSHRoot {
-                    relativeName = url.lastPathComponent
+                let relativeName: String = if url.deletingLastPathComponent().resolvingSymlinksInPath().path == resolvedSSHRoot {
+                    url.lastPathComponent
                 } else if resolvedPath.hasPrefix(resolvedSSHRoot + "/") {
-                    relativeName = String(resolvedPath.dropFirst(resolvedSSHRoot.count + 1))
+                    String(resolvedPath.dropFirst(resolvedSSHRoot.count + 1))
                 } else {
-                    relativeName = url.lastPathComponent
+                    url.lastPathComponent
                 }
                 let name = relativeName
 

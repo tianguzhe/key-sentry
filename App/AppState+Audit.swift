@@ -112,7 +112,7 @@ extension AppState {
         // Best effort: the denial itself is already in the signing log, and a banner about a failed notification
         // would just repeat it, so a refused permission or delivery error is deliberately not surfaced.
         Task {
-            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+            guard await (try? center.requestAuthorization(options: [.alert, .sound])) == true else { return }
             try? await center.add(request)
         }
     }

@@ -169,7 +169,7 @@ private final class HostTableView: NSTableView {
     weak var coordinator: OrderedHostList.Coordinator?
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        let row = self.row(at: convert(event.locationInWindow, from: nil))
+        let row = row(at: convert(event.locationInWindow, from: nil))
         return coordinator?.menu(forRow: row, in: self)
     }
 

@@ -144,9 +144,8 @@ extension AppState {
         let launched = LaunchedProcess()
         return await withBusy {
             do {
-                var result: SSHConnectivityResult
-                if let key {
-                    result = try await RemoteSSHTools.testKeyAuthentication(
+                var result: SSHConnectivityResult = if let key {
+                    try await RemoteSSHTools.testKeyAuthentication(
                         key: key,
                         user: user,
                         host: host,
@@ -156,7 +155,7 @@ extension AppState {
                         onLaunch: { pid in Task { @MainActor in launched.pid = pid } }
                     )
                 } else {
-                    result = try await RemoteSSHTools.autoMatchKeyAuthentication(
+                    try await RemoteSSHTools.autoMatchKeyAuthentication(
                         keys: payload.keys,
                         user: user,
                         host: host,

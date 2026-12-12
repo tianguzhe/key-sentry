@@ -25,20 +25,20 @@ public enum VaultError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .inUse: return "另一份 KeySentry 正在使用此文件，请切换到已打开的应用"
-        case .protectedDestination: return "此位置用于当前保险库，请另选导出文件"
-        case .alreadyExists: return "保险库已存在"
-        case .vaultNotFound: return "未找到保险库文件"
-        case .locked: return "保险库当前处于锁定状态，请先解锁"
-        case .invalidPasswordOrCorrupted: return "主密码错误或密文校验失败"
-        case .wrongBackupPassword: return "备份密码错误，或备份文件已损坏。请输入导出这份备份时设置的密码，它不是保险库的登录密码。"
-        case .notABackup(.missing): return "找不到所选的备份文件，它可能已被移动或删除"
+        case .inUse: "另一份 KeySentry 正在使用此文件，请切换到已打开的应用"
+        case .protectedDestination: "此位置用于当前保险库，请另选导出文件"
+        case .alreadyExists: "保险库已存在"
+        case .vaultNotFound: "未找到保险库文件"
+        case .locked: "保险库当前处于锁定状态，请先解锁"
+        case .invalidPasswordOrCorrupted: "主密码错误或密文校验失败"
+        case .wrongBackupPassword: "备份密码错误，或备份文件已损坏。请输入导出这份备份时设置的密码，它不是保险库的登录密码。"
+        case .notABackup(.missing): "找不到所选的备份文件，它可能已被移动或删除"
         case .notABackup(.vaultFile):
-            return "所选文件是 KeySentry 保险库本身（vault.ks），不能直接恢复。请在原电脑的「备份与导出」中导出 .keysentry 备份后选择它"
-        case .notABackup(.foreignFile): return "所选文件不是 KeySentry 迁移备份，请选择导出的 .keysentry 文件"
-        case let .invalidEnvelope(msg): return "保险库文件格式无效：\(msg)"
-        case let .kdfFailed(code): return "Argon2id 密钥派生失败（错误码 \(code)）"
-        case let .ioFailed(msg): return "文件读写失败：\(msg)"
+            "所选文件是 KeySentry 保险库本身（vault.ks），不能直接恢复。请在原电脑的「备份与导出」中导出 .keysentry 备份后选择它"
+        case .notABackup(.foreignFile): "所选文件不是 KeySentry 迁移备份，请选择导出的 .keysentry 文件"
+        case let .invalidEnvelope(msg): "保险库文件格式无效：\(msg)"
+        case let .kdfFailed(code): "Argon2id 密钥派生失败（错误码 \(code)）"
+        case let .ioFailed(msg): "文件读写失败：\(msg)"
         }
     }
 }
@@ -275,11 +275,10 @@ public enum VaultCrypto {
         guard envelope.nonce.count == 12, envelope.tag.count == 16 else {
             throw VaultError.invalidEnvelope("Nonce 或认证标签长度无效")
         }
-        let authData: Data
-        if envelope.formatVersion == 1 {
-            authData = legacyAAD(formatVersion: envelope.formatVersion, purpose: envelope.purpose, vaultID: envelope.vaultID)
+        let authData: Data = if envelope.formatVersion == 1 {
+            legacyAAD(formatVersion: envelope.formatVersion, purpose: envelope.purpose, vaultID: envelope.vaultID)
         } else {
-            authData = authenticatedAAD(
+            authenticatedAAD(
                 magic: envelope.magic,
                 formatVersion: envelope.formatVersion,
                 purpose: envelope.purpose,

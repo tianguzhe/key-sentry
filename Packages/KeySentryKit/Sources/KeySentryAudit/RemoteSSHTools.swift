@@ -43,11 +43,11 @@ public enum RemoteSSHError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case let .commandFailed(msg): return "远端 SSH 执行失败：\(msg)"
+        case let .commandFailed(msg): "远端 SSH 执行失败：\(msg)"
         case let .connectionFailed(reason, details, _):
-            return details.isEmpty ? reason.message : "\(reason.message)\n\(details)"
-        case .knownHostsChanged: return "known_hosts 已发生变化，请刷新后重试。"
-        case .knownHostsBusy: return "另一项 known_hosts 修改正在进行，请稍后重试。"
+            details.isEmpty ? reason.message : "\(reason.message)\n\(details)"
+        case .knownHostsChanged: "known_hosts 已发生变化，请刷新后重试。"
+        case .knownHostsBusy: "另一项 known_hosts 修改正在进行，请稍后重试。"
         }
     }
 }
@@ -206,13 +206,12 @@ public enum RemoteSSHTools {
         let remoteKeys: [KnownHostKeyComparison.Key] = observed.compactMap { key in
             guard let fingerprint = key.fingerprint else { return nil }
             let peers = savedKeys.filter { $0.keyType == key.keyType }
-            let status: KnownHostKeyComparison.Status
-            if revoked.contains(where: { $0.fingerprint == fingerprint }) {
-                status = .revoked
+            let status: KnownHostKeyComparison.Status = if revoked.contains(where: { $0.fingerprint == fingerprint }) {
+                .revoked
             } else if peers.contains(where: { $0.fingerprint == fingerprint }) {
-                status = .matches
+                .matches
             } else {
-                status = peers.isEmpty ? .unknown : .different
+                peers.isEmpty ? .unknown : .different
             }
             return .init(algorithm: key.keyType, fingerprint: fingerprint, status: status)
         }
@@ -221,19 +220,18 @@ public enum RemoteSSHTools {
         let localKeys: [KnownHostKeyComparison.Key] = local.compactMap { key in
             guard let fingerprint = key.fingerprint else { return nil }
             let peers = observed.filter { $0.keyType == key.keyType }
-            let status: KnownHostKeyComparison.Status
-            if key.kind == .revoked {
-                status = peers.contains(where: { $0.fingerprint == fingerprint }) ? .revoked : .policy
+            let status: KnownHostKeyComparison.Status = if key.kind == .revoked {
+                peers.contains(where: { $0.fingerprint == fingerprint }) ? .revoked : .policy
             } else if key.kind != .hostKey {
-                status = .policy
+                .policy
             } else if revoked.contains(where: { $0.fingerprint == fingerprint }) {
-                status = .revoked
+                .revoked
             } else if peers.contains(where: { $0.fingerprint == fingerprint }) {
-                status = .matches
+                .matches
             } else {
-                status = peers.isEmpty ? .notObserved : .different
+                peers.isEmpty ? .notObserved : .different
             }
-            if status == .different && key.namesExactly(endpoint) { stale.insert(key.id) }
+            if status == .different, key.namesExactly(endpoint) { stale.insert(key.id) }
             let item = KnownHostKeyComparison.Key(algorithm: key.keyType, fingerprint: fingerprint, status: status)
             return shown.insert(item.id).inserted ? item : nil
         }
@@ -636,15 +634,14 @@ public enum RemoteSSHTools {
 
         if openSSHPublicKeyAuthenticated {
             let output = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summary: String
-            if isGitService {
-                summary = "Git 公钥认证通过"
+            let summary = if isGitService {
+                "Git 公钥认证通过"
             } else if exitCode != 0 {
-                summary = "公钥认证通过；远端命令 hostname 未成功（退出码 \(exitCode)）"
+                "公钥认证通过；远端命令 hostname 未成功（退出码 \(exitCode)）"
             } else if !output.isEmpty {
-                summary = "公钥认证通过 · 远端主机名 \(output)"
+                "公钥认证通过 · 远端主机名 \(output)"
             } else {
-                summary = "公钥认证通过 · 远端命令未返回主机名"
+                "公钥认证通过 · 远端命令未返回主机名"
             }
             return SSHConnectivityResult(
                 succeeded: true,
@@ -657,7 +654,7 @@ public enum RemoteSSHTools {
             )
         }
 
-        if hasGitSuccess && !hasAuthFailure {
+        if hasGitSuccess, !hasAuthFailure {
             let firstLine = combined.components(separatedBy: .newlines).first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? "认证通过"
             return SSHConnectivityResult(
                 succeeded: true,
@@ -669,7 +666,7 @@ public enum RemoteSSHTools {
             )
         }
 
-        if exitCode == 0 && !hasAuthFailure {
+        if exitCode == 0, !hasAuthFailure {
             let detail = combined.isEmpty ? "握手与认证正常" : combined
             return SSHConnectivityResult(
                 succeeded: true,
@@ -910,7 +907,7 @@ public enum RemoteSSHTools {
             let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
             guard parts.count == 2 else { continue }
             let key = parts[0].lowercased()
-            if fromConfigFile && key == "match" { break }
+            if fromConfigFile, key == "match" { break }
             if settings[key] == nil {
                 settings[key] = String(parts[1]).lowercased()
             }

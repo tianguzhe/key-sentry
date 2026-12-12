@@ -40,7 +40,7 @@ struct KeyBoundServicesSection: View {
     var body: some View {
         WorkspaceSection(title: "已绑定的主机与 Git 路径路由") {
             VStack(alignment: .leading, spacing: 10) {
-                if boundHosts.isEmpty && boundGitRoutes.isEmpty {
+                if boundHosts.isEmpty, boundGitRoutes.isEmpty {
                     Text("尚未绑定任何受管主机或 Git 路径路由。")
                         .font(.ksDetail)
                         .foregroundStyle(Color.ksMuted)
@@ -654,8 +654,8 @@ struct AddRotationTargetSheet: View {
                 Text("其他目标").tag(RotationTargetKind.other)
             }
             .onChange(of: kind) { _, newKind in
-                if newKind == .gitService && testUser == "root" { testUser = "git" }
-                if newKind == .server && testUser == "git" { testUser = "root" }
+                if newKind == .gitService, testUser == "root" { testUser = "git" }
+                if newKind == .server, testUser == "git" { testUser = "root" }
             }
 
             WorkspaceFieldGroup(title: "目标名称") {
@@ -695,7 +695,7 @@ struct AddRotationTargetSheet: View {
                     let cleanUser = testUser.trimmingCharacters(in: .whitespacesAndNewlines)
                     let portTrimmed = testPort.trimmingCharacters(in: .whitespacesAndNewlines)
                     var portNum = 22
-                    if kind != .other && !cleanHost.isEmpty {
+                    if kind != .other, !cleanHost.isEmpty {
                         guard let parsedPort = Int(portTrimmed), (1 ... 65535).contains(parsedPort) else {
                             localError = "端口必须是 1–65535 的数字"
                             return

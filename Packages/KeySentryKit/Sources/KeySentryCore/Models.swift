@@ -8,10 +8,10 @@ public enum RiskSeverity: String, Codable, Sendable, CaseIterable, Comparable {
 
     private var rank: Int {
         switch self {
-        case .critical: return 3
-        case .warning: return 2
-        case .info: return 1
-        case .safe: return 0
+        case .critical: 3
+        case .warning: 2
+        case .info: 1
+        case .safe: 0
         }
     }
 
@@ -21,10 +21,10 @@ public enum RiskSeverity: String, Codable, Sendable, CaseIterable, Comparable {
 
     public var label: String {
         switch self {
-        case .critical: return "高危"
-        case .warning: return "中危"
-        case .info: return "提示"
-        case .safe: return "安全"
+        case .critical: "高危"
+        case .warning: "中危"
+        case .info: "提示"
+        case .safe: "安全"
         }
     }
 }
@@ -40,25 +40,25 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
 
     public var displayName: String {
         switch self {
-        case .ed25519: return "Ed25519"
-        case .ecdsaP256: return "ECDSA P-256"
-        case .ecdsaP384: return "ECDSA P-384"
-        case .ecdsaP521: return "ECDSA P-521"
-        case let .rsa(bits): return "RSA-\(bits)"
-        case let .dsa(bits): return bits > 0 ? "DSA-\(bits)" : "DSA"
-        case let .unknown(raw): return raw
+        case .ed25519: "Ed25519"
+        case .ecdsaP256: "ECDSA P-256"
+        case .ecdsaP384: "ECDSA P-384"
+        case .ecdsaP521: "ECDSA P-521"
+        case let .rsa(bits): "RSA-\(bits)"
+        case let .dsa(bits): bits > 0 ? "DSA-\(bits)" : "DSA"
+        case let .unknown(raw): raw
         }
     }
 
     public var sshKeyType: String {
         switch self {
-        case .ed25519: return "ssh-ed25519"
-        case .ecdsaP256: return "ecdsa-sha2-nistp256"
-        case .ecdsaP384: return "ecdsa-sha2-nistp384"
-        case .ecdsaP521: return "ecdsa-sha2-nistp521"
-        case .rsa: return "ssh-rsa"
-        case .dsa: return "ssh-dss"
-        case let .unknown(raw): return raw
+        case .ed25519: "ssh-ed25519"
+        case .ecdsaP256: "ecdsa-sha2-nistp256"
+        case .ecdsaP384: "ecdsa-sha2-nistp384"
+        case .ecdsaP521: "ecdsa-sha2-nistp521"
+        case .rsa: "ssh-rsa"
+        case .dsa: "ssh-dss"
+        case let .unknown(raw): raw
         }
     }
 
@@ -80,21 +80,21 @@ public enum KeyAlgorithm: Codable, Sendable, Equatable, Hashable {
     public var securityReason: String {
         switch self {
         case .ed25519:
-            return "Ed25519 属于 256 位椭圆曲线（经典强度约 128-bit）。适用于现代 OpenSSH 公钥认证。"
+            "Ed25519 属于 256 位椭圆曲线（经典强度约 128-bit）。适用于现代 OpenSSH 公钥认证。"
         case .ecdsaP256:
-            return "NIST P-256 属于 256 位椭圆曲线（经典强度约 128-bit）。可按照组织的算法策略选择使用。"
+            "NIST P-256 属于 256 位椭圆曲线（经典强度约 128-bit）。可按照组织的算法策略选择使用。"
         case .ecdsaP384, .ecdsaP521:
-            return "NIST 高强度椭圆曲线（\(displayName)），是 KeySentry 支持的高强度算法。"
+            "NIST 高强度椭圆曲线（\(displayName)），是 KeySentry 支持的高强度算法。"
         case let .rsa(bits) where bits < 2048:
-            return "RSA-\(bits) 密钥长度过短，已被现代密码学淘汰，极易被分解破解，建议立即轮换为 ECDSA P-384。"
+            "RSA-\(bits) 密钥长度过短，已被现代密码学淘汰，极易被分解破解，建议立即轮换为 ECDSA P-384。"
         case let .rsa(bits) where bits < 3072:
-            return "RSA-\(bits) 处于过渡强度，建议新部署升级至 ECDSA P-384 或 RSA-4096。"
+            "RSA-\(bits) 处于过渡强度，建议新部署升级至 ECDSA P-384 或 RSA-4096。"
         case let .rsa(bits):
-            return "RSA-\(bits) 满足当前高强度过渡标准，且兼容性良好。"
+            "RSA-\(bits) 满足当前高强度过渡标准，且兼容性良好。"
         case .dsa:
-            return "DSA 已被 OpenSSH 彻底废弃（存在随机数泄露与 1024 位上限风险），必须立即替换为 ECDSA P-384。"
+            "DSA 已被 OpenSSH 彻底废弃（存在随机数泄露与 1024 位上限风险），必须立即替换为 ECDSA P-384。"
         case let .unknown(raw):
-            return "未识别的密钥类型（\(raw)），请人工核查。"
+            "未识别的密钥类型（\(raw)），请人工核查。"
         }
     }
 }
@@ -112,13 +112,13 @@ public enum KeyCategory: String, Codable, Sendable, CaseIterable, Identifiable {
 
     public var label: String {
         switch self {
-        case .vps: return "VPS 服务器"
-        case .git: return "Git 代码托管"
-        case .nas: return "NAS 存储"
-        case .networkDevice: return "网络设备"
-        case .work: return "工作 / 生产"
-        case .personal: return "个人设备"
-        case .other: return "其他"
+        case .vps: "VPS 服务器"
+        case .git: "Git 代码托管"
+        case .nas: "NAS 存储"
+        case .networkDevice: "网络设备"
+        case .work: "工作 / 生产"
+        case .personal: "个人设备"
+        case .other: "其他"
         }
     }
 
@@ -134,9 +134,9 @@ public enum ApprovalPolicy: Codable, Sendable, Equatable, Hashable {
 
     public var displayName: String {
         switch self {
-        case .alwaysAsk: return "每次弹窗确认"
-        case let .approveForMinutes(m): return "批准后免确认 \(m) 分钟"
-        case .autoWhileUnlocked: return "解锁期间自动放行"
+        case .alwaysAsk: "每次弹窗确认"
+        case let .approveForMinutes(m): "批准后免确认 \(m) 分钟"
+        case .autoWhileUnlocked: "解锁期间自动放行"
         }
     }
 }
@@ -379,16 +379,16 @@ public enum HostValidationError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case let .invalidField(field, value):
-            return "主机字段「\(field)」不合法：\(value.debugDescription)（不能为空，不能含空白、控制字符、引号、#、通配符，不能以 - 开头）"
+            "主机字段「\(field)」不合法：\(value.debugDescription)（不能为空，不能含空白、控制字符、引号、#、通配符，不能以 - 开头）"
         case let .duplicateAlias(alias, destination):
-            return "别名「\(alias)」已用于 \(destination)，请换一个别名"
-        case .invalidPortText: return "请输入 1–65535 之间的整数端口"
+            "别名「\(alias)」已用于 \(destination)，请换一个别名"
+        case .invalidPortText: "请输入 1–65535 之间的整数端口"
         case let .invalidPort(port):
-            return "端口 \(port) 超出范围 1–65535"
+            "端口 \(port) 超出范围 1–65535"
         case let .forbiddenOption(keyword):
-            return "附加选项不允许使用 \(keyword)：该指令会在本机执行命令/加载代码或破坏配置结构（跳板机请改用 ProxyJump）"
+            "附加选项不允许使用 \(keyword)：该指令会在本机执行命令/加载代码或破坏配置结构（跳板机请改用 ProxyJump）"
         case let .userInHostName(value):
-            return "主机地址「\(value)」不能包含 @。请只填域名或 IP，用户名请填在「用户名」里"
+            "主机地址「\(value)」不能包含 @。请只填域名或 IP，用户名请填在「用户名」里"
         }
     }
 }
@@ -474,9 +474,9 @@ public enum GitRouteValidationError: Error, LocalizedError, Sendable, Equatable 
     public var errorDescription: String? {
         switch self {
         case let .invalidHost(value):
-            return "Git 主机「\(value)」不合法（请填写域名或 IP，如 github.com，不能含空白、路径或通配符）"
+            "Git 主机「\(value)」不合法（请填写域名或 IP，如 github.com，不能含空白、路径或通配符）"
         case let .invalidPathPrefix(value):
-            return "仓库路径前缀「\(value)」不合法（请填写组织名或 组织/仓库，如 my-org 或 my-org/repo，留空表示该主机默认密钥）"
+            "仓库路径前缀「\(value)」不合法（请填写组织名或 组织/仓库，如 my-org 或 my-org/repo，留空表示该主机默认密钥）"
         }
     }
 }
@@ -743,31 +743,31 @@ public enum SigningDecision: String, Codable, Sendable {
 
     public var label: String {
         switch self {
-        case .approvedOnce: return "已批准（本次）"
-        case .approvedCached: return "已放行（缓存期内）"
-        case .approvedAuto: return "已自动放行"
-        case .deniedByUser: return "已拒绝"
-        case .timedOut: return "已拒绝（审批超时）"
-        case .clientDisconnected: return "已取消（客户端断开）"
-        case .deniedPolicyChanged: return "已拦截（审批条件已变化）"
-        case .deniedLocked: return "已拦截（保险库已锁定）"
-        case .deniedSessionBinding: return "已拦截（会话绑定校验失败）"
-        case .failed: return "签名失败"
+        case .approvedOnce: "已批准（本次）"
+        case .approvedCached: "已放行（缓存期内）"
+        case .approvedAuto: "已自动放行"
+        case .deniedByUser: "已拒绝"
+        case .timedOut: "已拒绝（审批超时）"
+        case .clientDisconnected: "已取消（客户端断开）"
+        case .deniedPolicyChanged: "已拦截（审批条件已变化）"
+        case .deniedLocked: "已拦截（保险库已锁定）"
+        case .deniedSessionBinding: "已拦截（会话绑定校验失败）"
+        case .failed: "签名失败"
         }
     }
 
     public var shortLabel: String {
         switch self {
-        case .approvedOnce: return "已批准"
-        case .approvedCached: return "缓存放行"
-        case .approvedAuto: return "自动放行"
-        case .deniedByUser: return "已拒绝"
-        case .timedOut: return "审批超时"
-        case .clientDisconnected: return "客户端断开"
-        case .deniedPolicyChanged: return "审批条件变化"
-        case .deniedLocked: return "锁定拦截"
-        case .deniedSessionBinding: return "绑定拦截"
-        case .failed: return "签名失败"
+        case .approvedOnce: "已批准"
+        case .approvedCached: "缓存放行"
+        case .approvedAuto: "自动放行"
+        case .deniedByUser: "已拒绝"
+        case .timedOut: "审批超时"
+        case .clientDisconnected: "客户端断开"
+        case .deniedPolicyChanged: "审批条件变化"
+        case .deniedLocked: "锁定拦截"
+        case .deniedSessionBinding: "绑定拦截"
+        case .failed: "签名失败"
         }
     }
 }
@@ -789,35 +789,35 @@ public enum SigningAuditActionKind: String, Codable, Sendable, Equatable {
 
     public var shortTitle: String {
         switch self {
-        case .gitPush: return "推送代码"
-        case .gitFetch: return "拉取代码"
-        case .gitTest: return "Git 连通测试"
-        case .git: return "Git 操作"
-        case .login: return "SSH 登录"
-        case .remoteCommand: return "执行命令"
-        case .transfer: return "文件传输"
-        case .gitSignature: return SigningPurpose.gitSignature.label
-        case .fileSignature: return SigningPurpose.fileSignature.label
-        case .otherSignature: return SigningPurpose.other.label
-        case .forwarded: return "Agent 转发"
-        case .unknown: return "SSH 签名"
+        case .gitPush: "推送代码"
+        case .gitFetch: "拉取代码"
+        case .gitTest: "Git 连通测试"
+        case .git: "Git 操作"
+        case .login: "SSH 登录"
+        case .remoteCommand: "执行命令"
+        case .transfer: "文件传输"
+        case .gitSignature: SigningPurpose.gitSignature.label
+        case .fileSignature: SigningPurpose.fileSignature.label
+        case .otherSignature: SigningPurpose.other.label
+        case .forwarded: "Agent 转发"
+        case .unknown: "SSH 签名"
         }
     }
 
     public var icon: String {
         switch self {
-        case .gitPush: return "arrow.up.right"
-        case .gitFetch: return "arrow.down.left"
-        case .gitTest: return "link"
-        case .git: return "point.3.connected.trianglepath.dotted"
-        case .login: return "server.rack"
-        case .remoteCommand: return "terminal"
-        case .transfer: return "arrow.left.arrow.right"
-        case .gitSignature: return "signature"
-        case .fileSignature: return "doc.badge.checkmark"
-        case .otherSignature: return "key"
-        case .forwarded: return "exclamationmark.shield"
-        case .unknown: return "key"
+        case .gitPush: "arrow.up.right"
+        case .gitFetch: "arrow.down.left"
+        case .gitTest: "link"
+        case .git: "point.3.connected.trianglepath.dotted"
+        case .login: "server.rack"
+        case .remoteCommand: "terminal"
+        case .transfer: "arrow.left.arrow.right"
+        case .gitSignature: "signature"
+        case .fileSignature: "doc.badge.checkmark"
+        case .otherSignature: "key"
+        case .forwarded: "exclamationmark.shield"
+        case .unknown: "key"
         }
     }
 }
@@ -1161,19 +1161,19 @@ public enum RotationTargetKind: String, Codable, Sendable, CaseIterable, Identif
 
     public var label: String {
         switch self {
-        case .managedHost: return "托管主机"
-        case .gitService: return "Git 平台"
-        case .server: return "外部服务器"
-        case .other: return "其他目标"
+        case .managedHost: "托管主机"
+        case .gitService: "Git 平台"
+        case .server: "外部服务器"
+        case .other: "其他目标"
         }
     }
 
     public var icon: String {
         switch self {
-        case .managedHost: return "server.rack"
-        case .gitService: return "chevron.left.forwardslash.chevron.right"
-        case .server: return "terminal"
-        case .other: return "checklist"
+        case .managedHost: "server.rack"
+        case .gitService: "chevron.left.forwardslash.chevron.right"
+        case .server: "terminal"
+        case .other: "checklist"
         }
     }
 }
@@ -1558,17 +1558,17 @@ public enum GitHostCatalog {
     public static func sshKeySettings(forHost host: String) -> SSHKeySettingsGuide? {
         switch host.lowercased() {
         case "github.com", "ssh.github.com":
-            return SSHKeySettingsGuide(url: URL(string: "https://github.com/settings/keys"), instruction: "GitHub → Settings → SSH and GPG keys")
+            SSHKeySettingsGuide(url: URL(string: "https://github.com/settings/keys"), instruction: "GitHub → Settings → SSH and GPG keys")
         case "bitbucket.org":
-            return SSHKeySettingsGuide(url: URL(string: "https://bitbucket.org/account/settings/ssh-keys/"), instruction: "Bitbucket → Personal settings → SSH keys")
+            SSHKeySettingsGuide(url: URL(string: "https://bitbucket.org/account/settings/ssh-keys/"), instruction: "Bitbucket → Personal settings → SSH keys")
         case "codeberg.org":
-            return SSHKeySettingsGuide(url: URL(string: "https://codeberg.org/user/settings/keys"), instruction: "Codeberg → Settings → SSH / GPG Keys")
+            SSHKeySettingsGuide(url: URL(string: "https://codeberg.org/user/settings/keys"), instruction: "Codeberg → Settings → SSH / GPG Keys")
         case "gitee.com":
-            return SSHKeySettingsGuide(url: URL(string: "https://gitee.com/profile/sshkeys"), instruction: "Gitee → 设置 → SSH 公钥")
+            SSHKeySettingsGuide(url: URL(string: "https://gitee.com/profile/sshkeys"), instruction: "Gitee → 设置 → SSH 公钥")
         case "gitlab.com":
-            return SSHKeySettingsGuide(url: nil, instruction: "GitLab：头像 → Edit profile → Access → SSH keys")
+            SSHKeySettingsGuide(url: nil, instruction: "GitLab：头像 → Edit profile → Access → SSH keys")
         default:
-            return nil
+            nil
         }
     }
 

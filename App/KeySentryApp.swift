@@ -261,10 +261,10 @@ struct KeySentryApp: App {
 
     private var menuBarAccessibilityLabel: String {
         switch menuBarState {
-        case .unlocked: return "KeySentry（已解锁）"
-        case .locked: return "KeySentry（已锁定）"
-        case .pendingApproval: return "KeySentry（等待签名审批）"
-        case .warning: return "KeySentry（存在高危风险）"
+        case .unlocked: "KeySentry（已解锁）"
+        case .locked: "KeySentry（已锁定）"
+        case .pendingApproval: "KeySentry（等待签名审批）"
+        case .warning: "KeySentry（存在高危风险）"
         }
     }
 }
@@ -421,11 +421,11 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func present<Body: View>(
+    private func present(
         _ content: Content,
         takesKeyboard: Bool,
         onClose: @escaping () -> Void,
-        @ViewBuilder body: (CGFloat) -> Body
+        @ViewBuilder body: (CGFloat) -> some View
     ) {
         if current == content, let panel {
             positionUnderMenuBar(panel)
@@ -538,18 +538,16 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         let topGap: CGFloat = 2
         let topY = visible.maxY - topGap
 
-        let idealX: CGFloat
-        if let statusFrame = statusBarWindow?.frame {
-            idealX = statusFrame.midX - panelWidth / 2
+        let idealX: CGFloat = if let statusFrame = statusBarWindow?.frame {
+            statusFrame.midX - panelWidth / 2
         } else {
-            idealX = visible.maxX - panelWidth - margin
+            visible.maxX - panelWidth - margin
         }
         let clampedX = min(max(idealX, visible.minX + margin), visible.maxX - panelWidth - margin)
-        let arrowX: CGFloat
-        if let statusFrame = statusBarWindow?.frame {
-            arrowX = statusFrame.midX - clampedX
+        let arrowX: CGFloat = if let statusFrame = statusBarWindow?.frame {
+            statusFrame.midX - clampedX
         } else {
-            arrowX = panelWidth - 40
+            panelWidth - 40
         }
         return (round(clampedX), round(topY), arrowX)
     }
@@ -648,7 +646,7 @@ struct MenuBarContentView: View {
                 }
             }
 
-            if appState.isUnlocked && !signingGrants.isEmpty {
+            if appState.isUnlocked, !signingGrants.isEmpty {
                 Divider()
                 signingGrantList
             }
@@ -676,7 +674,7 @@ struct MenuBarContentView: View {
                 .help("打开「备份与导出」")
             }
 
-            if appState.isUnlocked && !appState.payload.keys.isEmpty {
+            if appState.isUnlocked, !appState.payload.keys.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 3) {
                     Text("复制公钥")

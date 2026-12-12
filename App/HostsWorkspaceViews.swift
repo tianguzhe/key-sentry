@@ -42,7 +42,7 @@ struct HostsWorkspaceView: View {
                             Label("添加主机", systemImage: "plus")
                         }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                    } else if appState.selectedHostsTab == .gitRoutes && !appState.payload.gitRoutes.isEmpty {
+                    } else if appState.selectedHostsTab == .gitRoutes, !appState.payload.gitRoutes.isEmpty {
                         Button {
                             addRoutePrefillHost = "github.com"
                             showAddRoute = true

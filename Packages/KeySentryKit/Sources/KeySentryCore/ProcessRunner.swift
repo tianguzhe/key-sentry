@@ -6,8 +6,8 @@ public enum ProcessRunnerError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case let .timedOut(seconds): return "外部命令执行超时（\(Int(seconds.rounded(.up))) 秒），已强制终止"
-        case let .outputLimitExceeded(bytes): return "外部命令输出超过限制（\(bytes) 字节）"
+        case let .timedOut(seconds): "外部命令执行超时（\(Int(seconds.rounded(.up))) 秒），已强制终止"
+        case let .outputLimitExceeded(bytes): "外部命令输出超过限制（\(bytes) 字节）"
         }
     }
 }

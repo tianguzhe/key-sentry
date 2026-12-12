@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 struct SigningApprovalModal: View {
     let request: SigningApprovalRequest
     let appState: AppState
-    var configuredHost: ParsedSSHHostEntry? = nil
+    var configuredHost: ParsedSSHHostEntry?
     var arrowCenterX: CGFloat = 215
     let onResolve: (SigningApprovalOutcome) -> Void
 

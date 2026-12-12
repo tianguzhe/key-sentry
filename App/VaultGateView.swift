@@ -94,7 +94,7 @@ struct VaultGateView: View {
                                     .accessibilityLabel("确认主密码")
                             }
 
-                            if !confirmPassword.isEmpty && password != confirmPassword {
+                            if !confirmPassword.isEmpty, password != confirmPassword {
                                 WorkspaceErrorLabel(message: "两次输入的密码不一致")
                             }
 
@@ -133,7 +133,7 @@ struct VaultGateView: View {
                             }
                             .buttonStyle(WorkspaceButtonStyle())
                             .disabled(appState.isBusy)
-                        } else if appState.isInitialized && appState.isTouchIDUnlockEnabled && !appState.masterPasswordVerifiedThisLaunch {
+                        } else if appState.isInitialized, appState.isTouchIDUnlockEnabled, !appState.masterPasswordVerifiedThisLaunch {
                             Text("KeySentry 启动后首次解锁需输入主密码，之后可使用 Touch ID。")
                                 .font(.ksDetail)
                                 .foregroundStyle(Color.ksMuted)
@@ -236,7 +236,7 @@ struct BackupPasswordSheet: View {
                     SecureField("再次输入新主密码", text: $confirmNewMaster).workspaceTextInput()
                         .accessibilityLabel("确认新主密码")
                 }
-                if !confirmNewMaster.isEmpty && newMaster != confirmNewMaster {
+                if !confirmNewMaster.isEmpty, newMaster != confirmNewMaster {
                     WorkspaceErrorLabel(message: "两次输入的密码不一致")
                 }
             }

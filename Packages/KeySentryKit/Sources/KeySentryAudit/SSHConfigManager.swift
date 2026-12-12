@@ -28,7 +28,7 @@ public struct ParsedSSHHostEntry: Sendable, Equatable, Identifiable {
         self.hostName = hostName
         self.user = user
         self.port = port
-        self.identityFiles = identityFiles ?? [identityFile].compactMap { $0 }
+        self.identityFiles = identityFiles ?? [identityFile].compactMap(\.self)
         self.identityFile = identityFile
         self.serverAliveInterval = serverAliveInterval
         self.serverAliveCountMax = serverAliveCountMax
@@ -112,17 +112,16 @@ public enum SSHConfigManager {
                 || (record.keyword == "include" && record.values.contains { $0.contains("%") || $0.contains("$") })
         }
 
-        let selection: SSHAgentConfiguration.Selection
-        if dynamic {
-            selection = .dynamic
+        let selection: SSHAgentConfiguration.Selection = if dynamic {
+            .dynamic
         } else if let agent, agent.lowercased() == "none" {
-            selection = .disabled
+            .disabled
         } else if let agent, URL(fileURLWithPath: expandTilde(agent)).standardizedFileURL.path == socketURL.standardizedFileURL.path {
-            selection = .keySentry
+            .keySentry
         } else if let agent, agent != "SSH_AUTH_SOCK" {
-            selection = agent.contains("$") || agent.contains("%") ? .dynamic : .other(agent)
+            agent.contains("$") || agent.contains("%") ? .dynamic : .other(agent)
         } else {
-            selection = .environment
+            .environment
         }
         return SSHAgentConfiguration(selection: selection, managedFile: managedFile,
                                      includesManagedConfig: includesManaged, identityFiles: identities)
@@ -177,7 +176,7 @@ public enum SSHConfigManager {
         func first(_ keyword: String) -> String? {
             active.first { $0.keyword == keyword }?.values.first
         }
-        let identities = active.filter { $0.keyword == "identityfile" }.compactMap { $0.values.first }.map(expandTilde)
+        let identities = active.filter { $0.keyword == "identityfile" }.compactMap(\.values.first).map(expandTilde)
         return ParsedSSHHostEntry(alias: alias, hostName: first("hostname")?.replacingOccurrences(of: "%h", with: alias) ?? alias,
                                   user: first("user") ?? NSUserName(), port: first("port").map { Int($0) ?? 0 } ?? 22,
                                   identityFile: identities.first, serverAliveInterval: first("serveraliveinterval").flatMap(Int.init) ?? 0,
