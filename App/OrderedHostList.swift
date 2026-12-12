@@ -7,11 +7,13 @@ struct OrderedHostList: NSViewRepresentable {
     var hosts: [ManagedHost]
     @Binding var selection: UUID?
     var move: (UUID, UUID, Bool, Set<UUID>) -> Void
+    var actions: HostRowActions
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let table = NSTableView()
+        let table = HostTableView()
+        table.coordinator = context.coordinator
         table.headerView = nil
         table.style = .plain
         table.selectionHighlightStyle = .none
@@ -69,6 +71,35 @@ struct OrderedHostList: NSViewRepresentable {
 
         func numberOfRows(in _: NSTableView) -> Int { parent.hosts.count }
 
+        /// Right-clicking a row selects it first, like Finder, so the inspector shows the host the menu acts on.
+        func menu(forRow row: Int, in table: NSTableView) -> NSMenu? {
+            guard parent.hosts.indices.contains(row) else { return nil }
+            let host = parent.hosts[row]
+            if table.selectedRow != row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+            let menu = NSMenu()
+            menu.addItem(item(host.keyID == nil ? "测试 SSH 登录" : "验证绑定密钥") { [parent] in parent.actions.test(host) })
+            menu.addItem(item("复制 ssh \(host.alias)") { WorkspaceClipboard.copy("ssh \(host.alias)") })
+            menu.addItem(.separator())
+            menu.addItem(item("编辑主机…") { [parent] in parent.actions.edit(host) })
+            menu.addItem(item("删除主机…") { [parent] in parent.actions.delete(host) })
+            return menu
+        }
+
+        func deleteSelectedRow(in table: NSTableView) -> Bool {
+            guard parent.hosts.indices.contains(table.selectedRow) else { return false }
+            parent.actions.delete(parent.hosts[table.selectedRow])
+            return true
+        }
+
+        private func item(_ title: String, action: @escaping @MainActor () -> Void) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: #selector(MenuAction.run), keyEquivalent: "")
+            let target = MenuAction(action)
+            item.target = target
+            // NSMenuItem holds its target weakly; keep the closure alive for as long as the item exists.
+            item.representedObject = target
+            return item
+        }
+
         func tableView(_ tableView: NSTableView, viewFor _: NSTableColumn?, row: Int) -> NSView? {
             let host = parent.hosts[row]
             let root = HostRow(host: host, selected: parent.selection == host.id)
@@ -124,6 +155,40 @@ struct OrderedHostList: NSViewRepresentable {
             return true
         }
     }
+}
+
+/// Row-level commands shared by the context menu and the Delete key. Delete only asks for confirmation; the
+/// caller owns the dialog, so a stray key press never removes a host on its own.
+struct HostRowActions {
+    var test: (ManagedHost) -> Void
+    var edit: (ManagedHost) -> Void
+    var delete: (ManagedHost) -> Void
+}
+
+private final class HostTableView: NSTableView {
+    weak var coordinator: OrderedHostList.Coordinator?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let row = self.row(at: convert(event.locationInWindow, from: nil))
+        return coordinator?.menu(forRow: row, in: self)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let deleteKeys: Set<Character> = [Character(UnicodeScalar(NSDeleteCharacter)!), Character(UnicodeScalar(NSDeleteFunctionKey)!)]
+        if let character = event.charactersIgnoringModifiers?.first, deleteKeys.contains(character),
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad]).isEmpty,
+           coordinator?.deleteSelectedRow(in: self) == true
+        {
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+@MainActor private final class MenuAction: NSObject {
+    private let action: @MainActor () -> Void
+    init(_ action: @escaping @MainActor () -> Void) { self.action = action }
+    @objc func run() { action() }
 }
 
 private struct HostRow: View {

@@ -1,6 +1,7 @@
 import AppKit
 import KeySentryCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct VaultGateView: View {
     @Bindable var appState: AppState
@@ -17,6 +18,17 @@ struct VaultGateView: View {
         // Same full-bleed layout as the workspace: the cabinet panel runs under the hidden title bar.
         .ignoresSafeArea(edges: .top)
         .onAppear { passwordFocused = true }
+        .onChange(of: appState.pendingBackupFile, initial: true) { _, url in
+            // Once a vault exists the file is merged after unlock (see `openBackupFile`), not restored here.
+            guard let url, !appState.isInitialized else { return }
+            appState.pendingBackupFile = nil
+            restoreFile = BackupFile(url: url)
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard !appState.isBusy, let url = urls.first(where: \.isKeySentryBackup) else { return false }
+            appState.openBackupFile(url)
+            return true
+        }
         .sheet(item: $restoreFile) { file in
             BackupPasswordSheet(file: file.url, restoring: true) { password, master in
                 try await appState.restoreVault(from: file.url, exportPassword: password, newMasterPassword: master)
@@ -111,6 +123,22 @@ struct VaultGateView: View {
                         }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                         .disabled(!canSubmit)
+
+                        if appState.canOfferTouchIDUnlock {
+                            Button {
+                                Task { await appState.unlockVaultWithTouchID(reason: "解锁 KeySentry 保险库") }
+                            } label: {
+                                Label("使用 Touch ID 解锁", systemImage: "touchid")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(WorkspaceButtonStyle())
+                            .disabled(appState.isBusy)
+                        } else if appState.isInitialized && appState.isTouchIDUnlockEnabled && !appState.masterPasswordVerifiedThisLaunch {
+                            Text("KeySentry 启动后首次解锁需输入主密码，之后可使用 Touch ID。")
+                                .font(.ksDetail)
+                                .foregroundStyle(Color.ksMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .frame(width: 340)
                     .onSubmit(submit)
@@ -162,6 +190,7 @@ struct VaultGateView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.title = "选择 .keysentry 加密备份"
+        panel.allowedContentTypes = [.keySentryBackup]
         if panel.runModal() == .OK, let url = panel.url {
             restoreFile = BackupFile(url: url)
         }

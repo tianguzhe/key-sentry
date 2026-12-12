@@ -232,11 +232,19 @@ public enum VaultCrypto {
         expectedPurpose: String? = nil
     ) throws -> (payload: VaultPayload, key: SymmetricKey) {
         let key = try deriveKey(password: password, salt: envelope.salt, params: envelope.kdf)
-        let plaintext = try openDataWithKey(envelope: envelope, symmetricKey: key, expectedPurpose: expectedPurpose)
+        return try (openWithKey(envelope: envelope, symmetricKey: key, expectedPurpose: expectedPurpose), key)
+    }
+
+    static func openWithKey(
+        envelope: VaultEnvelope,
+        symmetricKey: SymmetricKey,
+        expectedPurpose: String? = nil
+    ) throws -> VaultPayload {
+        let plaintext = try openDataWithKey(envelope: envelope, symmetricKey: symmetricKey, expectedPurpose: expectedPurpose)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         do {
-            return try (decoder.decode(VaultPayload.self, from: plaintext), key)
+            return try decoder.decode(VaultPayload.self, from: plaintext)
         } catch {
             throw VaultError.invalidPasswordOrCorrupted
         }
@@ -248,7 +256,7 @@ public enum VaultCrypto {
         expectedPurpose: String? = nil
     ) throws -> (data: Data, key: SymmetricKey) {
         let key = try deriveKey(password: password, salt: envelope.salt, params: envelope.kdf)
-        return (try openDataWithKey(envelope: envelope, symmetricKey: key, expectedPurpose: expectedPurpose), key)
+        return try (openDataWithKey(envelope: envelope, symmetricKey: key, expectedPurpose: expectedPurpose), key)
     }
 
     static func openDataWithKey(
@@ -403,6 +411,7 @@ public actor VaultStore {
     public let kdfParameters: Argon2Parameters
 
     private let auditJournalURL: URL
+    private let biometricWrapURL: URL
     private var writerLease: ExclusiveFileLease?
     private var vaultID: UUID?
     private var salt: Data?
@@ -414,7 +423,72 @@ public actor VaultStore {
         let resolvedVaultURL = vaultURL.resolvingSymlinksInPath().standardizedFileURL
         self.vaultURL = resolvedVaultURL
         self.kdfParameters = kdfParameters
-        self.auditJournalURL = resolvedVaultURL.appendingPathExtension("audit-journal")
+        auditJournalURL = resolvedVaultURL.appendingPathExtension("audit-journal")
+        biometricWrapURL = resolvedVaultURL.appendingPathExtension("touchid")
+    }
+
+    // MARK: Touch ID unlock
+
+    public var isBiometricUnlockEnabled: Bool {
+        FileManager.default.fileExists(atPath: biometricWrapURL.path)
+    }
+
+    /// Wraps the vault key to a new Secure Enclave key. Requires an unlocked session *and* the master password,
+    /// so a passer-by at an unlocked Mac cannot switch the vault to Touch ID on their own.
+    public func enableBiometricUnlock(masterPassword: String, sealer: BiometricKeySealer = .secureEnclave) throws {
+        guard isUnlocked else { throw VaultError.locked }
+        let envelope = try readEnvelope(from: vaultURL)
+        let (_, key) = try VaultCrypto.openReturningKey(envelope: envelope, password: masterPassword, expectedPurpose: "vault")
+        let wrap = try BiometricKeyWrap.seal(key, vaultID: envelope.vaultID, salt: envelope.salt, sealer: sealer)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try AtomicFileWriter.write(encoder.encode(wrap), to: biometricWrapURL, permissions: 0o600)
+    }
+
+    public func disableBiometricUnlock() throws {
+        guard isBiometricUnlockEnabled else { return }
+        try OpenSSHKeyCodec.secureDeleteFile(at: biometricWrapURL)
+    }
+
+    /// Reads the wrap for the current vault. A wrap made for an earlier master password (different salt) or another
+    /// vault is deleted here, before Touch ID is ever shown, and reported as `.invalidated`.
+    public func biometricUnlockWrap() throws -> BiometricKeyWrap {
+        guard isBiometricUnlockEnabled else { throw BiometricUnlockError.notEnabled }
+        let wrap: BiometricKeyWrap
+        do {
+            wrap = try JSONDecoder().decode(BiometricKeyWrap.self, from: Data(contentsOf: biometricWrapURL))
+        } catch {
+            try disableBiometricUnlock()
+            throw BiometricUnlockError.invalidated
+        }
+        let envelope = try readEnvelope(from: vaultURL)
+        guard wrap.vaultID == envelope.vaultID, wrap.salt == envelope.salt else {
+            try disableBiometricUnlock()
+            throw BiometricUnlockError.invalidated
+        }
+        return wrap
+    }
+
+    /// Unlocks with a key recovered through Touch ID. The key is the same Argon2id output the master password
+    /// yields, so the session is indistinguishable from a password unlock.
+    public func unlock(biometricKey key: SymmetricKey) throws -> VaultPayload {
+        let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
+        let envelope = try readEnvelope(from: vaultURL)
+        let opened: VaultPayload
+        do {
+            opened = try VaultCrypto.openWithKey(envelope: envelope, symmetricKey: key, expectedPurpose: "vault")
+        } catch VaultError.invalidPasswordOrCorrupted {
+            // Salt matched but the key does not open the vault: the wrap is not trustworthy, so drop it.
+            try disableBiometricUnlock()
+            throw BiometricUnlockError.invalidated
+        }
+        vaultID = envelope.vaultID
+        salt = envelope.salt
+        activeKDF = envelope.kdf
+        activeKey = key
+        writerLease = lease
+        payload = opened
+        return opened
     }
 
     public var isInitialized: Bool {
@@ -428,7 +502,7 @@ public actor VaultStore {
     /// Persists pending audit entries in a separate envelope so a failed Vault write does not lose them on restart.
     public func writeAuditJournal(_ entries: [SigningAuditEntry]) throws {
         guard let activeKey, let salt, let vaultID, let activeKDF else { throw VaultError.locked }
-        guard entries.count <= 1_000 else {
+        guard entries.count <= 1000 else {
             throw VaultError.ioFailed("待保存的签名审计记录过多")
         }
         guard !entries.isEmpty else {
@@ -440,7 +514,7 @@ public actor VaultStore {
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         let envelope = try VaultCrypto.sealDataWithKey(
-            try encoder.encode(payload),
+            encoder.encode(payload),
             symmetricKey: activeKey,
             salt: salt,
             vaultID: vaultID,
@@ -465,7 +539,7 @@ public actor VaultStore {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let journal = try decoder.decode(AuditJournalPayload.self, from: data)
-        guard journal.version == 1, journal.vaultID == vaultID, journal.entries.count <= 1_000 else {
+        guard journal.version == 1, journal.vaultID == vaultID, journal.entries.count <= 1000 else {
             throw VaultError.invalidEnvelope("审计 journal 版本或大小无效")
         }
         return journal.entries
@@ -480,6 +554,7 @@ public actor VaultStore {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         guard !isInitialized else { throw VaultError.alreadyExists }
         try clearAuditJournal()
+        try disableBiometricUnlock()
         let id = UUID()
         let salt = try VaultCrypto.randomBytes(16)
         let key = try VaultCrypto.deriveKey(password: masterPassword, salt: salt, params: kdfParameters)
@@ -569,6 +644,8 @@ public actor VaultStore {
             kdf: kdfParameters
         )
         try writeEnvelope(envelope)
+        // The wrap holds the old key; the new salt already makes it unusable, deleting it just says so plainly.
+        try? disableBiometricUnlock()
         vaultID = newID
         salt = newSalt
         activeKDF = kdfParameters
@@ -649,6 +726,7 @@ public actor VaultStore {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         guard !isInitialized else { throw VaultError.alreadyExists }
         try clearAuditJournal()
+        try disableBiometricUnlock()
         let (source, sourceVaultID, sourceExportedAt) = try openBackup(at: sourceURL, password: exportPassword)
         var restored = source
         restored.keys = []

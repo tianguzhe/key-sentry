@@ -720,6 +720,7 @@ struct AddRotationTargetSheet: View {
                     appState.performWorkspaceTask { await appState.addRotationTarget(planID: plan.id, target: target) }
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
                 .disabled(label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && testHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -771,6 +772,7 @@ struct LinkRotationPairSheet: View {
                     appState.performWorkspaceTask { await appState.startRotationPlan(oldKeyID: oldID, newKeyID: newID) }
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
                 .disabled(oldKeyID == nil || newKeyID == nil || oldKeyID == newKeyID)
             }
         }

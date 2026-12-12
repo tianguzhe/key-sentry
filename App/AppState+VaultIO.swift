@@ -6,11 +6,23 @@ import KeySentryCore
 import Observation
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 
 @MainActor
 public extension AppState {
     // MARK: - Dual-Mode High-Strength Export & Import
+
+    func openBackupFile(_ url: URL) {
+        pendingBackupFile = url
+        if isUnlocked {
+            selectedSection = .backup
+        } else if isInitialized {
+            // Merging needs the current vault, so the file waits for the unlock instead of being dropped.
+            gateError = nil
+            gateStatus = "解锁后将合并备份「\(url.lastPathComponent)」"
+        }
+    }
 
     internal func exportSigningAudit(_ entries: [SigningAuditEntry], as format: SigningAuditExport, to url: URL) throws {
         guard isUnlocked else { throw VaultError.locked }
@@ -18,6 +30,7 @@ public extension AppState {
         let data = try format.encode(entries)
         try store.validateExportDestination(url)
         try AtomicFileWriter.write(data, to: url, permissions: 0o600)
+        showStatus("已导出 \(entries.count) 条签名记录：\(url.lastPathComponent)", revealing: url)
     }
 
     func exportEncryptedVault(to url: URL, password: String) async {
@@ -41,7 +54,7 @@ public extension AppState {
             let exportedAt = Date()
             do {
                 try await updateVault { $0.recordBackup(at: exportedAt) }
-                statusBanner = "已导出高强度全库加密迁移包：\(url.lastPathComponent)"
+                showStatus("已导出高强度全库加密迁移包：\(url.lastPathComponent)", revealing: url)
             } catch {
                 errorBanner = "备份已导出到 \(url.lastPathComponent)，但未能记录备份时间：\(error.localizedDescription)"
             }
@@ -89,10 +102,19 @@ public extension AppState {
                 }
                 try store.validateExportDestination(url)
                 try AtomicFileWriter.write(encrypted, to: url, permissions: 0o600)
-                statusBanner = "已导出高强度 OpenSSH 私钥（bcrypt 100 轮 + AES-256-GCM）：\(url.lastPathComponent)"
+                showStatus("已导出高强度 OpenSSH 私钥（bcrypt 100 轮 + AES-256-GCM）：\(url.lastPathComponent)", revealing: url)
             } catch {
                 errorBanner = error.localizedDescription
             }
         }
     }
+}
+
+extension UTType {
+    /// Declared in Info.plist (`UTExportedTypeDeclarations`), so Finder and file panels know `.keysentry`.
+    static let keySentryBackup = UTType(exportedAs: "app.keysentry.backup")
+}
+
+extension URL {
+    var isKeySentryBackup: Bool { isFileURL && pathExtension.caseInsensitiveCompare("keysentry") == .orderedSame }
 }

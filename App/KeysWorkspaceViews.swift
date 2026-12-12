@@ -63,6 +63,30 @@ struct KeysWorkspaceView: View {
                 }
             }
 
+            let unbacked = appState.unbackedKeysToRemind
+            if !unbacked.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "externaldrive.badge.exclamationmark")
+                        .foregroundStyle(Color.ksWarning)
+                        .accessibilityHidden(true)
+                    // Private keys live only in the vault: without a backup, a lost Mac or master password loses them.
+                    Text("\(unbacked.count) 把密钥还没有备份。更换 Mac 或忘记主密码时，它们将无法找回。")
+                        .foregroundStyle(Color.ksInk)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("稍后") { appState.snoozedBackupReminderKeyIDs.formUnion(unbacked.map(\.id)) }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                        .help("新增未备份的密钥或重新打开 KeySentry 后会再次提醒")
+                    Button("去备份") { appState.selectedSection = .backup }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                }
+                .font(.ksBody)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.ksWarning.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, WorkspaceMetrics.pageInset)
+                .padding(.bottom, 12)
+            }
+
             if appState.payload.keys.isEmpty {
                 WorkspaceEmptyState(title: "钥匙柜还是空的",
                                     detail: "可以生成新的 SSH 密钥，也可以把本机 ~/.ssh 里的私钥迁进来。",
@@ -748,6 +772,9 @@ struct EditKeyMetadataSheet: View {
                     }
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                // Plain Return belongs to the notes editor (new line), so saving takes Command-Return.
+                .keyboardShortcut(.return, modifiers: .command)
+                .help("保存（⌘↩）")
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -821,6 +848,7 @@ struct GenerateKeySheet: View {
                     }
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)
@@ -912,6 +940,7 @@ struct ImportKeySheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("导入", action: submit)
                     .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    .keyboardShortcut(.defaultAction)
                     .disabled(source == nil)
             }
         }
@@ -1021,6 +1050,9 @@ struct AttachCertificateSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("校验证书公钥并关联", action: submit)
                     .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    // Plain Return belongs to the certificate text editor.
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .help("校验并关联（⌘↩）")
                     .disabled(certText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || working)
             }
         }
@@ -1174,6 +1206,9 @@ struct DeployKeySheet: View {
                     }
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: serverRejectedKey ? .secondary : .primary))
+                // Return follows the primary styling: when the server rejected the key, pushing is no longer the
+                // suggested action and must be clicked deliberately.
+                .keyboardShortcut(serverRejectedKey ? nil : .defaultAction)
                 .disabled(target == nil)
             }
         }
@@ -1232,6 +1267,7 @@ struct HighStrengthOpenSSHExportSheet: View {
                     }
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
                 .disabled(passphrase.count < 8 || passphrase != confirm)
             }
         }

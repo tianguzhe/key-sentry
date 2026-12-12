@@ -209,6 +209,7 @@ struct MigrationWizardView: View {
                         migrate(keys: preview.keys, importHosts: true, onlyAliases: Set(preview.entries.map { $0.alias.lowercased() }))
                     }
                     .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    .keyboardShortcut(.defaultAction)
                     .disabled(preview.entries.isEmpty && preview.keys.isEmpty)
                 }
             }.padding(24).frame(width: 470)
@@ -643,6 +644,17 @@ struct BackupAndExportView: View {
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .padding(.bottom, WorkspaceMetrics.pageBottomInset)
         }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard !appState.isBusy, importFile == nil, let url = urls.first(where: \.isKeySentryBackup) else { return false }
+            appState.openBackupFile(url)
+            return true
+        }
+        .onChange(of: appState.pendingBackupFile, initial: true) { _, url in
+            guard let url, importFile == nil else { return }
+            appState.pendingBackupFile = nil
+            task = .backup
+            importFile = BackupFile(url: url)
+        }
         .sheet(item: $importFile) { file in
             BackupPasswordSheet(file: file.url, restoring: false) { password, _ in
                 try await appState.importEncryptedVault(from: file.url, password: password)
@@ -697,6 +709,9 @@ struct BackupAndExportView: View {
                 Button("选择备份文件…", systemImage: "folder", action: chooseBackup)
                     .buttonStyle(WorkspaceButtonStyle())
                     .disabled(appState.isBusy)
+                Text("也可以把 .keysentry 文件拖到此页，或在 Finder 中双击打开。")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
             }
         }
     }
@@ -746,6 +761,7 @@ struct BackupAndExportView: View {
 
     private func exportBackup() {
         let panel = NSSavePanel()
+        panel.allowedContentTypes = [.keySentryBackup]
         panel.nameFieldStringValue = "KeySentry-Backup-\(Date().formatted(.iso8601.year().month().day())).keysentry"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try appState.store.validateExportDestination(url) }
@@ -761,6 +777,7 @@ struct BackupAndExportView: View {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.keySentryBackup]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         importFile = BackupFile(url: url)
     }

@@ -213,6 +213,33 @@ public final class AppState {
     public var gateError: String?
     public var gateStatus: String?
     var workspaceStatus: String?
+    /// File the current status banner reports on (an export), offered as "在 Finder 中显示". Any new status
+    /// message clears it so the button never points at an older file.
+    var statusBannerFileURL: URL?
+    /// A `.keysentry` file opened from Finder or dropped on the window, waiting for the view that handles it:
+    /// the restore sheet before a vault exists, otherwise the merge sheet on the backup page once unlocked.
+    var pendingBackupFile: URL?
+    /// Unbacked keys the user chose "稍后" for. Memory-only: the reminder returns after a relaunch, or as soon
+    /// as another key is missing from the backup.
+    var snoozedBackupReminderKeyIDs: Set<UUID> = []
+
+    /// Mirrors the Touch ID wrap file next to the vault.
+    public var isTouchIDUnlockEnabled = false
+    /// Memory-only on purpose: the first unlock after every launch (including login) must use the master
+    /// password, so it is typed regularly and not forgotten behind Touch ID. Forgetting it loses every key.
+    var masterPasswordVerifiedThisLaunch = false
+
+    /// Touch ID is offered only when enabled, already preceded by a password unlock this launch, and usable now.
+    public var canOfferTouchIDUnlock: Bool {
+        isInitialized && isTouchIDUnlockEnabled && masterPasswordVerifiedThisLaunch && BiometricAvailability.current == .available
+    }
+
+    /// Keys that exist only in this vault, when the user has not snoozed the reminder for exactly these keys.
+    var unbackedKeysToRemind: [ManagedSSHKey] {
+        let missing = payload.keysMissingFromBackup
+        return Set(missing.map(\.id)).isSubset(of: snoozedBackupReminderKeyIDs) ? [] : missing
+    }
+
     var workspaceError: String?
     @TaskLocal static var actionSession: UInt64?
     var acceptsWorkspaceResult: Bool {
@@ -226,7 +253,16 @@ public final class AppState {
 
     public var statusBanner: String? {
         get { workspaceStatus }
-        set { if acceptsWorkspaceResult { workspaceStatus = newValue } }
+        set {
+            guard acceptsWorkspaceResult else { return }
+            workspaceStatus = newValue
+            statusBannerFileURL = nil
+        }
+    }
+
+    func showStatus(_ message: String, revealing file: URL) {
+        statusBanner = message
+        if acceptsWorkspaceResult { statusBannerFileURL = file }
     }
 
     public var errorBanner: String? {
@@ -326,6 +362,7 @@ public final class AppState {
 
     public func bootstrap() async {
         isInitialized = await store.isInitialized
+        isTouchIDUnlockEnabled = await store.isBiometricUnlockEnabled
         refreshManagedSSHConfigStatus()
         await agentServer.coordinator.setHandlers(
             approval: { [weak self] req in
@@ -411,6 +448,8 @@ public final class AppState {
                 payload = created
                 isInitialized = true
                 isUnlocked = true
+                masterPasswordVerifiedThisLaunch = true
+                isTouchIDUnlockEnabled = false
                 noteVaultActivity()
                 await syncAgentState()
                 await refreshScan()
@@ -423,14 +462,21 @@ public final class AppState {
     }
 
     public func unlockVault(masterPassword: String) async {
+        await unlockVault(usingMasterPassword: true) { [store] in try await store.unlock(masterPassword: masterPassword) }
+    }
+
+    /// Shared by the master-password and Touch ID paths so both finish the session identically (audit recovery,
+    /// agent sync that answers waiting ssh clients, scan).
+    func unlockVault(usingMasterPassword: Bool, open: () async throws -> VaultPayload) async {
         guard !isLocking else { return }
         let started = vaultSessionGeneration
         gateError = nil
         gateStatus = nil
         await withBusy {
             do {
-                let opened = try await store.unlock(masterPassword: masterPassword)
+                let opened = try await open()
                 guard started == vaultSessionGeneration, !isLocking else { return }
+                if usingMasterPassword { masterPasswordVerifiedThisLaunch = true }
                 vaultSessionGeneration &+= 1
                 let openedSession = vaultSessionGeneration
                 payload = opened
@@ -498,6 +544,8 @@ public final class AppState {
             payload = restored
             isInitialized = true
             isUnlocked = true
+            masterPasswordVerifiedThisLaunch = true
+            isTouchIDUnlockEnabled = false
             noteVaultActivity()
             await repairLegacyRotationAccounts()
             await syncAgentState()
@@ -519,7 +567,11 @@ public final class AppState {
             }
             do {
                 try await store.changeMasterPassword(currentPassword: currentPassword, newPassword: newPassword)
-                statusBanner = "保险库主密码已更新并重新加密"
+                let hadTouchID = isTouchIDUnlockEnabled
+                isTouchIDUnlockEnabled = await store.isBiometricUnlockEnabled
+                statusBanner = hadTouchID && !isTouchIDUnlockEnabled
+                    ? "保险库主密码已更新并重新加密。Touch ID 解锁已随旧密码失效，可在 SSH Agent 设置中重新开启。"
+                    : "保险库主密码已更新并重新加密"
                 return true
             } catch {
                 errorBanner = error.localizedDescription
@@ -544,6 +596,7 @@ public final class AppState {
         auditFlushTask = nil
         await store.lock()
         workspaceStatus = nil
+        statusBannerFileURL = nil
         workspaceError = nil
         gateError = nil
         gateStatus = [reason, auditSaved ? nil : "部分签名审计记录将在下次解锁后重试保存"].compactMap { $0 }.joined(separator: "；")

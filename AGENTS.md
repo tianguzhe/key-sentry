@@ -34,6 +34,7 @@ bash Scripts/build.sh
 
 - **KeySentryCore**
   - `CryptoVault.swift`：`VaultStore`（actor）负责保险库创建/解锁/锁定/`update`；`VaultCrypto` 实现 Argon2id + AES-256-GCM 信封（`VaultEnvelope`），同一套信封也用于全库迁移包 `.keysentry`（以 `purpose` 区分）。`KeySentryPaths` 集中定义所有磁盘路径。
+  - `BiometricUnlock.swift`：Touch ID 解锁。保险库密钥经 ECDH + AES-GCM 封装到安全隔区密钥（`.biometryCurrentSet`），存于 `vault.ks.touchid`；按 vaultID + salt 绑定，改主密码/恢复/新建时删除。App 每次启动后首次解锁必须用主密码（`masterPasswordVerifiedThisLaunch`）。
   - `Models.swift`：持久化模型，根对象 `VaultPayload`（keys / hosts / 签名审计 / 轮换计划等），全部 `Codable`，修改字段需考虑旧 vault 的解码兼容。
   - `OpenSSHKeyCodec.swift` + `PrivateKeyFormats.swift`：进程内完成密钥生成、多格式导入（OpenSSH / PKCS#1 / SEC1 / PKCS#8，含加密格式）与 bcrypt 加密导出。**设计约束：不调用 `ssh-keygen`、不写任何明文临时文件**；`chacha20-poly1305@openssh.com` 加密私钥刻意不支持。
   - `SSHWire.swift`：SSH 线协议读写与指纹；`ProcessRunner`：带超时、并发抽取管道的外部命令执行（用于 `ssh` 等只读工具）。

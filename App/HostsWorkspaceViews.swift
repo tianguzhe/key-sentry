@@ -18,6 +18,8 @@ struct HostsWorkspaceView: View {
     @State private var showAddRoute = false
     @State private var addRoutePrefillHost = "github.com"
     @State private var searchText = ""
+    @State private var editingHost: ManagedHost?
+    @State private var hostPendingDeletion: ManagedHost?
 
     private var filteredHosts: [ManagedHost] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,6 +116,21 @@ struct HostsWorkspaceView: View {
         .sheet(item: $editingRoute) { route in
             EditGitRouteSheet(appState: appState, existing: route)
         }
+        .sheet(item: $editingHost) { host in
+            EditHostSheet(appState: appState, existing: host)
+        }
+        .confirmationDialog("确认删除主机「\(hostPendingDeletion?.alias ?? "")」？",
+                            isPresented: Binding(isPresent: $hostPendingDeletion))
+        {
+            Button("确认删除", role: .destructive) {
+                if let host = hostPendingDeletion {
+                    hostPendingDeletion = nil
+                    appState.performWorkspaceTask { await appState.deleteHost(host.id) }
+                }
+            }
+        } message: {
+            Text(HostDetailInspector.deletionMessage)
+        }
     }
 
     private var pageTitle: String {
@@ -141,11 +158,15 @@ struct HostsWorkspaceView: View {
             if filteredHosts.isEmpty {
                 WorkspaceEmptyState(title: "没有匹配的主机", detail: "试试别名、地址、用户名或端口。", icon: "magnifyingglass") {}
             } else {
-                OrderedHostList(hosts: filteredHosts, selection: $appState.selectedHostID) { id, anchor, after, visibleIDs in
+                OrderedHostList(hosts: filteredHosts, selection: $appState.selectedHostID, move: { id, anchor, after, visibleIDs in
                     appState.performWorkspaceTask {
                         await appState.moveHost(id, relativeTo: anchor, after: after, visibleIDs: visibleIDs)
                     }
-                }
+                }, actions: HostRowActions(
+                    test: { host in appState.performWorkspaceTask { await appState.verifyHost(host) } },
+                    edit: { editingHost = $0 },
+                    delete: { hostPendingDeletion = $0 }
+                ))
                 .padding(8)
             }
         }
@@ -159,6 +180,8 @@ struct HostDetailInspector: View {
     @State private var showEdit = false
     @State private var deployKey: ManagedSSHKey?
     @State private var confirmDeleteHost = false
+
+    static let deletionMessage = "将从 KeySentry 受管主机列表及 ~/.ssh/config.d/keysentry.conf 中移除该配置（不会删除保险库内的密钥）。"
 
     /// Git hosting services (GitHub, Codeup, …) only allow `git` over SSH: no shell, no `sshd -T`.
     private var isGit: Bool { GitHostCatalog.isGitService(host: host.hostName, user: host.user) }
@@ -316,7 +339,7 @@ struct HostDetailInspector: View {
                 appState.performWorkspaceTask { await appState.deleteHost(host.id) }
             }
         } message: {
-            Text("将从 KeySentry 受管主机列表及 ~/.ssh/config.d/keysentry.conf 中移除该配置（不会删除保险库内的密钥）。")
+            Text(Self.deletionMessage)
         }
     }
 }
@@ -460,6 +483,7 @@ struct EditHostSheet: View {
                     }
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
                 .disabled(alias.isEmpty || hostName.isEmpty || port.isEmpty || aliasError != nil)
             }
         }

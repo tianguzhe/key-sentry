@@ -11,6 +11,18 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
     private var preparingToQuit = false
     var onReopenMainWindow: (@MainActor () -> Void)?
     var onUserActivity: (@MainActor () -> Void)?
+    /// Receives a `.keysentry` file opened from Finder. Files opened at launch arrive before the SwiftUI scene
+    /// wires this up, so the last one is held until then.
+    var onOpenBackupFile: (@MainActor (URL) -> Void)? {
+        didSet {
+            if let onOpenBackupFile, let url = bufferedBackupFile {
+                bufferedBackupFile = nil
+                onOpenBackupFile(url)
+            }
+        }
+    }
+
+    private var bufferedBackupFile: URL?
     /// Only true when the user clicks "退出 KeySentry" in the Menu Bar (or macOS is shutting down/logging out).
     var allowExplicitQuit: Bool = false
     private var powerOffObserver: NSObjectProtocol?
@@ -43,6 +55,13 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
                 self?.syncDockVisibility()
             }
         }
+    }
+
+    func application(_: NSApplication, open urls: [URL]) {
+        // One backup at a time: each needs its own password sheet.
+        guard let url = urls.last(where: \.isKeySentryBackup) else { return }
+        showInDockAndOpenMainWindow()
+        if let onOpenBackupFile { onOpenBackupFile(url) } else { bufferedBackupFile = url }
     }
 
     func applicationWillTerminate(_: Notification) {
@@ -224,6 +243,7 @@ struct KeySentryApp: App {
             NSApp.activate(ignoringOtherApps: true)
         }
         appDelegate.onUserActivity = { [appState] in appState.noteVaultActivity() }
+        appDelegate.onOpenBackupFile = { [appState] url in appState.openBackupFile(url) }
     }
 
     private var menuBarState: KeySentryMenuBarIcon.State {
@@ -637,6 +657,23 @@ struct MenuBarContentView: View {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     certificateReminders(at: context.date)
                 }
+            }
+
+            if appState.isUnlocked, case let unbacked = appState.unbackedKeysToRemind, !unbacked.isEmpty {
+                Divider()
+                Button {
+                    appState.selectedSection = .backup
+                    dismissMenuBarPopover()
+                    onOpenMainWindow()
+                } label: {
+                    Label("\(unbacked.count) 把密钥尚未备份", systemImage: "externaldrive.badge.exclamationmark")
+                        .font(.ksLabel)
+                        .foregroundStyle(Color.ksWarning)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(WorkspaceSelectionStyle(selected: false))
+                .help("打开「备份与导出」")
             }
 
             if appState.isUnlocked && !appState.payload.keys.isEmpty {

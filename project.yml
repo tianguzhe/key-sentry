@@ -24,6 +24,21 @@ targets:
     platform: macOS
     sources:
       - path: App
+    info:
+      path: Config/Info.plist
+      properties:
+        # Lets Finder open .keysentry backups in KeySentry (merge when unlocked, restore before a vault exists).
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: app.keysentry.backup
+            UTTypeDescription: KeySentry 加密备份
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [keysentry]
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: KeySentry 加密备份
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes: [app.keysentry.backup]
     dependencies:
       - package: KeySentryKit
         product: KeySentryCore

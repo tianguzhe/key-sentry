@@ -1,3 +1,4 @@
+import AppKit
 import KeySentryCore
 import SwiftUI
 
@@ -6,6 +7,7 @@ struct MainWorkspaceView: View {
     @State private var confirmGlobalAgent = false
     @State private var showAgentSettings = false
     @State private var showAgentDiagnostics = false
+    @State private var showEnableTouchID = false
     @State private var statusBannerHovered = false
     /// The window's real scheme; the cabinet bar forces `.dark`, so popovers anchored in it restore this one.
     @Environment(\.colorScheme) private var colorScheme
@@ -21,8 +23,14 @@ struct MainWorkspaceView: View {
         }
         // The cabinet bar replaces the hidden title bar, so the layout starts at the window's top edge.
         .ignoresSafeArea(edges: .top)
+        .onChange(of: appState.pendingBackupFile, initial: true) { _, url in
+            if url != nil { appState.selectedSection = .backup }
+        }
         .sheet(isPresented: $showAgentDiagnostics) {
             AgentDiagnosticsView(appState: appState)
+        }
+        .sheet(isPresented: $showEnableTouchID) {
+            EnableTouchIDSheet(appState: appState)
         }
         .alert("启用全局接管？", isPresented: $confirmGlobalAgent) {
             Button("取消", role: .cancel) {}
@@ -78,7 +86,7 @@ struct MainWorkspaceView: View {
                     .padding(.horizontal, WorkspaceMetrics.pageInset)
                     .padding(.top, 12)
             } else if let status = appState.statusBanner {
-                BannerBar(text: status, isError: false) { appState.statusBanner = nil }
+                BannerBar(text: status, isError: false, revealFile: appState.statusBannerFileURL) { appState.statusBanner = nil }
                     .padding(.horizontal, WorkspaceMetrics.pageInset)
                     .padding(.top, 12)
                     .onHover { statusBannerHovered = $0 }
@@ -255,6 +263,8 @@ struct MainWorkspaceView: View {
                 }
             }
 
+            touchIDSetting
+
             Toggle(appState.launchAtLoginStatus == .requiresApproval ? "登录时启动（待系统批准）" : "登录时启动",
                    isOn: Binding(
                        get: { appState.launchAtLoginStatus == .enabled || appState.launchAtLoginStatus == .requiresApproval },
@@ -272,6 +282,35 @@ struct MainWorkspaceView: View {
         .padding(24)
         .frame(width: 384)
         .background(Color.ksSurface)
+    }
+
+    @ViewBuilder private var touchIDSetting: some View {
+        let availability = BiometricAvailability.current
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("使用 Touch ID 解锁", isOn: Binding(
+                get: { appState.isTouchIDUnlockEnabled },
+                set: { enabled in
+                    if enabled {
+                        // Enabling needs the master password, which a popover cannot hold reliably.
+                        showAgentSettings = false
+                        showEnableTouchID = true
+                    } else {
+                        Task { await appState.disableTouchIDUnlock() }
+                    }
+                }
+            ))
+            // Turning it off must stay possible even when the sensor is unavailable.
+            .disabled(!appState.isTouchIDUnlockEnabled && availability != .available)
+            if case let .unavailable(reason) = availability, !appState.isTouchIDUnlockEnabled {
+                Text(reason)
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+            } else {
+                Text("每次启动 KeySentry 后，首次解锁仍需输入主密码。")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+            }
+        }
     }
 
     private var globalAgentWarning: String {
@@ -325,6 +364,7 @@ private struct StatusBannerTimer: Equatable {
 struct BannerBar: View {
     let text: String
     let isError: Bool
+    var revealFile: URL? = nil
     let dismiss: () -> Void
 
     var body: some View {
@@ -338,6 +378,10 @@ struct BannerBar: View {
                 .lineSpacing(3)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if let revealFile {
+                Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([revealFile]) }
+                    .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+            }
             Button(action: dismiss) {
                 Image(systemName: "xmark")
                     .frame(width: 26, height: 26)
@@ -489,5 +533,68 @@ private struct SigningActivityRow: View {
         }
         .help(detail.processChain.joined(separator: " ← "))
         .accessibilityElement(children: .combine)
+    }
+}
+
+struct EnableTouchIDSheet: View {
+    @Bindable var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var passwordFocused: Bool
+    @State private var password = ""
+    @State private var errorText: String?
+    @State private var working = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            WorkspaceSheetHeader(title: "开启 Touch ID 解锁", icon: "touchid",
+                                 detail: "保险库密钥将由这台 Mac 的安全隔区保护，只有已录入的指纹能取出。")
+            WorkspaceFieldGroup(title: "主密码") {
+                SecureField("输入主密码以确认", text: $password)
+                    .workspaceTextInput()
+                    .focused($passwordFocused)
+                    .accessibilityLabel("主密码")
+            }
+            Text("每次启动 KeySentry 后，首次解锁仍需输入主密码。新增或删除指纹、修改主密码后，需要重新开启。")
+                .font(.ksDetail)
+                .foregroundStyle(Color.ksMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            if let errorText {
+                WorkspaceErrorLabel(message: errorText)
+            }
+            WorkspaceSheetFooter {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                Button(action: submit) {
+                    HStack(spacing: 6) {
+                        if working { ProgressView().controlSize(.small) }
+                        Text("开启")
+                    }
+                }
+                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
+                .disabled(password.isEmpty || working)
+            }
+        }
+        .disabled(working)
+        .interactiveDismissDisabled(working)
+        .padding(24)
+        .frame(width: 430)
+        .background(Color.ksSurface)
+        .onAppear { passwordFocused = true }
+    }
+
+    private func submit() {
+        guard !password.isEmpty, !working else { return }
+        let input = password
+        password = ""
+        working = true
+        errorText = nil
+        Task {
+            errorText = await appState.enableTouchIDUnlock(masterPassword: input)
+            working = false
+            if errorText == nil { dismiss() } else { passwordFocused = true }
+        }
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import KeySentryAgent
 import KeySentryAudit
@@ -54,5 +55,62 @@ extension AppState {
         if prompt == nil { unlockPromptHasInput = false }
         unlockPrompt = prompt
         onUnlockPromptChanged?(prompt)
+    }
+}
+
+// MARK: - Touch ID Unlock
+
+@MainActor
+extension AppState {
+    /// Shows the Touch ID sheet and unlocks with the recovered vault key. Cancelling is silent so the user can fall
+    /// back to the password field; any other failure is reported where the password error would be.
+    func unlockVaultWithTouchID(reason: String) async {
+        guard canOfferTouchIDUnlock, !isUnlocked, !isBusy else { return }
+        gateError = nil
+        let key: SymmetricKey
+        do {
+            let wrap = try await store.biometricUnlockWrap()
+            key = try await wrap.unwrap(reason: reason)
+        } catch BiometricUnlockError.cancelled {
+            return
+        } catch {
+            if case BiometricUnlockError.invalidated = error {
+                // A fingerprint change voids the enclave key for good; keeping the wrap would fail every time.
+                do { try await store.disableBiometricUnlock() } catch { gateError = error.localizedDescription }
+            }
+            isTouchIDUnlockEnabled = await store.isBiometricUnlockEnabled
+            if gateError == nil { gateError = error.localizedDescription }
+            return
+        }
+        // The password may have been typed while the Touch ID sheet was up.
+        guard !isUnlocked else { return }
+        await unlockVault(usingMasterPassword: false) { [store] in try await store.unlock(biometricKey: key) }
+        isTouchIDUnlockEnabled = await store.isBiometricUnlockEnabled
+    }
+
+    /// - Returns: An error message for the enable sheet, or nil on success.
+    func enableTouchIDUnlock(masterPassword: String) async -> String? {
+        guard isUnlocked else { return VaultError.locked.localizedDescription }
+        return await withBusy {
+            do {
+                try await store.enableBiometricUnlock(masterPassword: masterPassword)
+                isTouchIDUnlockEnabled = true
+                masterPasswordVerifiedThisLaunch = true
+                statusBanner = "已开启 Touch ID 解锁。每次启动 KeySentry 后，首次解锁仍需输入主密码。"
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+    }
+
+    func disableTouchIDUnlock() async {
+        do {
+            try await store.disableBiometricUnlock()
+            statusBanner = "已关闭 Touch ID 解锁"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+        isTouchIDUnlockEnabled = await store.isBiometricUnlockEnabled
     }
 }

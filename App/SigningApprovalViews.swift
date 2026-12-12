@@ -363,6 +363,11 @@ struct AgentUnlockPrompt: View {
                 Button("暂不解锁", action: onDecline)
                     .buttonStyle(WorkspaceButtonStyle())
                     .keyboardShortcut(.cancelAction)
+                if appState.canOfferTouchIDUnlock {
+                    Button("Touch ID", systemImage: "touchid", action: unlockWithTouchID)
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .disabled(appState.isBusy)
+                }
                 Button(action: unlock) {
                     // Argon2id takes about a second; without feedback the greyed-out button reads as a hang.
                     HStack(spacing: 6) {
@@ -387,7 +392,17 @@ struct AgentUnlockPrompt: View {
                 .stroke(Color.ksLine.opacity(0.95), lineWidth: 1)
         )
         .clipShape(PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX))
-        .onAppear { passwordFocused = true }
+        .onAppear {
+            passwordFocused = true
+            // A client is waiting: go straight to Touch ID, like the password prompt it replaces. Cancelling the
+            // system sheet leaves this panel with the password field focused.
+            if request != nil, endedRequest == nil { unlockWithTouchID() }
+        }
+    }
+
+    private func unlockWithTouchID() {
+        let reason = request.map { "解锁 KeySentry，供「\($0.source)」使用 SSH 密钥" } ?? "解锁 KeySentry 保险库"
+        Task { await appState.unlockVaultWithTouchID(reason: reason) }
     }
 
     private func unlock() {
