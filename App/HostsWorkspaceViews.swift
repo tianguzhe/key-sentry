@@ -51,6 +51,7 @@ struct HostsWorkspaceView: View {
                         }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                         .disabled(appState.payload.keys.isEmpty)
+                        .help(appState.payload.keys.isEmpty ? "请先生成或导入一把 SSH 密钥" : "添加 Git 路径路由规则")
                     }
                 }
             }
@@ -253,7 +254,9 @@ struct HostDetailInspector: View {
                             HStack {
                                 Text("ssh \(host.alias)").font(.ksMono)
                                 Button("复制") {
-                                    WorkspaceClipboard.copy("ssh \(host.alias)")
+                                    if WorkspaceClipboard.copy("ssh \(host.alias)") {
+                                        appState.statusBanner = "已复制「ssh \(host.alias)」"
+                                    }
                                 }
                                 .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                             }
@@ -280,7 +283,7 @@ struct HostDetailInspector: View {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(report.fromConfigFile ? "来源：sshd_config 文件片段（实际生效值未确认）" : "来源：sshd -T 生效配置")
                                 .font(.ksLabel)
-                            Text(report.checkedAt.formatted()).font(.ksDetail).foregroundStyle(Color.ksMuted)
+                            Text(WorkspaceFormat.dateTime(report.checkedAt)).font(.ksDetail).foregroundStyle(Color.ksMuted)
                             HStack(spacing: 16) {
                                 Text("密码登录：\(report.passwordAuthentication)")
                                 Text("公钥认证：\(report.pubkeyAuthentication)")

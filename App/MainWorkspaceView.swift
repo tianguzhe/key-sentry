@@ -69,17 +69,33 @@ struct MainWorkspaceView: View {
                 .padding(.top, 12)
             }
             if let issue = appState.configSyncError {
-                HStack {
-                    Text(issue).foregroundStyle(Color.ksDanger)
-                    Spacer()
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Color.ksDanger)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("SSH 配置未同步")
+                            .font(.ksLabel)
+                            .foregroundStyle(Color.ksDanger)
+                        Text(issue)
+                            .font(.ksDetail)
+                            .foregroundStyle(Color.ksMuted)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
                     Button("重试同步") {
                         Task {
                             if await appState.retryConfigSync() { appState.statusBanner = "SSH 配置已同步" }
                         }
                     }
+                    .buttonStyle(WorkspaceButtonStyle())
                 }
-                .font(.ksBody)
-                .padding(.horizontal, WorkspaceMetrics.pageInset).padding(.top, 12)
+                .padding(10)
+                .background(Color.ksDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.ksDanger.opacity(0.25)) }
+                .padding(.horizontal, WorkspaceMetrics.pageInset)
+                .padding(.top, 12)
             }
             if let error = appState.errorBanner {
                 BannerBar(text: error, isError: true) { appState.errorBanner = nil }

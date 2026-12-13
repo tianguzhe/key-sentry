@@ -176,6 +176,7 @@ struct KeyBoundServicesSection: View {
                     .foregroundStyle(Color.ksMuted)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("编辑路由「\(route.displayPattern)」")
             .help("编辑路由「\(route.displayPattern)」")
 
             Button {
@@ -186,6 +187,7 @@ struct KeyBoundServicesSection: View {
                     .foregroundStyle(Color.ksMuted)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("删除路由「\(route.displayPattern)」")
             .help("删除路由「\(route.displayPattern)」")
         }
         .padding(.horizontal, 10)
@@ -232,6 +234,7 @@ struct KeyBoundServicesSection: View {
                     .foregroundStyle(Color.ksMuted)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("解除与「\(host.alias)」的绑定")
             .help("解除与「\(host.alias)」的绑定")
         }
         .padding(.horizontal, 10)
@@ -251,7 +254,7 @@ struct KeyBoundServicesSection: View {
                 Text(svc.displayAddress)
                     .font(.ksMono)
                     .foregroundStyle(Color.ksInk)
-                Text("已签名 \(svc.useCount) 次 · 最近 \(svc.lastUsedAt.formatted(.relative(presentation: .named)))")
+                Text("已签名 \(svc.useCount) 次 · 最近 \(WorkspaceFormat.relative(svc.lastUsedAt))")
                     .font(.caption)
                     .foregroundStyle(Color.ksMuted)
             }
@@ -272,6 +275,7 @@ struct KeyBoundServicesSection: View {
                     .foregroundStyle(Color.ksMuted)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("从推荐列表移除「\(svc.displayAddress)」")
             .help("从推荐列表移除「\(svc.displayAddress)」")
         }
         .padding(.horizontal, 10)
@@ -291,6 +295,8 @@ struct KeyRotationProgressCard: View {
     @State private var verifyingTargetID: UUID?
     @State private var showAddTargetSheet = false
     @State private var confirmDeleteOldKey = false
+    @State private var targetPendingRemoval: RotationTarget?
+    @State private var confirmDismissPlan = false
 
     private var oldKey: ManagedSSHKey? {
         appState.payload.keys.first { $0.id == plan.oldKeyID }
@@ -304,9 +310,32 @@ struct KeyRotationProgressCard: View {
         currentKeyID == plan.newKeyID
     }
 
+    private var retirementNotes: [String] {
+        plan.retirementNotes(hosts: appState.payload.hosts, gitRoutes: appState.payload.gitRoutes)
+    }
+
+    private var stageTitle: String {
+        if plan.targets.isEmpty { return "第 1 步 · 补充轮换目标" }
+        if plan.completedCount < plan.totalCount { return "第 2 步 · 切换并验证目标" }
+        if !retirementNotes.isEmpty { return "第 3 步 · 解除旧密钥关联" }
+        return "第 4 步 · 撤销并退役旧密钥"
+    }
+
+    private var stageDescription: String {
+        if plan.targets.isEmpty {
+            return "先把旧密钥实际使用过的主机和 Git 平台加入清单。"
+        }
+        if plan.completedCount < plan.totalCount {
+            return "在每个目标部署新公钥，再用新密钥验证。托管主机可以直接切换绑定。"
+        }
+        if !retirementNotes.isEmpty {
+            return "目标已经处理完，但仍有旧密钥关联或验证状态需要收尾。"
+        }
+        return "所有目标都已验证新密钥。撤销旧公钥后，再删除旧密钥。"
+    }
+
     var body: some View {
-        let notes = plan.retirementNotes(hosts: appState.payload.hosts, gitRoutes: appState.payload.gitRoutes)
-        let ready = notes.isEmpty
+        let ready = retirementNotes.isEmpty
         let tint: Color = ready ? .ksSuccess : .ksAccent
 
         VStack(alignment: .leading, spacing: 12) {
@@ -314,7 +343,7 @@ struct KeyRotationProgressCard: View {
                 Image(systemName: ready ? "checkmark.seal.fill" : "arrow.triangle.2.circlepath.circle.fill")
                     .foregroundStyle(tint)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(ready ? "密钥轮换已完成" : "密钥轮换进度")
+                    Text(ready ? "目标已完成，可退役旧密钥" : "密钥轮换进度")
                         .font(.ksLabel)
                         .foregroundStyle(Color.ksInk)
                     Text("\(oldKey?.name ?? "旧密钥")（\(oldKey?.algorithm.displayName ?? "")） → \(newKey?.name ?? "新密钥")（\(newKey?.algorithm.displayName ?? "")）")
@@ -322,7 +351,7 @@ struct KeyRotationProgressCard: View {
                         .foregroundStyle(Color.ksMuted)
                 }
                 Spacer()
-                WorkspacePill(title: plan.totalCount > 0 ? "\(plan.completedCount) / \(plan.totalCount) 已标记" : "未添加目标", color: tint)
+                WorkspacePill(title: plan.totalCount > 0 ? "\(plan.completedCount) / \(plan.totalCount)" : "未添加目标", color: tint)
                 if let counterpart = isViewingNewKey ? oldKey : newKey {
                     Button(isViewingNewKey ? "查看旧密钥" : "查看新密钥") {
                         appState.selectedKeyID = counterpart.id
@@ -332,8 +361,30 @@ struct KeyRotationProgressCard: View {
                 }
             }
 
-            if !notes.isEmpty, plan.totalCount > 0 {
-                Text(notes.joined(separator: " · ")).font(.ksDetail).foregroundStyle(Color.ksMuted)
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: "list.number")
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(stageTitle)
+                        .font(.ksLabel)
+                        .foregroundStyle(Color.ksInk)
+                    Text(stageDescription)
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.ksSurface.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
+
+            if !retirementNotes.isEmpty, plan.totalCount > 0 {
+                Text(retirementNotes.joined(separator: " · "))
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if plan.totalCount > 0 {
@@ -346,12 +397,14 @@ struct KeyRotationProgressCard: View {
                         }
                 }
                 .frame(height: 6)
-                .accessibilityHidden(true)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("轮换进度")
+                .accessibilityValue("\(plan.completedCount) / \(plan.totalCount) 个目标已完成")
             }
 
             if plan.targets.isEmpty {
-                Text("暂无待替换目标。点击下方「添加目标」，记录这把旧密钥用过的所有服务器或 Git 平台（如 GitHub、VPS）。")
-                    .font(.ksDetail)
+                Label("还没有轮换目标", systemImage: "tray")
+                    .font(.ksDetail.weight(.medium))
                     .foregroundStyle(Color.ksMuted)
             } else {
                 VStack(spacing: 8) {
@@ -365,42 +418,46 @@ struct KeyRotationProgressCard: View {
                 revocationChecklist(oldKey)
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    showAddTargetSheet = true
-                } label: {
-                    Label("添加目标", systemImage: "plus")
-                }
-                .buttonStyle(WorkspaceButtonStyle())
-                .controlSize(.small)
-
-                if let newKey {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
                     Button {
-                        copyPublicKey(newKey, in: appState)
+                        showAddTargetSheet = true
                     } label: {
-                        Label("复制新公钥", systemImage: "document.on.document")
+                        Label("添加目标", systemImage: "plus")
                     }
                     .buttonStyle(WorkspaceButtonStyle())
                     .controlSize(.small)
-                }
 
-                Spacer()
-
-                if ready, let oldKey {
-                    Button("安全删除旧密钥", role: .destructive) {
-                        confirmDeleteOldKey = true
+                    if let newKey {
+                        Button {
+                            copyPublicKey(newKey, in: appState)
+                        } label: {
+                            Label("复制新公钥", systemImage: "document.on.document")
+                        }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .controlSize(.small)
                     }
-                    .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
-                    .controlSize(.small)
-                    .help("删除旧密钥「\(oldKey.name)」并结束本次轮换")
+                    Spacer(minLength: 0)
                 }
 
-                Button("结束追踪") {
-                    appState.performWorkspaceTask { await appState.dismissRotationPlan(plan.id) }
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    if ready, let oldKey {
+                        Button("确认并删除旧密钥…", role: .destructive) {
+                            confirmDeleteOldKey = true
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
+                        .controlSize(.small)
+                        .help("确认已从服务器和 Git 平台移除旧公钥后，再删除旧密钥「\(oldKey.name)」")
+                    }
+
+                    Button("结束追踪") {
+                        confirmDismissPlan = true
+                    }
+                    .buttonStyle(.plain)
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
                 }
-                .buttonStyle(.plain)
-                .font(.ksDetail)
-                .foregroundStyle(Color.ksMuted)
             }
         }
         .padding(14)
@@ -423,6 +480,27 @@ struct KeyRotationProgressCard: View {
         } message: {
             Text("所有 \(plan.totalCount) 个轮换目标均已验证新密钥，受管主机已解除旧密钥绑定。删除只移除保险库中的旧私钥：请先按「撤销旧公钥」清单从各服务器和 Git 平台移除旧公钥，否则旧密钥仍能登录。删除后将无法恢复旧密钥。")
         }
+        .confirmationDialog(
+            "从轮换清单移除「\(targetPendingRemoval?.label ?? "")」？",
+            isPresented: Binding(isPresent: $targetPendingRemoval)
+        ) {
+            Button("移除目标", role: .destructive) {
+                if let target = targetPendingRemoval {
+                    targetPendingRemoval = nil
+                    appState.performWorkspaceTask { await appState.removeRotationTarget(planID: plan.id, targetID: target.id) }
+                }
+            }
+        } message: {
+            Text("只会移除本地轮换清单，不会修改服务器或 Git 平台上的密钥。")
+        }
+        .confirmationDialog("结束这次轮换追踪？", isPresented: $confirmDismissPlan) {
+            Button("结束追踪", role: .destructive) {
+                appState.performWorkspaceTask { await appState.dismissRotationPlan(plan.id) }
+            }
+            Button("继续追踪", role: .cancel) {}
+        } message: {
+            Text("轮换清单和进度会被移除，保险库中的两把密钥不会删除。")
+        }
     }
 
     /// Deleting the old private key here does not stop servers from trusting it. A rotation done because the key was
@@ -438,11 +516,14 @@ struct KeyRotationProgressCard: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(plan.targets) { target in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(verbatim: target.label).font(.ksDetail.weight(.medium))
-                    Spacer(minLength: 8)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(verbatim: target.label)
+                        .font(.ksDetail.weight(.medium))
+                        .foregroundStyle(Color.ksInk)
+                        .lineLimit(2)
                     revocationAction(for: target, oldKey: oldKey)
                 }
+                .padding(.vertical, 3)
             }
         }
         .padding(10)
@@ -478,6 +559,15 @@ struct KeyRotationProgressCard: View {
         let linkedHost = target.hostID.flatMap { id in appState.payload.hosts.first(where: { $0.id == id }) }
         let needsHostRebind = linkedHost != nil && linkedHost?.keyID != plan.newKeyID
         let isVerifying = verifyingTargetID == target.id
+        let statusTitle = if target.verifiedWithNewKey {
+            "新密钥已验证"
+        } else if target.isCompleted {
+            "已手动标记"
+        } else {
+            "待处理"
+        }
+        let statusColor: Color = target.verifiedWithNewKey ? .ksSuccess : (target.isCompleted ? .ksInfo : .ksWarning)
+        let endpointPrefix = target.testUser.map { "\($0)@" } ?? ""
 
         return HStack(spacing: 8) {
             Button {
@@ -489,6 +579,11 @@ struct KeyRotationProgressCard: View {
             }
             .buttonStyle(.plain)
             .help(target.isCompleted ? "点击取消完成标记" : "点击手动标记为已完成")
+            .accessibilityLabel(
+                target.isCompleted
+                    ? (target.verifiedWithNewKey ? "取消完成标记" : "取消手动完成标记")
+                    : "手动标记为已完成"
+            )
 
             Image(systemName: target.kind.icon)
                 .font(.system(size: 12))
@@ -498,36 +593,32 @@ struct KeyRotationProgressCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(target.label)
                     .font(.ksBody.weight(.medium))
-                    .foregroundStyle(target.isCompleted ? Color.ksMuted : Color.ksInk)
-                    .strikethrough(target.isCompleted, color: Color.ksMuted)
+                    .foregroundStyle(target.verifiedWithNewKey ? Color.ksMuted : Color.ksInk)
+                    .strikethrough(target.verifiedWithNewKey, color: Color.ksMuted)
                 HStack(spacing: 6) {
                     Text(target.kind.label)
                         .font(.caption)
                         .foregroundStyle(Color.ksMuted)
-                    if target.verifiedWithNewKey {
-                        Text("· 新密钥已实测通过")
-                            .font(.caption)
-                            .foregroundStyle(Color.ksSuccess)
-                    } else if target.isCompleted {
-                        Text("· 已切换")
-                            .font(.caption)
-                            .foregroundStyle(Color.ksSuccess)
-                    } else {
-                        Text("· 待替换")
-                            .font(.caption)
-                            .foregroundStyle(Color.ksWarning)
-                    }
+                    WorkspacePill(title: statusTitle, color: statusColor)
+                }
+                if let host = target.testHost, !host.isEmpty {
+                    Text("\(endpointPrefix)\(host)\(target.testPort == 22 ? "" : ":\(target.testPort)")")
+                        .font(.caption)
+                        .foregroundStyle(Color.ksMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
 
             Spacer(minLength: 4)
 
             if needsHostRebind {
-                Button("切换主机绑定") {
+                Button("切换绑定") {
                     appState.performWorkspaceTask { await appState.switchManagedHostToNewKey(planID: plan.id, targetID: target.id) }
                 }
                 .buttonStyle(WorkspaceButtonStyle())
                 .controlSize(.small)
+                .help("将「\(linkedHost?.alias ?? target.label)」绑定切换为新密钥")
             }
 
             if let host = target.testHost, !host.isEmpty {
@@ -550,13 +641,14 @@ struct KeyRotationProgressCard: View {
             }
 
             Button {
-                appState.performWorkspaceTask { await appState.removeRotationTarget(planID: plan.id, targetID: target.id) }
+                targetPendingRemoval = target
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(Color.ksMuted)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("从轮换清单移除「\(target.label)」")
             .help("从轮换清单移除")
         }
         .padding(.horizontal, 10)
@@ -678,6 +770,16 @@ struct AddRotationTargetSheet: View {
                 }
             }
 
+            Label(
+                kind == .other
+                    ? "此目标没有自动连接验证，完成后请手动勾选。"
+                    : "保存后可在清单中部署新公钥，并用「验证新密钥」确认登录。",
+                systemImage: "info.circle"
+            )
+            .font(.ksDetail)
+            .foregroundStyle(Color.ksMuted)
+            .fixedSize(horizontal: false, vertical: true)
+
             if let localError {
                 Text(localError)
                     .font(.ksDetail)
@@ -689,7 +791,7 @@ struct AddRotationTargetSheet: View {
                 Button("取消") { dismiss() }
                     .buttonStyle(WorkspaceButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                Button("添加到清单") {
+                Button("添加目标") {
                     let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanHost = testHost.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanUser = testUser.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -747,6 +849,11 @@ struct LinkRotationPairSheet: View {
             WorkspaceSheetHeader(title: "关联密钥轮换进度", icon: "arrow.triangle.2.circlepath",
                                  detail: "将旧密钥与新替代密钥配对，追踪每个主机和 Git 平台的替换状态。")
 
+            Label("旧密钥继续保留到所有目标都切换完成。新密钥会用于后续验证。", systemImage: "info.circle")
+                .font(.ksDetail)
+                .foregroundStyle(Color.ksMuted)
+                .fixedSize(horizontal: false, vertical: true)
+
             Picker("待替换的旧密钥", selection: $oldKeyID) {
                 Text("请选择…").tag(UUID?.none)
                 ForEach(availableKeys) { k in
@@ -761,6 +868,12 @@ struct LinkRotationPairSheet: View {
                 }
             }
 
+            if availableKeys.count < 2 {
+                Label("至少需要两把未参与其他轮换的密钥。", systemImage: "exclamationmark.circle")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksWarning)
+            }
+
             WorkspaceSheetFooter {
                 Spacer()
                 Button("取消") { dismiss() }
@@ -773,7 +886,7 @@ struct LinkRotationPairSheet: View {
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                 .keyboardShortcut(.defaultAction)
-                .disabled(oldKeyID == nil || newKeyID == nil || oldKeyID == newKeyID)
+                .disabled(availableKeys.count < 2 || oldKeyID == nil || newKeyID == nil || oldKeyID == newKeyID)
             }
         }
         .padding(24)

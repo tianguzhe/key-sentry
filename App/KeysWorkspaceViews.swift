@@ -559,9 +559,9 @@ struct KeyDetailInspector: View {
                                     WorkspacePill(title: state.rawValue, color: state == .valid ? .ksSuccess : (state == .expired ? .ksDanger : .ksWarning))
                                 }
                             }
-                            Text("Principals: \(cert.validPrincipals.joined(separator: ", "))")
+                            Text("证书主体：\(cert.validPrincipals.joined(separator: "、"))")
                                 .font(.ksDetail)
-                            Text("本地有效期：\(cert.validAfter.formatted()) → \(cert.validBefore.formatted())")
+                            Text("本地有效期：\(WorkspaceFormat.dateTime(cert.validAfter)) → \(WorkspaceFormat.dateTime(cert.validBefore))")
                                 .font(.ksDetail)
                                 .foregroundStyle(cert.isExpired() ? Color.ksDanger : .ksMuted)
                             Text("CA 指纹：\(cert.caFingerprintSHA256)")
@@ -896,7 +896,7 @@ struct ImportKeySheet: View {
                 Spacer()
                 Button("粘贴") { pasteFromClipboard() }
                     .help("从剪贴板读取私钥文本，导入成功后清空剪贴板")
-                Button("选择文件...") {
+                Button("选择文件…") {
                     let panel = NSOpenPanel()
                     panel.directoryURL = KeySentryPaths.sshDirectory
                     panel.showsHiddenFiles = true
@@ -1250,7 +1250,7 @@ struct HighStrengthOpenSSHExportSheet: View {
                 Button("取消") { dismiss() }
                     .buttonStyle(WorkspaceButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                Button("选择保存位置并导出...") {
+                Button("选择保存位置并导出…") {
                     let panel = NSSavePanel()
                     panel.nameFieldStringValue = "id_\(key.name.replacingOccurrences(of: " ", with: "_"))_encrypted"
                     if panel.runModal() == .OK, let url = panel.url {

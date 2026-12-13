@@ -76,6 +76,18 @@ enum WorkspaceFormat {
         guard includingSeconds else { return time }
         return time + String(format: ":%02d", components.second ?? 0)
     }
+
+    static func date(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month().day().locale(locale))
+    }
+
+    static func dateTime(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month().day().hour().minute().locale(locale))
+    }
+
+    static func dateTimeWithSeconds(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month().day().hour().minute().second().locale(locale))
+    }
 }
 
 enum WorkspaceMetrics {
@@ -88,6 +100,7 @@ extension View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius)
         return background(Color.ksSurface, in: shape)
             .overlay { shape.strokeBorder(Color.ksLine).allowsHitTesting(false) }
+            .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
     }
 
     func workspaceTextInput() -> some View {
@@ -122,7 +135,11 @@ enum WorkspaceClipboard {
     @MainActor @discardableResult
     static func copy(_ text: String) -> Bool {
         NSPasteboard.general.clearContents()
-        return NSPasteboard.general.setString(text, forType: .string)
+        let copied = NSPasteboard.general.setString(text, forType: .string)
+        if copied {
+            AccessibilityNotification.Announcement("已复制到剪贴板").post()
+        }
+        return copied
     }
 }
 
@@ -270,7 +287,10 @@ struct WorkspaceSegmentedControl<Value: Hashable>: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options, id: \.self) { value in
-                Button { selection = value } label: {
+                Button {
+                    selection = value
+                    focused = value
+                } label: {
                     Text(label(value)).lineLimit(1).fixedSize()
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: selection == value ? .primary : .quiet))
@@ -300,25 +320,40 @@ struct WorkspacePageHeader<Actions: View>: View {
     @ViewBuilder var actions: Actions
 
     var body: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.ksTitle)
-                    .foregroundStyle(Color.ksInk)
-                    .accessibilityAddTraits(.isHeader)
-                Text(subtitle)
-                    .font(.ksBody)
-                    .lineSpacing(3)
-                    .foregroundStyle(Color.ksMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 16) {
+                titleBlock
+                Spacer(minLength: 8)
+                actions
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            Spacer(minLength: 8)
-            actions
-                .fixedSize(horizontal: true, vertical: false)
+
+            VStack(alignment: .leading, spacing: 12) {
+                titleBlock
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) { actions }
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
         }
         .padding(.top, 22)
         .padding(.bottom, 16)
         .padding(.horizontal, WorkspaceMetrics.pageInset)
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.ksTitle)
+                .foregroundStyle(Color.ksInk)
+                .accessibilityAddTraits(.isHeader)
+            Text(subtitle)
+                .font(.ksBody)
+                .lineSpacing(3)
+                .foregroundStyle(Color.ksMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .layoutPriority(1)
     }
 }
 
@@ -380,7 +415,6 @@ struct WorkspacePill: View {
             Text(title)
         }
         .font(.ksDetail.weight(.medium))
-        .monospacedDigit()
         .foregroundStyle(color)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
@@ -603,6 +637,7 @@ struct WorkspaceSearchField: View {
                 .textFieldStyle(.plain)
                 .foregroundStyle(Color.ksInk)
                 .focused($focused)
+                .accessibilityLabel(prompt)
                 // Standard macOS search behaviour: Esc clears a query, then leaves the field.
                 .onExitCommand {
                     if query.isEmpty { focused = false } else { query = "" }
@@ -650,6 +685,7 @@ struct WorkspaceSheetHeader: View {
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Color.ksAccent)
                 .frame(width: 24, height: 23)
+                .background(Color.ksSelection, in: RoundedRectangle(cornerRadius: 6))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
@@ -812,6 +848,7 @@ struct WorkspaceSheetFooter<Actions: View>: View {
         VStack(spacing: 0) {
             Rectangle().fill(Color.ksLine).frame(height: 1).accessibilityHidden(true)
             HStack(spacing: 8) { actions }
+                .buttonStyle(WorkspaceButtonStyle())
                 .padding(.top, 11)
         }
     }

@@ -105,7 +105,7 @@ struct SigningAuditLogView: View {
     }
 
     private static func daySectionTitle(for day: Date, calendar: Calendar) -> String {
-        let monthDay = day.formatted(.dateTime.month().day())
+        let monthDay = day.formatted(.dateTime.month().day().locale(WorkspaceFormat.locale))
         if calendar.isDateInToday(day) {
             return "今天 · \(monthDay)"
         }
@@ -115,7 +115,7 @@ struct SigningAuditLogView: View {
         if calendar.isDate(day, equalTo: Date(), toGranularity: .year) {
             return monthDay
         }
-        return day.formatted(.dateTime.year().month().day())
+        return WorkspaceFormat.date(day)
     }
 
     var body: some View {
@@ -370,7 +370,7 @@ private struct AuditLogEntryRow: View {
     }
 
     private var fullTimestampText: String {
-        entry.timestamp.formatted(date: .abbreviated, time: .standard)
+        WorkspaceFormat.dateTimeWithSeconds(entry.timestamp)
     }
 
     var body: some View {

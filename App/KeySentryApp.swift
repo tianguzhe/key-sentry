@@ -694,13 +694,13 @@ struct MenuBarContentView: View {
                     Button("锁定", systemImage: "lock") {
                         Task { await appState.lockVault(reason: "已手动锁定保险库") }
                     }
-                    .buttonStyle(WorkspaceButtonStyle())
+                    .buttonStyle(MenuBarTextActionStyle(color: .ksInk))
                 } else if appState.isInitialized {
                     Button("解锁…", systemImage: "lock.open") {
                         dismissMenuBarPopover()
                         appState.showUnlockPrompt()
                     }
-                    .buttonStyle(WorkspaceButtonStyle())
+                    .buttonStyle(MenuBarTextActionStyle(color: .ksInk))
                 }
 
                 Button("打开 KeySentry") {
@@ -711,7 +711,7 @@ struct MenuBarContentView: View {
             }
         }
         .padding(18)
-        .frame(width: 332)
+        .frame(width: Self.menuBarPopoverWidth)
         .background(Color.ksSurface)
         // Grants live in the agent and expire on their own, so poll only while the popover is open; the task is
         // cancelled when it closes. Locking clears the agent's cache, and the list is hidden while locked.
@@ -723,23 +723,19 @@ struct MenuBarContentView: View {
         }
     }
 
+    private static let menuBarPopoverWidth: CGFloat = 400
     private static let recentSigningLimit = 5
 
     /// The latest signing requests, so "who just used my key" is answered without opening the main window.
     private var recentSigningList: some View {
         let entries = appState.payload.auditLog.prefix(Self.recentSigningLimit)
         return VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text("最近签名")
-                    .font(.ksLabel)
-                    .foregroundStyle(Color.ksMuted)
-                Spacer(minLength: 0)
+            MenuBarSectionHeader(title: "最近签名", icon: "clock.arrow.circlepath") {
                 if !entries.isEmpty {
                     Button("全部记录") { openSigningLog() }
-                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                        .buttonStyle(MenuBarTextActionStyle(color: .ksAccent))
                 }
             }
-            .padding(.bottom, 3)
             if entries.isEmpty {
                 Text("还没有签名请求。")
                     .font(.ksDetail)
@@ -763,38 +759,27 @@ struct MenuBarContentView: View {
 
     private var signingGrantList: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label("临时放行（\(signingGrants.count)）", systemImage: "timer")
-                    .font(.ksLabel)
+            HStack(spacing: 7) {
+                Image(systemName: "timer")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.ksWarning)
+                    .frame(width: 22)
+                    .accessibilityHidden(true)
+                Text(signingGrants.count.formatted())
+                    .font(.ksDetail.weight(.semibold).monospacedDigit())
                     .foregroundStyle(Color.ksMuted)
                 Spacer(minLength: 0)
                 if signingGrants.count > 1 {
                     Button("全部撤销") { revokeSigningGrants(nil) }
-                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                        .buttonStyle(MenuBarTextActionStyle(color: .ksDanger))
                 }
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("临时放行 \(signingGrants.count) 个")
+            .frame(minHeight: 28)
             ForEach(signingGrants) { grant in
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: grant.keyName)
-                            .font(.ksDetail.weight(.medium))
-                            .foregroundStyle(Color.ksInk)
-                            .lineLimit(1)
-                        HStack(spacing: 4) {
-                            Text(verbatim: "\(grant.processName) → \(grant.target)")
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text("·")
-                            Text(timerInterval: Date.now ... max(Date.now, grant.expiresAt), countsDown: true)
-                                .monospacedDigit()
-                        }
-                        .font(.ksDetail)
-                        .foregroundStyle(Color.ksMuted)
-                    }
-                    Spacer(minLength: 0)
-                    Button("撤销") { revokeSigningGrants([grant.id]) }
-                        .buttonStyle(WorkspaceButtonStyle())
-                        .help("撤销后，下次签名会重新询问")
+                MenuBarSigningGrantRow(grant: grant) {
+                    revokeSigningGrants([grant.id])
                 }
             }
         }
@@ -832,7 +817,7 @@ struct MenuBarContentView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(verbatim: reminder.key.name).font(.ksLabel)
-                                    Text("\(reminder.certificate.validity(at: date).rawValue) · \(reminder.certificate.validBefore.formatted(date: .abbreviated, time: .shortened))")
+                                    Text("\(reminder.certificate.validity(at: date).rawValue) · \(WorkspaceFormat.dateTime(reminder.certificate.validBefore))")
                                     if !(hosts + routes).isEmpty {
                                         Text(verbatim: (hosts + routes).joined(separator: "、")).lineLimit(2)
                                     }
@@ -855,9 +840,8 @@ struct MenuBarContentView: View {
     }
 }
 
-/// Two-line signing entry sized for the 332 pt menu bar popover. The action tile carries the meaning (kind by
-/// glyph and color, the source app as a corner badge); allowed requests stay quiet so a denied or forwarded one
-/// is the only thing in red.
+/// Two-line signing entry sized for the menu bar popover. The source application stays prominent on the second
+/// line, while the timestamp occupies a fixed trailing column so rows scan consistently.
 private struct MenuBarSigningRow: View {
     let entry: SigningAuditEntry
 
@@ -865,25 +849,17 @@ private struct MenuBarSigningRow: View {
         let detail = entry.parsedDetail
         let flagged = !entry.decision.wasAllowed || detail.isForwarded
         let tint = flagged ? Color.ksDanger : Self.tint(for: detail.actionKind)
-        HStack(spacing: 11) {
+        HStack(alignment: .top, spacing: 9) {
             Image(systemName: detail.isForwarded ? "exclamationmark.shield" : detail.actionKind.icon)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(tint)
-                .frame(width: 32, height: 32)
-                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(alignment: .bottomTrailing) {
-                    SigningSourceIcon(name: detail.sourceDisplayName, size: 15)
-                        .padding(1.5)
-                        .background(Color.ksSurface, in: RoundedRectangle(cornerRadius: 5))
-                        .offset(x: 5, y: 5)
-                }
-                .padding(.trailing, 3)
+                .frame(width: 28, height: 28)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(detail.actionKind.shortTitle)
-                        .font(.ksDetail.weight(.semibold))
+                        .font(.ksBody.weight(.semibold))
                         .foregroundStyle(Color.ksInk)
                         .fixedSize()
                     if let target = detail.primaryTarget {
@@ -895,18 +871,26 @@ private struct MenuBarSigningRow: View {
                     }
                     Spacer(minLength: 4)
                     Text(timestamp)
-                        .font(.system(size: 11).monospacedDigit())
+                        .font(.ksDetail.monospacedDigit())
                         .foregroundStyle(Color.ksMuted)
                         .fixedSize()
+                        .frame(width: 52, alignment: .trailing)
                 }
                 HStack(spacing: 5) {
+                    SigningSourceIcon(name: detail.sourceDisplayName, size: 15)
+                    Text(verbatim: detail.sourceDisplayName)
+                        .font(.ksDetail.weight(.semibold))
+                        .foregroundStyle(Color.ksInk)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text("·").foregroundStyle(Color.ksMuted.opacity(0.55))
                     Image(systemName: "key.fill")
                         .font(.system(size: 9))
                         .foregroundStyle(Color.ksMuted.opacity(0.8))
+                        .accessibilityHidden(true)
                     Text(verbatim: entry.keyName)
-                        .fontWeight(.medium)
-                    Text("·").foregroundStyle(Color.ksMuted.opacity(0.55))
-                    Text(verbatim: detail.sourceDisplayName)
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .layoutPriority(-1)
@@ -918,14 +902,15 @@ private struct MenuBarSigningRow: View {
                         flag(entry.decision.shortLabel)
                     }
                 }
-                .font(.system(size: 11))
                 .foregroundStyle(Color.ksMuted)
                 .lineLimit(1)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.ksLine.opacity(0.6)).frame(height: 1)
+        }
         .contentShape(Rectangle())
         .help(detail.processChain.joined(separator: " ← "))
         .accessibilityElement(children: .ignore)
@@ -956,6 +941,94 @@ private struct MenuBarSigningRow: View {
         case .login, .remoteCommand, .transfer: .ksSuccess
         case .forwarded: .ksDanger
         case .unknown: .ksMuted
+        }
+    }
+}
+
+private struct MenuBarSectionHeader<Action: View>: View {
+    let title: String
+    let icon: String
+    @ViewBuilder let action: () -> Action
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.ksAccent)
+                    .frame(width: 24, height: 24)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.ksLabel)
+                    .foregroundStyle(Color.ksMuted)
+            }
+            Spacer(minLength: 0)
+            action()
+        }
+        .frame(minHeight: 28)
+    }
+}
+
+private struct MenuBarTextActionStyle: ButtonStyle {
+    let color: Color
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.ksLabel)
+            .foregroundStyle(isEnabled ? color : Color.ksMuted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .opacity(configuration.isPressed ? 0.6 : (isHovered ? 0.78 : 1))
+            .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
+    }
+}
+
+private struct MenuBarSigningGrantRow: View {
+    let grant: ActiveSigningGrant
+    let revoke: () -> Void
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "timer")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.ksWarning)
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: grant.keyName)
+                    .font(.ksBody.weight(.semibold))
+                    .foregroundStyle(Color.ksInk)
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(verbatim: "\(grant.processName) → \(grant.target)")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .font(.ksDetail)
+                .foregroundStyle(Color.ksMuted)
+            }
+            .layoutPriority(1)
+
+            Spacer(minLength: 2)
+
+            Text(timerInterval: Date.now ... max(Date.now, grant.expiresAt), countsDown: true)
+                .font(.ksDetail.monospacedDigit())
+                .foregroundStyle(Color.ksMuted)
+                .fixedSize()
+                .frame(width: 52, alignment: .trailing)
+
+            Button("撤销", action: revoke)
+                .buttonStyle(MenuBarTextActionStyle(color: .ksDanger))
+                .help("撤销后，下次签名会重新询问")
+                .accessibilityLabel("撤销临时放行")
+        }
+        .padding(.vertical, 9)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.ksLine.opacity(0.6)).frame(height: 1)
         }
     }
 }

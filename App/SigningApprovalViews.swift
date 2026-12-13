@@ -51,6 +51,7 @@ struct SigningApprovalModal: View {
                         .background(Color.ksInset.opacity(0.75), in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("拒绝并关闭")
                 .help("拒绝并关闭")
             }
 

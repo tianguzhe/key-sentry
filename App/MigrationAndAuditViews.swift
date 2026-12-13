@@ -63,6 +63,7 @@ struct MigrationWizardView: View {
                             Label(appState.scanReport.isZeroPlaintextAchieved ? "在 ~/.ssh 中未发现私钥文件。" : "尚无法确认零明文，请查看风险扫描。", systemImage: appState.scanReport.isZeroPlaintextAchieved ? "checkmark.circle.fill" : "info.circle")
                                 .foregroundStyle(Color.ksMuted)
                         } else {
+                            let selectedCount = localKeys.count { selectedPaths.contains($0.id) && !$0.alreadyInVault }
                             Text("在 ~/.ssh 中发现 \(localKeys.count) 个私钥文件。")
                                 .foregroundStyle(Color.ksMuted)
                             ForEach(localKeys) { item in
@@ -73,7 +74,7 @@ struct MigrationWizardView: View {
                             Toggle("同时导入 ~/.ssh/config 中已有 Host 并自动绑定对应密钥", isOn: $importExistingHosts)
                                 .font(.ksDetail)
 
-                            Button("迁入选中密钥并启用接管") {
+                            Button("迁入 \(selectedCount) 把密钥并启用接管") {
                                 let keys = localKeys.filter { selectedPaths.contains($0.id) && !$0.alreadyInVault }
                                 if importExistingHosts { previewHosts(with: keys) }
                                 else { migrate(keys: keys, importHosts: false) }
