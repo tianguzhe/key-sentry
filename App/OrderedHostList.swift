@@ -29,6 +29,8 @@ struct OrderedHostList: NSViewRepresentable {
         table.setDraggingSourceOperationMask([], forLocal: false)
         table.delegate = context.coordinator
         table.dataSource = context.coordinator
+        table.target = context.coordinator
+        table.doubleAction = #selector(Coordinator.editClickedRow(_:))
         table.setAccessibilityLabel("受管主机")
         let scroll = NSScrollView()
         scroll.drawsBackground = false
@@ -78,11 +80,17 @@ struct OrderedHostList: NSViewRepresentable {
             if table.selectedRow != row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
             let menu = NSMenu()
             menu.addItem(item(host.keyID == nil ? "测试 SSH 登录" : "验证绑定密钥") { [parent] in parent.actions.test(host) })
-            menu.addItem(item("复制 ssh \(host.alias)") { WorkspaceClipboard.copy("ssh \(host.alias)") })
+            menu.addItem(item("复制 ssh \(host.alias)") { [parent] in parent.actions.copyCommand(host) })
             menu.addItem(.separator())
             menu.addItem(item("编辑主机…") { [parent] in parent.actions.edit(host) })
             menu.addItem(item("删除主机…") { [parent] in parent.actions.delete(host) })
             return menu
+        }
+
+        /// Double-clicking a row opens the editor, like Finder's "open"; `clickedRow` is -1 on empty space.
+        @objc func editClickedRow(_ table: NSTableView) {
+            guard parent.hosts.indices.contains(table.clickedRow) else { return }
+            parent.actions.edit(parent.hosts[table.clickedRow])
         }
 
         func deleteSelectedRow(in table: NSTableView) -> Bool {
@@ -161,6 +169,7 @@ struct OrderedHostList: NSViewRepresentable {
 /// caller owns the dialog, so a stray key press never removes a host on its own.
 struct HostRowActions {
     var test: (ManagedHost) -> Void
+    var copyCommand: (ManagedHost) -> Void
     var edit: (ManagedHost) -> Void
     var delete: (ManagedHost) -> Void
 }

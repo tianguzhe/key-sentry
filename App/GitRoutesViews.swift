@@ -175,10 +175,9 @@ struct GitRoutesWorkspacePane: View {
                         appState.selectedKeyID = key.id
                         appState.selectedSection = .keys
                     } label: {
-                        Label(key.name, systemImage: "key").font(.ksLabel).foregroundStyle(Color.ksAccent)
-                            .lineLimit(1).truncationMode(.middle)
+                        Label(key.name, systemImage: "key").lineLimit(1).truncationMode(.middle)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspaceTextActionStyle(color: .ksAccent))
                     .help("查看\(key.name) · \(key.algorithm.displayName)")
                     if let cert = key.certificate, !cert.isExpired(), !cert.isNotYetValid() {
                         Image(systemName: "checkmark.seal").help("已关联有效证书").accessibilityLabel("已关联有效证书")

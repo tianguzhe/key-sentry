@@ -18,6 +18,7 @@ struct KeyBoundServicesSection: View {
     @State private var showAddGitRoute = false
     @State private var editingGitRoute: GitIdentityRoute?
     @State private var deletingGitRoute: GitIdentityRoute?
+    @State private var unbindingHost: ManagedHost?
 
     private var boundHosts: [ManagedHost] {
         appState.boundHosts(for: key.id)
@@ -88,16 +89,15 @@ struct KeyBoundServicesSection: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("近期通过此密钥访问过的外部服务（来自签名记录）")
-                                .font(.caption.weight(.medium))
+                                .font(.ksDetail.weight(.medium))
                                 .foregroundStyle(Color.ksMuted)
                             Spacer()
                             if externalServices.count > 1 {
                                 Button("全部移除") {
                                     appState.performWorkspaceTask { await appState.dismissAllObservedServices(for: key.id) }
                                 }
-                                .buttonStyle(.plain)
-                                .font(.caption)
-                                .foregroundStyle(Color.ksMuted)
+                                .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                                .controlSize(.small)
                             }
                         }
                         .padding(.top, 4)
@@ -136,6 +136,16 @@ struct KeyBoundServicesSection: View {
                 appState.performWorkspaceTask { await appState.deleteGitRoute(route.id) }
             }
         }
+        .confirmationDialog("解除与「\(unbindingHost?.alias ?? "")」的绑定？",
+                            isPresented: Binding(isPresent: $unbindingHost),
+                            presenting: unbindingHost)
+        { host in
+            Button("解除绑定", role: .destructive) {
+                appState.performWorkspaceTask { await appState.unbindHost(host.id) }
+            }
+        } message: { _ in
+            Text("托管 SSH 配置中将不再为此主机指定这把密钥。主机记录会保留，之后可重新绑定。")
+        }
     }
 
     private func boundGitRouteRow(_ route: GitIdentityRoute) -> some View {
@@ -154,7 +164,7 @@ struct KeyBoundServicesSection: View {
                 }
                 if !route.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(route.notes)
-                        .font(.caption)
+                        .font(.ksDetail)
                         .foregroundStyle(Color.ksMuted)
                 }
             }
@@ -168,27 +178,13 @@ struct KeyBoundServicesSection: View {
             .buttonStyle(WorkspaceButtonStyle())
             .controlSize(.small)
 
-            Button {
+            RowIconButton(systemImage: "pencil", label: "编辑路由「\(route.displayPattern)」", help: "编辑路由「\(route.displayPattern)」") {
                 editingGitRoute = route
-            } label: {
-                Image(systemName: "pencil")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.ksMuted)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("编辑路由「\(route.displayPattern)」")
-            .help("编辑路由「\(route.displayPattern)」")
 
-            Button {
+            RowIconButton(systemImage: "xmark", label: "删除路由「\(route.displayPattern)」", help: "删除路由「\(route.displayPattern)」") {
                 deletingGitRoute = route
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.ksMuted)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("删除路由「\(route.displayPattern)」")
-            .help("删除路由「\(route.displayPattern)」")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -226,16 +222,9 @@ struct KeyBoundServicesSection: View {
             .buttonStyle(WorkspaceButtonStyle())
             .controlSize(.small)
 
-            Button {
-                appState.performWorkspaceTask { await appState.unbindHost(host.id) }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.ksMuted)
+            RowIconButton(systemImage: "xmark", label: "解除与「\(host.alias)」的绑定", help: "解除与「\(host.alias)」的绑定") {
+                unbindingHost = host
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("解除与「\(host.alias)」的绑定")
-            .help("解除与「\(host.alias)」的绑定")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -255,7 +244,7 @@ struct KeyBoundServicesSection: View {
                     .font(.ksMono)
                     .foregroundStyle(Color.ksInk)
                 Text("已签名 \(svc.useCount) 次 · 最近 \(WorkspaceFormat.relative(svc.lastUsedAt))")
-                    .font(.caption)
+                    .font(.ksDetail)
                     .foregroundStyle(Color.ksMuted)
             }
 
@@ -267,16 +256,9 @@ struct KeyBoundServicesSection: View {
             .buttonStyle(WorkspaceButtonStyle())
             .controlSize(.small)
 
-            Button {
+            RowIconButton(systemImage: "xmark", label: "从推荐列表移除「\(svc.displayAddress)」", help: "从推荐列表移除「\(svc.displayAddress)」") {
                 appState.performWorkspaceTask { await appState.dismissObservedService(svc.id, for: key.id) }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.ksMuted)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("从推荐列表移除「\(svc.displayAddress)」")
-            .help("从推荐列表移除「\(svc.displayAddress)」")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -454,9 +436,7 @@ struct KeyRotationProgressCard: View {
                     Button("结束追踪") {
                         confirmDismissPlan = true
                     }
-                    .buttonStyle(.plain)
-                    .font(.ksDetail)
-                    .foregroundStyle(Color.ksMuted)
+                    .buttonStyle(WorkspaceTextActionStyle(color: .ksMuted, font: .ksDetail))
                 }
             }
         }
@@ -597,16 +577,18 @@ struct KeyRotationProgressCard: View {
                     .strikethrough(target.verifiedWithNewKey, color: Color.ksMuted)
                 HStack(spacing: 6) {
                     Text(target.kind.label)
-                        .font(.caption)
+                        .font(.ksDetail)
                         .foregroundStyle(Color.ksMuted)
                     WorkspacePill(title: statusTitle, color: statusColor)
                 }
                 if let host = target.testHost, !host.isEmpty {
-                    Text("\(endpointPrefix)\(host)\(target.testPort == 22 ? "" : ":\(target.testPort)")")
-                        .font(.caption)
+                    let endpoint = "\(endpointPrefix)\(host)\(target.testPort == 22 ? "" : ":\(target.testPort)")"
+                    Text(verbatim: endpoint)
+                        .font(.ksDetail)
                         .foregroundStyle(Color.ksMuted)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(endpoint)
                 }
             }
 
@@ -640,16 +622,9 @@ struct KeyRotationProgressCard: View {
                 .disabled(verifyingTargetID != nil)
             }
 
-            Button {
+            RowIconButton(systemImage: "xmark", label: "从轮换清单移除「\(target.label)」", help: "从轮换清单移除") {
                 targetPendingRemoval = target
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.ksMuted)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("从轮换清单移除「\(target.label)」")
-            .help("从轮换清单移除")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -901,5 +876,27 @@ struct LinkRotationPairSheet: View {
                 oldKeyID = availableKeys.first(where: { $0.id != currentKey.id && $0.algorithm.securityLevel >= .warning })?.id
             }
         }
+    }
+}
+
+/// Small trailing icon action in an inset row. The 22 pt frame keeps the click target usable even though the
+/// glyph itself stays at 10 pt to avoid competing with the row's text buttons.
+private struct RowIconButton: View {
+    let systemImage: String
+    let label: String
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color.ksMuted)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(WorkspaceSelectionStyle(selected: false))
+        .accessibilityLabel(label)
+        .help(help)
     }
 }

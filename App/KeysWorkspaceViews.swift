@@ -890,7 +890,7 @@ struct ImportKeySheet: View {
             HStack {
                 Text(sourceDescription)
                     .font(.ksDetail)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.ksMuted)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
@@ -1184,7 +1184,9 @@ struct DeployKeySheet: View {
                         Button("复制") {
                             WorkspaceClipboard.copy(snippet)
                             appState.statusBanner = "已复制一键部署命令"
-                        }.controlSize(.small)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                        .controlSize(.small)
                     }
                 }
             } else if case let .failure(error) = destination, !host.isEmpty || port != "22" {

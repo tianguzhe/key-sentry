@@ -165,6 +165,11 @@ struct HostsWorkspaceView: View {
                     }
                 }, actions: HostRowActions(
                     test: { host in appState.performWorkspaceTask { await appState.verifyHost(host) } },
+                    copyCommand: { host in
+                        if WorkspaceClipboard.copy("ssh \(host.alias)") {
+                            appState.statusBanner = "已复制「ssh \(host.alias)」"
+                        }
+                    },
                     edit: { editingHost = $0 },
                     delete: { hostPendingDeletion = $0 }
                 ))
@@ -269,7 +274,7 @@ struct HostDetailInspector: View {
                             LabeledContent("附加 SSH 选项") {
                                 Text(host.extraOptions.trimmingCharacters(in: .whitespacesAndNewlines))
                                     .font(.ksMono)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Color.ksMuted)
                                     .textSelection(.enabled)
                             }
                         }
@@ -301,7 +306,7 @@ struct HostDetailInspector: View {
                                         RiskBadge(severity: f.severity)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(f.title).font(.ksLabel)
-                                            Text(f.recommendation).font(.ksDetail).foregroundStyle(.secondary)
+                                            Text(f.recommendation).font(.ksDetail).foregroundStyle(Color.ksMuted)
                                         }
                                     }
                                 }
@@ -313,6 +318,7 @@ struct HostDetailInspector: View {
                                         WorkspaceClipboard.copy(report.hardeningSnippet)
                                         appState.statusBanner = "已复制 \(host.alias) 的 sshd 加固脚本"
                                     }
+                                    .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                                     .controlSize(.small)
                                 }
                                 Text(report.hardeningSnippet)

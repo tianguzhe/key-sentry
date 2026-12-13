@@ -179,62 +179,82 @@ struct SigningAuditLogView: View {
                         }
                     }
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                            ForEach(groups) { group in
-                                Section {
-                                    ForEach(group.entries) { entry in
-                                        let isExpanded = expandedIDs.contains(entry.id)
-                                        let draft = isExpanded ? appState.payload.hostDraft(from: entry, defaultUser: NSUserName()) : nil
-                                        let keyExists = entry.keyID.map { id in
-                                            appState.payload.keys.contains { $0.id == id }
-                                        } ?? false
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                                ForEach(groups) { group in
+                                    Section {
+                                        ForEach(group.entries) { entry in
+                                            let isExpanded = expandedIDs.contains(entry.id)
+                                            let draft = isExpanded ? appState.payload.hostDraft(from: entry, defaultUser: NSUserName()) : nil
+                                            let keyExists = entry.keyID.map { id in
+                                                appState.payload.keys.contains { $0.id == id }
+                                            } ?? false
 
-                                        AuditLogEntryRow(
-                                            entry: entry,
-                                            isExpanded: isExpanded,
-                                            canInspectKey: keyExists,
-                                            onToggle: {
-                                                withAnimation(.snappy(duration: 0.2)) {
-                                                    if isExpanded {
-                                                        expandedIDs.remove(entry.id)
-                                                    } else {
-                                                        expandedIDs.insert(entry.id)
+                                            AuditLogEntryRow(
+                                                entry: entry,
+                                                isExpanded: isExpanded,
+                                                canInspectKey: keyExists,
+                                                onToggle: {
+                                                    withAnimation(.snappy(duration: 0.2)) {
+                                                        if isExpanded {
+                                                            expandedIDs.remove(entry.id)
+                                                        } else {
+                                                            expandedIDs.insert(entry.id)
+                                                        }
+                                                    }
+                                                },
+                                                onInspectKey: {
+                                                    guard let keyID = entry.keyID else { return }
+                                                    appState.selectedKeyID = keyID
+                                                    appState.selectedSection = .keys
+                                                },
+                                                onAddHost: draft.map { candidate in
+                                                    {
+                                                        appState.noteVaultActivity()
+                                                        let reference = entry.usesDefaultSSHConfig == true
+                                                            ? SSHConfigManager.approvalHost(for: candidate.originalHost, allowLiteralDestination: true) : nil
+                                                        let original = "原记录中的目标为 \(candidate.originalHost)。"
+                                                        hostDraftReference = original + (reference.map {
+                                                            "当前 SSH 配置参考 \($0.hostName)（端口 \($0.port)）。请核对后填写。"
+                                                        } ?? "请根据原连接核对并填写服务器地址和端口。")
+                                                        hostDraft = candidate
                                                     }
                                                 }
-                                            },
-                                            onInspectKey: {
-                                                guard let keyID = entry.keyID else { return }
-                                                appState.selectedKeyID = keyID
-                                                appState.selectedSection = .keys
-                                            },
-                                            onAddHost: draft.map { candidate in
-                                                {
-                                                    appState.noteVaultActivity()
-                                                    let reference = entry.usesDefaultSSHConfig == true
-                                                        ? SSHConfigManager.approvalHost(for: candidate.originalHost, allowLiteralDestination: true) : nil
-                                                    let original = "原记录中的目标为 \(candidate.originalHost)。"
-                                                    hostDraftReference = original + (reference.map {
-                                                        "当前 SSH 配置参考 \($0.hostName)（端口 \($0.port)）。请核对后填写。"
-                                                    } ?? "请根据原连接核对并填写服务器地址和端口。")
-                                                    hostDraft = candidate
-                                                }
-                                            }
-                                        )
+                                            )
+                                            .id(entry.id)
 
-                                        if entry.id != group.entries.last?.id {
-                                            Divider()
-                                                .padding(.leading, 58)
+                                            if entry.id != group.entries.last?.id {
+                                                Divider()
+                                                    .padding(.leading, 58)
+                                            }
                                         }
+                                    } header: {
+                                        dayHeader(title: group.title, count: group.entries.count)
                                     }
-                                } header: {
-                                    dayHeader(title: group.title, count: group.entries.count)
                                 }
                             }
+                            .padding(.bottom, 6)
                         }
-                        .padding(.bottom, 6)
+                        .onChange(of: appState.focusedSigningLogEntryID, initial: true) { _, id in
+                            guard let id else { return }
+                            // Defer one turn so the row expanded by the outer handler is laid out before scrolling.
+                            Task { @MainActor in
+                                proxy.scrollTo(id, anchor: .center)
+                                appState.focusedSigningLogEntryID = nil
+                            }
+                        }
                     }
                 }
+            }
+            .onChange(of: appState.focusedSigningLogEntryID, initial: true) { _, id in
+                guard let id else { return }
+                // A record hidden by the current search or filter could not be revealed, so reset them first.
+                if !entries.contains(where: { $0.id == id }) {
+                    searchText = ""
+                    filter = .all
+                }
+                expandedIDs.insert(id)
             }
             .workspaceSurface(cornerRadius: 10)
             .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -399,6 +419,7 @@ private struct AuditLogEntryRow: View {
                                     .foregroundStyle(Color.ksInk.opacity(0.78))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                    .help(target)
                             }
 
                             if detail.isForwarded {
@@ -525,10 +546,8 @@ private struct AuditLogEntryRow: View {
                                 onInspectKey()
                             } label: {
                                 Label("定位密钥", systemImage: "arrow.up.right.square")
-                                    .font(.ksDetail.weight(.medium))
-                                    .foregroundStyle(Color.ksAccent)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspaceTextActionStyle(color: .ksAccent, font: .ksDetail.weight(.medium)))
                         }
                     }
                     if !entry.keyFingerprint.isEmpty {
@@ -665,6 +684,7 @@ private struct AuditLogEntryRow: View {
                 .foregroundStyle(Color.ksMuted)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .help(value)
             copyButton(value: value, fieldKey: fieldKey)
         }
     }

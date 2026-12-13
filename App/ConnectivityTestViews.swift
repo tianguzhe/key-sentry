@@ -293,6 +293,7 @@ struct KnownHostPicker: View {
                                     Text(verbatim: "\(target.user)@\(target.address)").font(.ksDetail)
                                 }
                                 .lineLimit(1).truncationMode(.middle)
+                                .help("\(target.alias ?? target.host) · \(target.user)@\(target.address)")
                                 Spacer(minLength: 3)
                             }
                             .padding(.horizontal, 10)

@@ -714,13 +714,13 @@ struct MenuBarContentView: View {
                     Button("锁定", systemImage: "lock") {
                         Task { await appState.lockVault(reason: "已手动锁定保险库") }
                     }
-                    .buttonStyle(MenuBarTextActionStyle(color: .ksInk))
+                    .buttonStyle(WorkspaceTextActionStyle(color: .ksInk))
                 } else if appState.isInitialized {
                     Button("解锁…", systemImage: "lock.open") {
                         dismissMenuBarPopover()
                         appState.showUnlockPrompt()
                     }
-                    .buttonStyle(MenuBarTextActionStyle(color: .ksInk))
+                    .buttonStyle(WorkspaceTextActionStyle(color: .ksInk))
                 }
 
                 Button("打开 KeySentry") {
@@ -744,7 +744,7 @@ struct MenuBarContentView: View {
             MenuBarSectionHeader(title: "最近签名", icon: "clock.arrow.circlepath") {
                 if !entries.isEmpty {
                     Button("全部记录") { openSigningLog() }
-                        .buttonStyle(MenuBarTextActionStyle(color: .ksAccent))
+                        .buttonStyle(WorkspaceTextActionStyle(color: .ksAccent))
                 }
             }
             if entries.isEmpty {
@@ -753,7 +753,7 @@ struct MenuBarContentView: View {
                     .foregroundStyle(Color.ksMuted)
             } else {
                 ForEach(entries) { entry in
-                    Button(action: openSigningLog) {
+                    Button { openSigningLog(focusing: entry.id) } label: {
                         MenuBarSigningRow(entry: entry, showsDivider: entry.id != entries.last?.id)
                     }
                     .buttonStyle(WorkspaceSelectionStyle(selected: false))
@@ -762,7 +762,8 @@ struct MenuBarContentView: View {
         }
     }
 
-    private func openSigningLog() {
+    private func openSigningLog(focusing entryID: UUID? = nil) {
+        appState.focusedSigningLogEntryID = entryID
         appState.selectedSection = .logs
         dismissMenuBarPopover()
         onOpenMainWindow()
@@ -782,7 +783,7 @@ struct MenuBarContentView: View {
                 Spacer(minLength: 0)
                 if signingGrants.count > 1 {
                     Button("全部撤销") { revokeSigningGrants(nil) }
-                        .buttonStyle(MenuBarTextActionStyle(color: .ksDanger))
+                        .buttonStyle(WorkspaceTextActionStyle(color: .ksDanger))
                 }
             }
             .frame(minHeight: 28)
@@ -981,23 +982,6 @@ private struct MenuBarSectionHeader<Action: View>: View {
     }
 }
 
-private struct MenuBarTextActionStyle: ButtonStyle {
-    let color: Color
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var isHovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.ksLabel)
-            .foregroundStyle(isEnabled ? color : Color.ksMuted)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .opacity(configuration.isPressed ? 0.6 : (isHovered ? 0.78 : 1))
-            .contentShape(Rectangle())
-            .onHover { isHovered = $0 }
-    }
-}
-
 private struct MenuBarSigningGrantRow: View {
     let grant: ActiveSigningGrant
     let showsDivider: Bool
@@ -1039,7 +1023,7 @@ private struct MenuBarSigningGrantRow: View {
                     .frame(width: 1, height: 16)
                     .accessibilityHidden(true)
                 Button("撤销", action: revoke)
-                    .buttonStyle(MenuBarTextActionStyle(color: .ksDanger))
+                    .buttonStyle(WorkspaceTextActionStyle(color: .ksDanger))
                     .help("撤销后，下次签名会重新询问")
                     .accessibilityLabel("撤销临时放行")
             }

@@ -518,6 +518,7 @@ private struct SigningActivityRow: View {
                         .foregroundStyle(Color.ksMuted)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(target)
                 }
             }
             .layoutPriority(1)

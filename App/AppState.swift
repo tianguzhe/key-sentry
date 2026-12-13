@@ -193,6 +193,8 @@ public final class AppState {
     public var selectedKeyID: UUID?
     public var selectedHostID: UUID?
     public var selectedHostsTab: HostsSubTab = .hosts
+    /// One-shot request from the menu bar to reveal a signing record; the log view clears it once scrolled.
+    public var focusedSigningLogEntryID: UUID?
 
     /// The request currently shown to the user (head of `approvalQueue`).
     public var pendingApproval: SigningApprovalRequest?
@@ -609,6 +611,7 @@ public final class AppState {
         isUnlocked = false
         selectedKeyID = nil
         selectedHostID = nil
+        focusedSigningLogEntryID = nil
         isLocking = false
         await refreshScan()
     }

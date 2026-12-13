@@ -720,6 +720,26 @@ struct WorkspaceFieldGroup<Content: View>: View {
     }
 }
 
+/// Borderless text link (e.g. "撤销", "定位密钥"). Hover and press dim the label so it still reads as clickable
+/// without the weight of a bordered button. A font set on the label itself takes precedence over `font`.
+struct WorkspaceTextActionStyle: ButtonStyle {
+    let color: Color
+    var font: Font = .ksLabel
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(font)
+            .foregroundStyle(isEnabled ? color : Color.ksMuted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .opacity(configuration.isPressed ? 0.6 : (isHovered ? 0.78 : 1))
+            .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
+    }
+}
+
 struct WorkspaceSelectionStyle: ButtonStyle {
     var selected: Bool
     var listFocused: Bool?
