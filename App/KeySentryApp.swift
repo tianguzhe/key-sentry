@@ -785,8 +785,6 @@ struct MenuBarContentView: View {
                         .buttonStyle(MenuBarTextActionStyle(color: .ksDanger))
                 }
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("临时放行 \(signingGrants.count) 个")
             .frame(minHeight: 28)
             ForEach(signingGrants) { grant in
                 MenuBarSigningGrantRow(grant: grant, showsDivider: grant.id != signingGrants.last?.id) {
