@@ -1,18 +1,32 @@
-import AppKit
 import Foundation
-import KeySentryAgent
 import KeySentryAudit
 import KeySentryCore
-import Observation
-import ServiceManagement
-import SwiftUI
-import UserNotifications
 
 @MainActor
 public extension AppState {
     // MARK: - Risk Scanner & Remediation
 
+    /// Coalesces scans caused by a burst of metadata edits while keeping explicit scans immediate.
+    func scheduleScan(after delay: Duration = .milliseconds(250)) {
+        guard !isShuttingDown, !isLocking else { return }
+        scanScheduleTask?.cancel()
+        let session = vaultSessionGeneration
+        scanScheduleTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            scanScheduleTask = nil
+            guard isUnlocked, session == vaultSessionGeneration, !isLocking else { return }
+            await refreshScan()
+        }
+    }
+
     func refreshScan() async {
+        scanScheduleTask?.cancel()
+        scanScheduleTask = nil
         scanTask?.cancel()
         scanGeneration &+= 1
         let request = scanGeneration

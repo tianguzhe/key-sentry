@@ -5,8 +5,6 @@ import KeySentryAudit
 import KeySentryCore
 import Observation
 import ServiceManagement
-import SwiftUI
-import UserNotifications
 
 public enum SidebarSection: String, CaseIterable, Identifiable {
     case keys
@@ -291,6 +289,7 @@ public final class AppState {
     var vaultSessionGeneration: UInt64 = 0
     var pendingAuditEntries: [SigningAuditEntry] = []
     var scanTask: Task<(SecurityScanReport, (available: Bool, included: Bool)), Never>?
+    @ObservationIgnored var scanScheduleTask: Task<Void, Never>?
     var scanGeneration: UInt64 = 0
     var isShuttingDown = false
     var auditWrite: Task<Bool, Never>?
@@ -583,6 +582,8 @@ public final class AppState {
     public func lockVault(reason: String? = nil) async {
         guard !isLocking else { return }
         idleLock.cancel()
+        scanScheduleTask?.cancel()
+        scanScheduleTask = nil
         idleLockDeadline = nil
         isLocking = true
         busyEpoch &+= 1

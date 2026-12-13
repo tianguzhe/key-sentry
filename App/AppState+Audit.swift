@@ -1,11 +1,7 @@
-import AppKit
 import Foundation
 import KeySentryAgent
 import KeySentryAudit
 import KeySentryCore
-import Observation
-import ServiceManagement
-import SwiftUI
 import UserNotifications
 
 @MainActor

@@ -1,13 +1,6 @@
-import AppKit
 import Foundation
-import KeySentryAgent
-import KeySentryAudit
 import KeySentryCore
-import Observation
-import ServiceManagement
-import SwiftUI
 import UniformTypeIdentifiers
-import UserNotifications
 
 @MainActor
 public extension AppState {
@@ -28,7 +21,6 @@ public extension AppState {
         guard isUnlocked else { throw VaultError.locked }
         try store.validateExportDestination(url)
         let data = try format.encode(entries)
-        try store.validateExportDestination(url)
         try AtomicFileWriter.write(data, to: url, permissions: 0o600)
         showStatus("已导出 \(entries.count) 条签名记录：\(url.lastPathComponent)", revealing: url)
     }
@@ -58,7 +50,7 @@ public extension AppState {
             } catch {
                 errorBanner = "备份已导出到 \(url.lastPathComponent)，但未能记录备份时间：\(error.localizedDescription)"
             }
-            await refreshScan()
+            scheduleScan()
         }
     }
 

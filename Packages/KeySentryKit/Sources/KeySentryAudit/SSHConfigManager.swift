@@ -278,6 +278,10 @@ public enum SSHConfigManager {
 
     private static func identityReferences(from configURL: URL, includeManaged: Bool) throws -> [String: Set<String>] {
         let records = try configRecords(from: configURL, includeManaged: includeManaged)
+        return identityReferences(from: records)
+    }
+
+    private static func identityReferences(from records: [ConfigRecord]) -> [String: Set<String>] {
         var references: [String: Set<String>] = [:]
         for record in records where record.keyword == "identityfile" || record.keyword == "certificatefile" {
             guard let token = record.values.first else { continue }
@@ -476,7 +480,8 @@ public enum SSHConfigManager {
         if !owned && !allowWildcardActivation && hasWildcardManagedInclude(in: userRecords, sshDirectory: sshDirectory) {
             throw VaultError.ioFailed("现有 SSH 配置会通过通配 Include 立即载入此文件。请在 Agent 设置中确认启用。")
         }
-        let effectiveRecords = try userAndSystemRecords(from: userConfig)
+        let systemRecords = try configRecords(from: URL(fileURLWithPath: "/etc/ssh/ssh_config"), includeManaged: true)
+        let effectiveRecords = userRecords + systemRecords
         let dynamicIncludes = userRecords.filter { record in
             record.keyword == "include" && record.values.contains { $0.contains("%") || $0.contains("$") }
         }
@@ -530,9 +535,8 @@ public enum SSHConfigManager {
             }
         }
         // Only prune our generated filenames. A user-owned config can still point at a former managed public key.
-        if let existing = try? fm.contentsOfDirectory(at: pubDirectory, includingPropertiesForKeys: [.isRegularFileKey]),
-           let referenced = try? identityReferences(from: sshDirectory.appendingPathComponent("config"), includeManaged: false)
-        {
+        let referenced = identityReferences(from: userRecords)
+        if let existing = try? fm.contentsOfDirectory(at: pubDirectory, includingPropertiesForKeys: [.isRegularFileKey]) {
             for file in existing where !expectedPubFiles.contains(file.lastPathComponent) {
                 let name = file.lastPathComponent
                 let suffix = name.hasSuffix("-cert.pub") ? "-cert.pub" : ".pub"

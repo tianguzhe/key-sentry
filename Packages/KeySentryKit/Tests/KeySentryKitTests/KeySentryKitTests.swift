@@ -1937,7 +1937,7 @@ final class KeySentryKitTests: XCTestCase {
         let abortedAt = ContinuousClock.now
         aborted.interrupt()
         let abortWithdrawal = await events.next()
-        XCTAssertNotNil(abortWithdrawal, "the stream must deliver a withdrawal")
+        XCTAssertTrue(abortWithdrawal != nil, "the stream must deliver a withdrawal")
         XCTAssertNil(abortWithdrawal ?? nil)
         XCTAssertLessThan(ContinuousClock.now - abortedAt, .seconds(5))
         aborted.waitUntilExit()
@@ -1960,7 +1960,7 @@ final class KeySentryKitTests: XCTestCase {
         let timeoutPrompt = await events.next()
         XCTAssertEqual((timeoutPrompt ?? nil)?.source, "Terminal")
         let timeoutWithdrawal = await events.next()
-        XCTAssertNotNil(timeoutWithdrawal, "the stream must deliver a withdrawal")
+        XCTAssertTrue(timeoutWithdrawal != nil, "the stream must deliver a withdrawal")
         XCTAssertNil(timeoutWithdrawal ?? nil)
 
         // Decline: this waiter fails, and the same source stays quiet afterwards (IDE background fetches).
@@ -1972,7 +1972,7 @@ final class KeySentryKitTests: XCTestCase {
         let declinedResult = await declined
         XCTAssertFalse(declinedResult)
         let declineWithdrawal = await events.next()
-        XCTAssertNotNil(declineWithdrawal, "the stream must deliver a withdrawal")
+        XCTAssertTrue(declineWithdrawal != nil, "the stream must deliver a withdrawal")
         XCTAssertNil(declineWithdrawal ?? nil)
         let suppressed = await coordinator.awaitUnlock(for: editor, bindings: [])
         XCTAssertFalse(suppressed, "a declined source is not prompted again right away")

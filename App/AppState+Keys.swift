@@ -1,12 +1,14 @@
-import AppKit
 import Foundation
-import KeySentryAgent
-import KeySentryAudit
 import KeySentryCore
-import Observation
-import ServiceManagement
-import SwiftUI
-import UserNotifications
+
+struct ImportedKeyRequest: Sendable {
+    let material: ParsedPrivateKeyMaterial
+    let certificate: CertificateInfo?
+    let name: String
+    let category: KeyCategory
+    let policy: ApprovalPolicy
+    let sourcePath: String?
+}
 
 @MainActor
 public extension AppState {
@@ -45,7 +47,7 @@ public extension AppState {
                 try await updateVault { $0.keys.insert(key, at: 0) }
                 selectedKeyID = key.id
                 await syncAgentState()
-                await refreshScan()
+                scheduleScan()
                 statusBanner = "已生成 \(key.algorithm.displayName) 密钥「\(key.name)」并加密存入保险库"
             } catch {
                 errorBanner = error.localizedDescription
@@ -59,8 +61,27 @@ public extension AppState {
         name: String,
         category: KeyCategory,
         policy: ApprovalPolicy,
-        refreshAfterImport: Bool = true
+        refreshAfterImport: Bool = true,
+        syncAfterImport: Bool = true
     ) async throws -> (key: ManagedSSHKey, source: KeyFileSnapshot) {
+        let parsed = try await parsePrivateKeyFile(at: url, passphrase: passphrase)
+        let request = ImportedKeyRequest(
+            material: parsed.material,
+            certificate: parsed.certificate,
+            name: name.isEmpty ? url.lastPathComponent : name,
+            category: category,
+            policy: policy,
+            sourcePath: url.path
+        )
+        let stored = try await storeImportedKey(request, refreshAfterImport: refreshAfterImport, syncAfterImport: syncAfterImport)
+        return (stored, parsed.source)
+    }
+
+    internal func parsePrivateKeyFile(at url: URL, passphrase: String?) async throws -> (
+        material: ParsedPrivateKeyMaterial,
+        certificate: CertificateInfo?,
+        source: KeyFileSnapshot
+    ) {
         let (material, source) = try await Self.offMainActor {
             let (data, snapshot) = try KeyFileSnapshot.read(at: url, limit: AppState.maxImportedPrivateKeyBytes)
             return try (OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase), snapshot)
@@ -76,11 +97,7 @@ public extension AppState {
         {
             certInfo = parsedCert.info
         }
-
-        let stored = try await storeImportedKey(material, certificate: certInfo, name: name.isEmpty ? url.lastPathComponent : name,
-                                                category: category, policy: policy, sourcePath: url.path,
-                                                refreshAfterImport: refreshAfterImport)
-        return (stored, source)
+        return (material, certInfo, source)
     }
 
     /// Imports a private key pasted as text (e.g. copied from a password manager). Same parsing and vault
@@ -91,42 +108,57 @@ public extension AppState {
     {
         let data = Data(text.utf8)
         let material = try await Self.offMainActor { try OpenSSHKeyCodec.importPrivateKey(data, passphrase: passphrase) }
-        return try await storeImportedKey(material, certificate: nil, name: name.isEmpty ? "粘贴的私钥" : name,
-                                          category: category, policy: policy, sourcePath: nil, refreshAfterImport: true)
+        let request = ImportedKeyRequest(material: material, certificate: nil, name: name.isEmpty ? "粘贴的私钥" : name,
+                                         category: category, policy: policy, sourcePath: nil)
+        return try await storeImportedKey(request, refreshAfterImport: true, syncAfterImport: true)
     }
 
     /// Returns the vault's existing key when the fingerprint is already stored (name and category are then ignored).
-    internal func storeImportedKey(_ material: ParsedPrivateKeyMaterial, certificate certInfo: CertificateInfo?,
-                                   name: String, category: KeyCategory, policy: ApprovalPolicy, sourcePath: String?,
-                                   refreshAfterImport: Bool) async throws -> ManagedSSHKey
+    internal func storeImportedKey(_ request: ImportedKeyRequest, refreshAfterImport: Bool,
+                                   syncAfterImport: Bool) async throws -> ManagedSSHKey
     {
-        if let existing = payload.keys.first(where: { $0.fingerprintSHA256 == material.fingerprintSHA256 }) {
-            return existing
-        }
+        let stored = try await storeImportedKeys([request], refreshAfterImport: refreshAfterImport,
+                                                 syncAfterImport: syncAfterImport).first
+        guard let stored else { throw VaultError.ioFailed("导入的密钥未能写入保险库") }
+        return stored
+    }
 
-        let key = ManagedSSHKey(
-            name: name,
-            comment: material.comment,
-            category: category,
-            algorithm: material.algorithm,
-            fingerprintSHA256: material.fingerprintSHA256,
-            publicKeyLine: material.publicKeyLine,
-            publicKeyBlob: material.publicKeyBlob,
-            privateKeyOpenSSH: material.normalizedOpenSSHPEM,
-            certificate: certInfo,
-            approvalPolicy: policy,
-            sourcePath: sourcePath
-        )
-        // Re-check inside the vault actor: another import of the same key may have completed while this one was
-        // decrypting off the main actor.
-        try await updateVault { p in
-            guard !p.keys.contains(where: { $0.fingerprintSHA256 == key.fingerprintSHA256 }) else { return }
-            p.keys.insert(key, at: 0)
+    internal func storeImportedKeys(_ requests: [ImportedKeyRequest], refreshAfterImport: Bool,
+                                    syncAfterImport: Bool) async throws -> [ManagedSSHKey]
+    {
+        guard !requests.isEmpty else { return [] }
+        var fingerprints = Set(payload.keys.map(\.fingerprintSHA256))
+        let newKeys = requests.compactMap { request -> ManagedSSHKey? in
+            guard fingerprints.insert(request.material.fingerprintSHA256).inserted else { return nil }
+            return ManagedSSHKey(
+                name: request.name,
+                comment: request.material.comment,
+                category: request.category,
+                algorithm: request.material.algorithm,
+                fingerprintSHA256: request.material.fingerprintSHA256,
+                publicKeyLine: request.material.publicKeyLine,
+                publicKeyBlob: request.material.publicKeyBlob,
+                privateKeyOpenSSH: request.material.normalizedOpenSSHPEM,
+                certificate: request.certificate,
+                approvalPolicy: request.policy,
+                sourcePath: request.sourcePath
+            )
         }
-        let stored = payload.keys.first { $0.fingerprintSHA256 == key.fingerprintSHA256 } ?? key
-        selectedKeyID = stored.id
-        await syncAgentState()
-        if refreshAfterImport { await refreshScan() }
+        // Re-check inside the vault actor so a concurrent import cannot insert the same fingerprint twice.
+        try await updateVault { p in
+            for key in newKeys where !p.keys.contains(where: { $0.fingerprintSHA256 == key.fingerprintSHA256 }) {
+                p.keys.insert(key, at: 0)
+            }
+        }
+        let stored = try requests.map { request in
+            guard let key = payload.keys.first(where: { $0.fingerprintSHA256 == request.material.fingerprintSHA256 }) else {
+                throw VaultError.ioFailed("导入的密钥未能写入保险库")
+            }
+            return key
+        }
+        selectedKeyID = stored.last?.id
+        if syncAfterImport { await syncAgentState() }
+        if refreshAfterImport { scheduleScan() }
         return stored
     }
 
@@ -151,7 +183,7 @@ public extension AppState {
             }
         }
         await syncAgentState()
-        await refreshScan()
+        scheduleScan()
         statusBanner = "已关联 OpenSSH CA 证书（Key ID：\(parsed.info.keyID)）"
     }
 
@@ -165,7 +197,7 @@ public extension AppState {
                 p.keys[index].updatedAt = Date()
             }
             await syncAgentState()
-            await refreshScan()
+            scheduleScan()
             return true
         } catch {
             errorBanner = error.localizedDescription
@@ -209,7 +241,7 @@ public extension AppState {
             }
             if selectedKeyID == keyID { selectedKeyID = payload.keys.first?.id }
             await syncAgentState()
-            await refreshScan()
+            scheduleScan()
             statusBanner = "已从保险库删除密钥"
         } catch {
             errorBanner = error.localizedDescription
@@ -252,7 +284,7 @@ public extension AppState {
             }
             selectedKeyID = newKey.id
             await syncAgentState()
-            await refreshScan()
+            scheduleScan()
             statusBanner = "已生成 ECDSA P-384 替代密钥「\(newKey.name)」并创建轮换进度清单（\(plan.progressText)）"
         } catch {
             errorBanner = error.localizedDescription

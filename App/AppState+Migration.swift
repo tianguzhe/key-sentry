@@ -1,12 +1,6 @@
-import AppKit
 import Foundation
-import KeySentryAgent
 import KeySentryAudit
 import KeySentryCore
-import Observation
-import ServiceManagement
-import SwiftUI
-import UserNotifications
 
 @MainActor
 extension AppState {
@@ -39,26 +33,52 @@ extension AppState {
         return await withBusy {
             var result = LocalMigrationResult()
             result.importedPaths = previousPaths.filter { id in payload.keys.contains { $0.id == id.value } }
+            var preparedKeys: [(item: DiscoveredLocalKey, request: ImportedKeyRequest)] = []
+            var existingFingerprints = Set(payload.keys.map(\.fingerprintSHA256))
             for item in keys {
                 guard isUnlocked, session == vaultSessionGeneration else { break }
                 let path = item.fileURL.path
                 do {
-                    let existingIDs = Set(payload.keys.map(\.id))
                     let name = (customNames[path] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     let finalName = name.isEmpty ? item.fileName : name
                     let lower = "\(finalName) \(item.metadata.comment)".lowercased()
                     let cat: KeyCategory = lower.contains("git") ? .git : (lower.contains("work") || lower.contains("prod") ? .work : .vps)
                     let pass = passphrases[path]
-                    let imported = try await importPrivateKeyFile(
-                        url: item.fileURL, passphrase: pass?.isEmpty == false ? pass : nil, name: finalName,
-                        category: cat, policy: cat.isHighValue ? .alwaysAsk : .approveForMinutes(5), refreshAfterImport: false
-                    )
-                    result.importedPaths[Self.identityPath(path)] = imported.key.id
-                    if existingIDs.contains(imported.key.id) { result.skippedKeys += 1 }
-                    else { result.importedKeys += 1 }
+                    let parsed = try await parsePrivateKeyFile(at: item.fileURL, passphrase: pass?.isEmpty == false ? pass : nil)
+                    preparedKeys.append((item, ImportedKeyRequest(
+                        material: parsed.material,
+                        certificate: parsed.certificate,
+                        name: finalName,
+                        category: cat,
+                        policy: cat.isHighValue ? .alwaysAsk : .approveForMinutes(5),
+                        sourcePath: path
+                    )))
+                    if existingFingerprints.insert(parsed.material.fingerprintSHA256).inserted {
+                        result.importedKeys += 1
+                    } else {
+                        result.skippedKeys += 1
+                    }
                 } catch {
                     result.failedKeys.append(item)
                     result.issues.append("\(item.fileName)：\(error.localizedDescription)")
+                }
+            }
+            if !preparedKeys.isEmpty {
+                do {
+                    let stored = try await storeImportedKeys(preparedKeys.map(\.request), refreshAfterImport: false,
+                                                             syncAfterImport: false)
+                    let storedByFingerprint = Dictionary(stored.map { ($0.fingerprintSHA256, $0.id) },
+                                                         uniquingKeysWith: { first, _ in first })
+                    for prepared in preparedKeys {
+                        if let keyID = storedByFingerprint[prepared.request.material.fingerprintSHA256] {
+                            result.importedPaths[Self.identityPath(prepared.item.fileURL.path)] = keyID
+                        }
+                    }
+                } catch {
+                    result.importedKeys = 0
+                    result.skippedKeys = 0
+                    result.failedKeys.append(contentsOf: preparedKeys.map(\.item))
+                    result.issues.append("批量写入密钥失败：\(error.localizedDescription)")
                 }
             }
             if importHosts, isUnlocked, session == vaultSessionGeneration {
@@ -66,6 +86,8 @@ extension AppState {
                     let entries = try SSHConfigManager.readExistingHosts(from: KeySentryPaths.sshConfigURL, includeManaged: false)
                     var seen = Set<String>()
                     let failedPaths = Set(result.failedKeys.map { Self.identityPath($0.fileURL.path) })
+                    var preview = payload
+                    var preparedHosts: [(entry: ParsedSSHHostEntry, host: ManagedHost)] = []
                     for entry in entries {
                         let alias = entry.alias.lowercased()
                         guard onlyHostAliases?.contains(alias) ?? true else { continue }
@@ -84,11 +106,25 @@ extension AppState {
                                                    port: entry.port, keyID: keyID, serverAliveInterval: entry.serverAliveInterval,
                                                    serverAliveCountMax: entry.serverAliveCountMax)
                             host.inheritsSSHConfig = true
-                            try await updateVault { [host] payload in try payload.saveHost(host) }
-                            result.importedHosts += 1
+                            try preview.saveHost(host)
+                            preparedHosts.append((entry, host))
                         } catch {
                             result.failedHostAliases.insert(alias)
                             result.issues.append("主机 \(entry.alias)：\(error.localizedDescription)")
+                        }
+                    }
+                    if !preparedHosts.isEmpty {
+                        let hostsToWrite = preparedHosts
+                        do {
+                            try await updateVault { payload in
+                                for prepared in hostsToWrite { try payload.saveHost(prepared.host) }
+                            }
+                            result.importedHosts += hostsToWrite.count
+                        } catch {
+                            for prepared in hostsToWrite {
+                                result.failedHostAliases.insert(prepared.entry.alias.lowercased())
+                                result.issues.append("主机 \(prepared.entry.alias)：\(error.localizedDescription)")
+                            }
                         }
                     }
                     result.skippedHosts += onlyHostAliases?.subtracting(seen).count ?? 0
@@ -109,7 +145,7 @@ extension AppState {
             case let .savedPendingSync(reason), let .failed(reason): result.issues.append(reason)
             }
             guard isCurrent(session) else { return result }
-            await refreshScan()
+            scheduleScan()
             return result
         }
     }
