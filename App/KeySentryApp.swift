@@ -601,7 +601,7 @@ struct MenuBarContentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: appState.isUnlocked ? "lock.open" : "lock")
                     .font(.system(size: 16, weight: .medium))
@@ -678,7 +678,27 @@ struct MenuBarContentView: View {
                 recentSigningList
             }
 
-            WorkspaceSheetFooter {
+            menuBarFooter
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 18)
+        .padding(.bottom, 10)
+        .frame(width: Self.menuBarPopoverWidth)
+        .background(Color.ksSurface)
+        // Grants live in the agent and expire on their own, so poll only while the popover is open; the task is
+        // cancelled when it closes. Locking clears the agent's cache, and the list is hidden while locked.
+        .task(id: appState.isUnlocked) {
+            while !Task.isCancelled {
+                signingGrants = appState.isUnlocked ? await appState.agentServer.coordinator.activeSigningGrants() : []
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private var menuBarFooter: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(Color.ksLine).frame(height: 1).accessibilityHidden(true)
+            HStack(spacing: 8) {
                 Menu("更多", systemImage: "ellipsis.circle") {
                     Button("退出 KeySentry") {
                         onExplicitQuit()
@@ -709,17 +729,8 @@ struct MenuBarContentView: View {
                 }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
             }
-        }
-        .padding(18)
-        .frame(width: Self.menuBarPopoverWidth)
-        .background(Color.ksSurface)
-        // Grants live in the agent and expire on their own, so poll only while the popover is open; the task is
-        // cancelled when it closes. Locking clears the agent's cache, and the list is hidden while locked.
-        .task(id: appState.isUnlocked) {
-            while !Task.isCancelled {
-                signingGrants = appState.isUnlocked ? await appState.agentServer.coordinator.activeSigningGrants() : []
-                try? await Task.sleep(for: .seconds(2))
-            }
+            .buttonStyle(WorkspaceButtonStyle())
+            .padding(.top, 7)
         }
     }
 
@@ -765,8 +776,8 @@ struct MenuBarContentView: View {
                     .foregroundStyle(Color.ksWarning)
                     .frame(width: 22)
                     .accessibilityHidden(true)
-                Text(signingGrants.count.formatted())
-                    .font(.ksDetail.weight(.semibold).monospacedDigit())
+                Text("\(signingGrants.count.formatted()) 个授权")
+                    .font(.ksDetail.weight(.semibold))
                     .foregroundStyle(Color.ksMuted)
                 Spacer(minLength: 0)
                 if signingGrants.count > 1 {
