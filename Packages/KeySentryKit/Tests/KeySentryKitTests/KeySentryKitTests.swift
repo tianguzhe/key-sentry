@@ -1649,25 +1649,26 @@ final class KeySentryKitTests: XCTestCase {
     func testIdleLockWarnsBeforeLockingAndRescheduleCancelsWarning() async throws {
         let idleLock = VaultIdleLock()
         var events = [String]()
-        idleLock.schedule(after: .milliseconds(120), warnBefore: .milliseconds(80), warn: { events.append("warn") }) {
+        // Checkpoints sit >= 200ms away from every deadline: shared CI runners routinely overshoot sleeps by 50ms+.
+        idleLock.schedule(after: .milliseconds(600), warnBefore: .milliseconds(400), warn: { events.append("warn") }) {
             events.append("lock")
         }
-        try await Task.sleep(for: .milliseconds(70))
+        try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(events, ["warn"])
-        try await Task.sleep(for: .milliseconds(150))
+        try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(events, ["warn", "lock"])
 
         // Activity after the warning pushes the deadline out; neither the old lock nor a second warning fires early.
         events.removeAll()
-        idleLock.schedule(after: .milliseconds(200), warnBefore: .milliseconds(100), warn: { events.append("warn1") }) {
+        idleLock.schedule(after: .milliseconds(600), warnBefore: .milliseconds(400), warn: { events.append("warn1") }) {
             events.append("lock1")
         }
-        try await Task.sleep(for: .milliseconds(150))
+        try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(events, ["warn1"])
-        idleLock.schedule(after: .milliseconds(1000), warnBefore: .milliseconds(100), warn: { events.append("warn2") }) {
+        idleLock.schedule(after: .seconds(3), warnBefore: .milliseconds(100), warn: { events.append("warn2") }) {
             events.append("lock2")
         }
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(500))
         XCTAssertEqual(events, ["warn1"])
         idleLock.cancel()
 
@@ -1676,7 +1677,7 @@ final class KeySentryKitTests: XCTestCase {
         idleLock.schedule(after: .milliseconds(30), warnBefore: .seconds(60), warn: { events.append("warn") }) {
             events.append("lock")
         }
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(events, ["warn", "lock"])
     }
 
