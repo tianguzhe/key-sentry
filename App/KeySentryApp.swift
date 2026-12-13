@@ -754,7 +754,7 @@ struct MenuBarContentView: View {
             } else {
                 ForEach(entries) { entry in
                     Button(action: openSigningLog) {
-                        MenuBarSigningRow(entry: entry)
+                        MenuBarSigningRow(entry: entry, showsDivider: entry.id != entries.last?.id)
                     }
                     .buttonStyle(WorkspaceSelectionStyle(selected: false))
                 }
@@ -789,7 +789,7 @@ struct MenuBarContentView: View {
             .accessibilityLabel("临时放行 \(signingGrants.count) 个")
             .frame(minHeight: 28)
             ForEach(signingGrants) { grant in
-                MenuBarSigningGrantRow(grant: grant) {
+                MenuBarSigningGrantRow(grant: grant, showsDivider: grant.id != signingGrants.last?.id) {
                     revokeSigningGrants([grant.id])
                 }
             }
@@ -855,6 +855,7 @@ struct MenuBarContentView: View {
 /// line, while the timestamp occupies a fixed trailing column so rows scan consistently.
 private struct MenuBarSigningRow: View {
     let entry: SigningAuditEntry
+    let showsDivider: Bool
 
     var body: some View {
         let detail = entry.parsedDetail
@@ -920,7 +921,9 @@ private struct MenuBarSigningRow: View {
         .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.ksLine.opacity(0.6)).frame(height: 1)
+            if showsDivider {
+                Rectangle().fill(Color.ksLine.opacity(0.6)).frame(height: 1)
+            }
         }
         .contentShape(Rectangle())
         .help(detail.processChain.joined(separator: " ← "))
@@ -999,6 +1002,7 @@ private struct MenuBarTextActionStyle: ButtonStyle {
 
 private struct MenuBarSigningGrantRow: View {
     let grant: ActiveSigningGrant
+    let showsDivider: Bool
     let revoke: () -> Void
 
     var body: some View {
@@ -1026,20 +1030,27 @@ private struct MenuBarSigningGrantRow: View {
 
             Spacer(minLength: 2)
 
-            Text(timerInterval: Date.now ... max(Date.now, grant.expiresAt), countsDown: true)
-                .font(.ksDetail.monospacedDigit())
-                .foregroundStyle(Color.ksMuted)
-                .fixedSize()
-                .frame(width: 52, alignment: .trailing)
-
-            Button("撤销", action: revoke)
-                .buttonStyle(MenuBarTextActionStyle(color: .ksDanger))
-                .help("撤销后，下次签名会重新询问")
-                .accessibilityLabel("撤销临时放行")
+            HStack(spacing: 8) {
+                Text(timerInterval: Date.now ... max(Date.now, grant.expiresAt), countsDown: true)
+                    .font(.ksDetail.monospacedDigit())
+                    .foregroundStyle(Color.ksMuted)
+                    .fixedSize()
+                    .frame(width: 52, alignment: .trailing)
+                Rectangle()
+                    .fill(Color.ksLine)
+                    .frame(width: 1, height: 16)
+                    .accessibilityHidden(true)
+                Button("撤销", action: revoke)
+                    .buttonStyle(MenuBarTextActionStyle(color: .ksDanger))
+                    .help("撤销后，下次签名会重新询问")
+                    .accessibilityLabel("撤销临时放行")
+            }
         }
         .padding(.vertical, 9)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.ksLine.opacity(0.6)).frame(height: 1)
+            if showsDivider {
+                Rectangle().fill(Color.ksLine.opacity(0.6)).frame(height: 1)
+            }
         }
     }
 }
