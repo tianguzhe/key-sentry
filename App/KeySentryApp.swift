@@ -668,8 +668,10 @@ struct MenuBarContentView: View {
                         .foregroundStyle(Color.ksWarning)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 5)
+                        .padding(.horizontal, Self.rowHighlightOutset)
                 }
                 .buttonStyle(WorkspaceSelectionStyle(selected: false))
+                .padding(.horizontal, -Self.rowHighlightOutset)
                 .help("打开「备份与导出」")
             }
 
@@ -736,6 +738,7 @@ struct MenuBarContentView: View {
 
     private static let menuBarPopoverWidth: CGFloat = 400
     private static let recentSigningLimit = 5
+    private static let rowHighlightOutset: CGFloat = 8
 
     /// The latest signing requests, so "who just used my key" is answered without opening the main window.
     private var recentSigningList: some View {
@@ -755,8 +758,12 @@ struct MenuBarContentView: View {
                 ForEach(entries) { entry in
                     Button { openSigningLog(focusing: entry.id) } label: {
                         MenuBarSigningRow(entry: entry, showsDivider: entry.id != entries.last?.id)
+                            .padding(.horizontal, Self.rowHighlightOutset)
                     }
                     .buttonStyle(WorkspaceSelectionStyle(selected: false))
+                    // Bleed the hover highlight past the text column so content keeps its alignment with the
+                    // section header while the highlight no longer hugs the icon and timestamp.
+                    .padding(.horizontal, -Self.rowHighlightOutset)
                 }
             }
         }
@@ -835,6 +842,8 @@ struct MenuBarContentView: View {
                                 .font(.ksDetail)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.vertical, 5)
+                                // Inset rather than bleed: the ScrollView clips anything drawn past its edges.
+                                .padding(.horizontal, Self.rowHighlightOutset)
                             }
                             .buttonStyle(WorkspaceSelectionStyle(selected: false))
                         }
