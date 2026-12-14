@@ -13,7 +13,7 @@ let package = Package(
     targets: [
         .target(
             name: "CArgon2",
-            exclude: ["LICENSE"],
+            exclude: ["LICENSE", "UPSTREAM.md"],
             publicHeadersPath: "include",
             cSettings: [
                 .define("ARGON2_NO_THREADS"),
@@ -22,7 +22,7 @@ let package = Package(
         ),
         .target(
             name: "CBcryptPBKDF",
-            exclude: ["LICENSE"],
+            exclude: ["LICENSE", "UPSTREAM.md"],
             publicHeadersPath: "include"
         ),
         .target(
