@@ -16,6 +16,31 @@ public struct SigningCallerIdentity: Codable, Hashable, Sendable {
     }
 }
 
+public enum AuditEventKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case sshSigning
+    case secretBroker
+    case sshCertificate
+    case remotePasskey
+
+    public var label: String {
+        switch self {
+        case .sshSigning: "SSH 签名"
+        case .secretBroker: "凭据代发"
+        case .sshCertificate: "SSH 证书"
+        case .remotePasskey: "远程 Passkey"
+        }
+    }
+
+    public var icon: String {
+        switch self {
+        case .sshSigning: "key"
+        case .secretBroker: "network.badge.shield.half.filled"
+        case .sshCertificate: "checkmark.seal"
+        case .remotePasskey: "person.badge.key"
+        }
+    }
+}
+
 public enum SigningPurpose: String, Codable, Sendable {
     case sshLogin
     case gitSignature
@@ -213,6 +238,8 @@ public struct SigningAuditContext: Codable, Sendable, Equatable {
 public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var id: UUID
     public var timestamp: Date
+    /// Broad capability domain for multi-event audit logs; defaults to `.sshSigning` for pre-existing records.
+    public var eventKind: AuditEventKind
     public var keyID: UUID?
     public var keyName: String
     public var keyFingerprint: String
@@ -234,9 +261,16 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     /// Structured request facts; nil on entries recorded before it was introduced.
     public var context: SigningAuditContext?
 
+    private enum CodingKeys: String, CodingKey {
+        case id, timestamp, eventKind, keyID, keyName, keyFingerprint, callerProcess, callerPath
+        case callerChain, callerPID, decision, targetHost, purpose, verifiedCaller
+        case usesDefaultSSHConfig, sourceApplication, context
+    }
+
     public init(
         id: UUID = UUID(),
         timestamp: Date = Date(),
+        eventKind: AuditEventKind = .sshSigning,
         keyID: UUID?,
         keyName: String,
         keyFingerprint: String,
@@ -254,6 +288,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     ) {
         self.id = id
         self.timestamp = timestamp
+        self.eventKind = eventKind
         self.keyID = keyID
         self.keyName = keyName
         self.keyFingerprint = keyFingerprint
@@ -270,9 +305,35 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         self.context = context
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        // Missing on pre-existing vaults; unrecognized future event kinds fall back cleanly so logs stay readable.
+        eventKind = (try? c.decodeIfPresent(AuditEventKind.self, forKey: .eventKind)) ?? .sshSigning
+        keyID = try c.decodeIfPresent(UUID.self, forKey: .keyID)
+        keyName = try c.decode(String.self, forKey: .keyName)
+        keyFingerprint = try c.decode(String.self, forKey: .keyFingerprint)
+        callerProcess = try c.decode(String.self, forKey: .callerProcess)
+        callerPath = try c.decode(String.self, forKey: .callerPath)
+        callerChain = try c.decode(String.self, forKey: .callerChain)
+        callerPID = try c.decode(Int32.self, forKey: .callerPID)
+        decision = try c.decode(SigningDecision.self, forKey: .decision)
+        targetHost = try c.decodeIfPresent(String.self, forKey: .targetHost)
+        purpose = try c.decodeIfPresent(SigningPurpose.self, forKey: .purpose)
+        verifiedCaller = try c.decodeIfPresent(SigningCallerIdentity.self, forKey: .verifiedCaller)
+        usesDefaultSSHConfig = try c.decodeIfPresent(Bool.self, forKey: .usesDefaultSSHConfig)
+        sourceApplication = try c.decodeIfPresent(String.self, forKey: .sourceApplication)
+        context = try c.decodeIfPresent(SigningAuditContext.self, forKey: .context)
+    }
+
     /// Returns `targetHost` if stored structurally, or falls back to extracting a `user@host[:port]` token from
     /// legacy `callerChain` entries persisted before `targetHost` was added.
     public var resolvedTargetHost: String? {
+        if eventKind != .sshSigning {
+            let raw = targetHost?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return raw.isEmpty ? nil : raw
+        }
         guard purpose == nil || purpose == .sshLogin else { return nil }
         if let raw = targetHost?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty,

@@ -32,7 +32,7 @@ public extension AppState {
             return
         }
         await withBusy {
-            guard await flushPendingAuditNow() else {
+            guard await flushPendingAuditNow(persistVaultMetadata: true) else {
                 errorBanner = "签名审计保存失败，暂不能导出保险库。"
                 return
             }
@@ -57,7 +57,7 @@ public extension AppState {
     func importEncryptedVault(from url: URL, password: String) async throws {
         clearBanners()
         try await withBusy {
-            guard await flushPendingAuditNow() else {
+            guard await flushPendingAuditNow(persistVaultMetadata: true) else {
                 throw VaultError.ioFailed("签名审计保存失败，暂不能合并备份")
             }
             let gen = vaultSessionGeneration

@@ -8,8 +8,18 @@ private struct AuditJournalPayload: Codable, Sendable {
     let entries: [SigningAuditEntry]
 }
 
+private struct AuditLogPayload: Codable, Sendable {
+    let version: Int
+    let vaultID: UUID
+    let entries: [SigningAuditEntry]
+}
+
 public actor VaultStore {
-    public let vaultURL: URL
+    /// Maximum entries kept in the independent encrypted rolling audit log (`vault.ks.audit-log`).
+    public static let maxAuditLogEntries = 2000
+
+    public nonisolated let vaultURL: URL
+    public nonisolated let auditLogURL: URL
     public let kdfParameters: Argon2Parameters
 
     private let auditJournalURL: URL
@@ -20,10 +30,12 @@ public actor VaultStore {
     private var activeKDF: Argon2Parameters?
     private var activeKey: SymmetricKey?
     private var payload: VaultPayload?
+    private var cachedAuditLog: [SigningAuditEntry]?
 
     public init(vaultURL: URL = KeySentryPaths.vaultFileURL, kdfParameters: Argon2Parameters = .standard) {
         let resolvedVaultURL = vaultURL.resolvingSymlinksInPath().standardizedFileURL
         self.vaultURL = resolvedVaultURL
+        auditLogURL = resolvedVaultURL.appendingPathExtension("audit-log")
         self.kdfParameters = kdfParameters
         auditJournalURL = resolvedVaultURL.appendingPathExtension("audit-journal")
         biometricWrapURL = resolvedVaultURL.appendingPathExtension("touchid")
@@ -90,6 +102,7 @@ public actor VaultStore {
         activeKey = key
         writerLease = lease
         payload = opened
+        cachedAuditLog = nil
         return opened
     }
 
@@ -123,7 +136,7 @@ public actor VaultStore {
             purpose: "audit-journal",
             kdf: activeKDF
         )
-        try writeEnvelope(envelope, to: auditJournalURL)
+        try writeEnvelope(envelope, to: auditJournalURL, allowProtectedInternal: true)
     }
 
     public func readAuditJournal() throws -> [SigningAuditEntry] {
@@ -152,10 +165,144 @@ public actor VaultStore {
         try OpenSSHKeyCodec.secureDeleteFile(at: auditJournalURL)
     }
 
+    // MARK: Independent Rolling Audit Log
+
+    /// Reads the independent encrypted rolling audit log (`vault.ks.audit-log`) without touching `vault.ks`.
+    public func readAuditLog() throws -> [SigningAuditEntry] {
+        guard let activeKey, let vaultID else { throw VaultError.locked }
+        if let cachedAuditLog { return cachedAuditLog }
+        let entries = try readAuditLogFromDisk(symmetricKey: activeKey, vaultID: vaultID)
+        cachedAuditLog = entries
+        return entries
+    }
+
+    /// Replaces the independent rolling audit log on disk, capping at `maxAuditLogEntries` without rewriting `vault.ks`.
+    public func writeAuditLog(_ entries: [SigningAuditEntry]) throws {
+        guard let activeKey, let salt, let vaultID else { throw VaultError.locked }
+        let normalized = Self.mergeAuditEntries([], into: entries)
+        try writeAuditLogToDisk(normalized, symmetricKey: activeKey, salt: salt, vaultID: vaultID, kdf: activeKDF ?? kdfParameters)
+        cachedAuditLog = normalized
+    }
+
+    /// Prepends newly recorded audit entries (ordered oldest → newest) into the rolling encrypted audit log
+    /// without re-encrypting `vault.ks`.
+    @discardableResult
+    public func appendAuditEntries(_ newEntries: [SigningAuditEntry]) throws -> [SigningAuditEntry] {
+        guard let activeKey, let salt, let vaultID else { throw VaultError.locked }
+        let existing = try readAuditLog()
+        guard !newEntries.isEmpty else { return existing }
+        let merged = Self.mergeAuditEntries(newEntries, into: existing)
+        try writeAuditLogToDisk(merged, symmetricKey: activeKey, salt: salt, vaultID: vaultID, kdf: activeKDF ?? kdfParameters)
+        cachedAuditLog = merged
+        return merged
+    }
+
+    public func clearAuditLog() throws {
+        cachedAuditLog = nil
+        guard FileManager.default.fileExists(atPath: auditLogURL.path) else { return }
+        try OpenSSHKeyCodec.secureDeleteFile(at: auditLogURL)
+    }
+
+    /// Loads the rolling audit log and performs one-time migration of legacy `VaultPayload.auditLog` entries and
+    /// crash-recovery `vault.ks.audit-journal` entries into `vault.ks.audit-log`.
+    public func loadAndMigrateAuditLog() throws -> (entries: [SigningAuditEntry], recoveredEntries: [SigningAuditEntry]) {
+        guard var current = payload, let activeKey, let salt, let vaultID else { throw VaultError.locked }
+        let stored = try readAuditLogFromDisk(symmetricKey: activeKey, vaultID: vaultID)
+        let journal = try readAuditJournal()
+        let legacy = current.auditLog
+
+        let knownIDs = Set(stored.map(\.id)).union(legacy.map(\.id))
+        let recovered = journal.filter { !knownIDs.contains($0.id) }
+        // Preserve stored entries first, then older legacy entries, then prepend recovered journal entries.
+        let combinedExisting = Self.mergeAuditEntries([], into: stored + legacy)
+        let merged = Self.mergeAuditEntries(recovered, into: combinedExisting)
+
+        let needsAuditLogWrite = !legacy.isEmpty || !recovered.isEmpty
+        if needsAuditLogWrite {
+            try writeAuditLogToDisk(merged, symmetricKey: activeKey, salt: salt, vaultID: vaultID, kdf: activeKDF ?? kdfParameters)
+        }
+        if !journal.isEmpty {
+            try clearAuditJournal()
+        }
+        if !legacy.isEmpty {
+            current.auditLog = []
+            current.updatedAt = Date()
+            let envelope = try VaultCrypto.sealWithKey(
+                payload: current,
+                symmetricKey: activeKey,
+                salt: salt,
+                vaultID: vaultID,
+                kdf: activeKDF ?? kdfParameters
+            )
+            try writeEnvelope(envelope)
+            payload = current
+        }
+        cachedAuditLog = merged
+        return (merged, recovered)
+    }
+
+    private func readAuditLogFromDisk(symmetricKey: SymmetricKey, vaultID: UUID) throws -> [SigningAuditEntry] {
+        guard FileManager.default.fileExists(atPath: auditLogURL.path) else { return [] }
+        let envelope = try readEnvelope(from: auditLogURL)
+        guard envelope.vaultID == vaultID else {
+            throw VaultError.invalidEnvelope("审计日志不属于当前保险库")
+        }
+        let data = try VaultCrypto.openDataWithKey(
+            envelope: envelope,
+            symmetricKey: symmetricKey,
+            expectedPurpose: "audit-log"
+        )
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let log = try decoder.decode(AuditLogPayload.self, from: data)
+        guard log.version == 1, log.vaultID == vaultID, log.entries.count <= Self.maxAuditLogEntries else {
+            throw VaultError.invalidEnvelope("审计日志版本或大小无效")
+        }
+        return log.entries
+    }
+
+    private func writeAuditLogToDisk(
+        _ entries: [SigningAuditEntry],
+        symmetricKey: SymmetricKey,
+        salt: Data,
+        vaultID: UUID,
+        kdf: Argon2Parameters
+    ) throws {
+        let logPayload = AuditLogPayload(version: 1, vaultID: vaultID, entries: Array(entries.prefix(Self.maxAuditLogEntries)))
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        let envelope = try VaultCrypto.sealDataWithKey(
+            encoder.encode(logPayload),
+            symmetricKey: symmetricKey,
+            salt: salt,
+            vaultID: vaultID,
+            purpose: "audit-log",
+            kdf: kdf
+        )
+        try writeEnvelope(envelope, to: auditLogURL, allowProtectedInternal: true)
+    }
+
+    private static func mergeAuditEntries(_ newChronological: [SigningAuditEntry], into existingNewestFirst: [SigningAuditEntry]) -> [SigningAuditEntry] {
+        var seen = Set<UUID>()
+        var deduplicated: [SigningAuditEntry] = []
+        deduplicated.reserveCapacity(min(Self.maxAuditLogEntries, newChronological.count + existingNewestFirst.count))
+        for entry in newChronological.reversed() + existingNewestFirst where seen.insert(entry.id).inserted {
+            deduplicated.append(entry)
+        }
+        // Stable sort preserves insertion recency when timestamps tie (e.g. rapid bursts or unit tests).
+        deduplicated.sort { $0.timestamp > $1.timestamp }
+        if deduplicated.count > Self.maxAuditLogEntries {
+            deduplicated.removeSubrange(Self.maxAuditLogEntries...)
+        }
+        return deduplicated
+    }
+
     public func createNew(masterPassword: String) throws -> VaultPayload {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         guard !isInitialized else { throw VaultError.alreadyExists }
         try clearAuditJournal()
+        try clearAuditLog()
         try disableBiometricUnlock()
         let id = UUID()
         let salt = try VaultCrypto.randomBytes(16)
@@ -175,6 +322,7 @@ public actor VaultStore {
         activeKey = key
         writerLease = lease
         payload = initial
+        cachedAuditLog = []
         return initial
     }
 
@@ -188,6 +336,7 @@ public actor VaultStore {
         activeKey = key
         writerLease = lease
         payload = opened
+        cachedAuditLog = nil
         return opened
     }
 
@@ -197,6 +346,7 @@ public actor VaultStore {
         activeKDF = nil
         activeKey = nil
         payload = nil
+        cachedAuditLog = nil
         writerLease = nil
     }
 
@@ -237,6 +387,9 @@ public actor VaultStore {
 
     public func changeMasterPassword(currentPassword: String, newPassword: String) throws {
         let current = try unlock(masterPassword: currentPassword)
+        let existingAuditLog = try readAuditLog()
+        let hadAuditLogFile = FileManager.default.fileExists(atPath: auditLogURL.path)
+        let existingJournal = try readAuditJournal()
         let newID = vaultID ?? UUID()
         let newSalt = try VaultCrypto.randomBytes(16)
         let newKey = try VaultCrypto.deriveKey(password: newPassword, salt: newSalt, params: kdfParameters)
@@ -248,20 +401,41 @@ public actor VaultStore {
             kdf: kdfParameters
         )
         try writeEnvelope(envelope)
-        // The wrap holds the old key; the new salt already makes it unusable, deleting it just says so plainly.
+        // Commit the new vault credentials in memory right after `vault.ks` is replaced so a sidecar I/O failure
+        // cannot leave in-memory state out of sync with the newly encrypted vault on disk.
         try? disableBiometricUnlock()
         vaultID = newID
         salt = newSalt
         activeKDF = kdfParameters
         activeKey = newKey
         payload = current
+        cachedAuditLog = existingAuditLog
+        // Re-seal sidecar encrypted files under the new master key so audit history stays readable after re-unlock.
+        if hadAuditLogFile || !existingAuditLog.isEmpty {
+            try writeAuditLogToDisk(existingAuditLog, symmetricKey: newKey, salt: newSalt, vaultID: newID, kdf: kdfParameters)
+        }
+        if !existingJournal.isEmpty {
+            let journalPayload = AuditJournalPayload(version: 1, vaultID: newID, entries: existingJournal)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys]
+            let journalEnvelope = try VaultCrypto.sealDataWithKey(
+                encoder.encode(journalPayload),
+                symmetricKey: newKey,
+                salt: newSalt,
+                vaultID: newID,
+                purpose: "audit-journal",
+                kdf: kdfParameters
+            )
+            try writeEnvelope(journalEnvelope, to: auditJournalURL, allowProtectedInternal: true)
+        }
     }
 
     public nonisolated func validateExportDestination(_ destination: URL) throws {
         let path = destination.resolvingSymlinksInPath().standardizedFileURL.path
         var item = stat()
         let exists = stat(path, &item) == 0
-        for protected in [vaultURL, ExclusiveFileLease.lockURL(for: vaultURL)] {
+        for protected in [vaultURL, ExclusiveFileLease.lockURL(for: vaultURL), auditLogURL, auditJournalURL] {
             var original = stat()
             if path == protected.path || (exists && stat(protected.path, &original) == 0
                 && original.st_dev == item.st_dev && original.st_ino == item.st_ino)
@@ -292,6 +466,9 @@ public actor VaultStore {
             exportPayload.rotationPlans = current.rotationPlans.filter {
                 selectedKeyIDs.contains($0.oldKeyID) && selectedKeyIDs.contains($0.newKeyID)
             }
+        } else {
+            let rollingAudit = try readAuditLog()
+            exportPayload.auditLog = Self.mergeAuditEntries([], into: rollingAudit + current.auditLog)
         }
         let envelope = try VaultCrypto.seal(
             payload: exportPayload,
@@ -330,12 +507,15 @@ public actor VaultStore {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
         guard !isInitialized else { throw VaultError.alreadyExists }
         try clearAuditJournal()
+        try clearAuditLog()
         try disableBiometricUnlock()
         let (source, sourceVaultID, sourceExportedAt) = try openBackup(at: sourceURL, password: exportPassword)
+        let restoredAuditLog = Self.mergeAuditEntries([], into: source.auditLog)
         var restored = source
         restored.keys = []
         restored.hosts = []
         restored.gitRoutes = []
+        restored.auditLog = []
         restored.verifiedSSHIdentities = []
         var report = BackupImportReport()
         let keyIDs = Self.mergeRecords(source, into: &restored, localSSHHosts: localSSHHosts, report: &report)
@@ -370,12 +550,16 @@ public actor VaultStore {
             kdf: kdfParameters
         )
         try writeEnvelope(vaultEnv)
+        if !restoredAuditLog.isEmpty {
+            try writeAuditLogToDisk(restoredAuditLog, symmetricKey: key, salt: salt, vaultID: id, kdf: kdfParameters)
+        }
         vaultID = id
         self.salt = salt
         activeKDF = kdfParameters
         activeKey = key
         writerLease = lease
         payload = restored
+        cachedAuditLog = restoredAuditLog
         return (restored, report)
     }
 
@@ -479,8 +663,8 @@ public actor VaultStore {
         return remapped
     }
 
-    private func writeEnvelope(_ envelope: VaultEnvelope, to url: URL? = nil) throws {
-        if let url { try validateExportDestination(url) }
+    private func writeEnvelope(_ envelope: VaultEnvelope, to url: URL? = nil, allowProtectedInternal: Bool = false) throws {
+        if let url, !allowProtectedInternal { try validateExportDestination(url) }
         let target = url ?? vaultURL
         let dir = target.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

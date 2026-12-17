@@ -5,6 +5,107 @@ import KeySentryCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - Unified Approval Popover Chrome
+
+/// Routes any `ApprovalRequest` to its domain-specific view inside the shared menu-bar approval chrome.
+struct ApprovalPromptModal: View {
+    let request: ApprovalRequest
+    let appState: AppState
+    var arrowCenterX: CGFloat = 215
+    let onResolve: (ApprovalDecision) -> Void
+
+    var body: some View {
+        switch request {
+        case let .sshSigning(signingRequest):
+            SigningApprovalModal(
+                request: signingRequest,
+                appState: appState,
+                configuredHost: appState.configuredHost(for: signingRequest),
+                arrowCenterX: arrowCenterX
+            ) { outcome in
+                onResolve(ApprovalDecision(outcome))
+            }
+        }
+    }
+}
+
+/// Shared menu-bar popover container enforcing KeySentry's approval invariants: explicit close-to-deny button,
+/// optional high-risk warning banner, countdown timer, destructive Cancel/Deny shortcut, and trailing approve
+/// buttons that must never bind Return.
+struct ApprovalPopoverContainer<Content: View, Actions: View>: View {
+    let title: String
+    let icon: String
+    let detail: String
+    var warningMessage: String?
+    var expiresAt: Date?
+    var arrowCenterX: CGFloat
+    let onDeny: () -> Void
+    @ViewBuilder let content: Content
+    @ViewBuilder let approveActions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 8) {
+                WorkspaceSheetHeader(title: title, icon: icon, detail: detail)
+                Spacer(minLength: 4)
+                Button(action: onDeny) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.ksMuted)
+                        .frame(width: 22, height: 22)
+                        .background(Color.ksInset.opacity(0.75), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("拒绝并关闭")
+                .help("拒绝并关闭")
+            }
+
+            if let warningMessage {
+                Label(warningMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.ksBody.weight(.semibold))
+                    .foregroundStyle(Color.ksDanger)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.ksDanger.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            content
+
+            WorkspaceSheetFooter {
+                Button("拒绝", role: .destructive, action: onDeny)
+                    .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
+                    .keyboardShortcut(.cancelAction)
+
+                if let expiresAt {
+                    // Unanswered requests are denied by the agent; saying when avoids a silent failure.
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text("\(max(0, Int(expiresAt.timeIntervalSince(context.date).rounded(.up)))) 秒后自动拒绝")
+                            .font(.ksDetail)
+                            .monospacedDigit()
+                            .foregroundStyle(Color.ksMuted)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                approveActions
+            }
+        }
+        .padding(18)
+        .padding(.top, 9)
+        .frame(width: 430)
+        .background(
+            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
+                .fill(Color.ksSurface)
+        )
+        .overlay(
+            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
+                .stroke(Color.ksLine.opacity(0.95), lineWidth: 1)
+        )
+        .clipShape(PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX))
+    }
+}
+
 // MARK: - Process-Aware Signing Approval Modal
 
 struct SigningApprovalModal: View {
@@ -37,33 +138,15 @@ struct SigningApprovalModal: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 8) {
-                WorkspaceSheetHeader(title: heading.title, icon: heading.icon, detail: heading.detail)
-                Spacer(minLength: 4)
-                Button {
-                    onResolve(.deny)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.ksMuted)
-                        .frame(width: 22, height: 22)
-                        .background(Color.ksInset.opacity(0.75), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("拒绝并关闭")
-                .help("拒绝并关闭")
-            }
-
-            if caller.isForwarded {
-                Label("只有在预期从远端服务器继续跳转时，才批准此请求。", systemImage: "exclamationmark.triangle.fill")
-                    .font(.ksBody.weight(.semibold))
-                    .foregroundStyle(Color.ksDanger)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.ksDanger.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-            }
-
+        ApprovalPopoverContainer(
+            title: heading.title,
+            icon: heading.icon,
+            detail: heading.detail,
+            warningMessage: caller.isForwarded ? "只有在预期从远端服务器继续跳转时，才批准此请求。" : nil,
+            expiresAt: request.expiresAt,
+            arrowCenterX: arrowCenterX,
+            onDeny: { onResolve(.deny) }
+        ) {
             requestSummary
 
             DisclosureGroup("请求详情") {
@@ -73,46 +156,16 @@ struct SigningApprovalModal: View {
                 .frame(height: 156)
             }
             .font(.ksDetail)
-
-            WorkspaceSheetFooter {
-                Button("拒绝", role: .destructive) { onResolve(.deny) }
-                    .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
-                    .keyboardShortcut(.cancelAction)
-
-                if let expiresAt = request.expiresAt {
-                    // Unanswered requests are denied by the agent; saying when avoids a silent "Permission denied".
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text("\(max(0, Int(expiresAt.timeIntervalSince(context.date).rounded(.up)))) 秒后自动拒绝")
-                            .font(.ksDetail)
-                            .monospacedDigit()
-                            .foregroundStyle(Color.ksMuted)
-                    }
-                }
-
-                Spacer(minLength: 8)
-
-                if case let .approveForMinutes(minutes) = request.policy {
-                    Button("放行 \(minutes) 分钟") { onResolve(.approveForMinutes(minutes)) }
-                        .buttonStyle(WorkspaceButtonStyle())
-                }
-
-                // A Return key intended for Terminal must never approve a signature.
-                Button("批准本次") { onResolve(.approveOnce) }
-                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+        } approveActions: {
+            if case let .approveForMinutes(minutes) = request.policy {
+                Button("放行 \(minutes) 分钟") { onResolve(.approveForMinutes(minutes)) }
+                    .buttonStyle(WorkspaceButtonStyle())
             }
+
+            // A Return key intended for Terminal must never approve a signature.
+            Button("批准本次") { onResolve(.approveOnce) }
+                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
         }
-        .padding(18)
-        .padding(.top, 9)
-        .frame(width: 430)
-        .background(
-            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
-                .fill(Color.ksSurface)
-        )
-        .overlay(
-            PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX)
-                .stroke(Color.ksLine.opacity(0.95), lineWidth: 1)
-        )
-        .clipShape(PopoverBubbleShape(cornerRadius: 14, arrowWidth: 22, arrowHeight: 9, arrowCenterX: arrowCenterX))
     }
 
     private var requestSummary: some View {

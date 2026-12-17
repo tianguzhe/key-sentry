@@ -15,7 +15,13 @@ struct SigningAuditLogView: View {
     @State private var exportError: String?
     @State private var hostDraft: AuditHostDraft?
     @State private var hostDraftReference: String?
+    @State private var derived: DerivedAuditState
     @FocusState private var focusedFilter: OutcomeFilter?
+
+    init(appState: AppState) {
+        self.appState = appState
+        _derived = State(initialValue: DerivedAuditState(entries: appState.auditEntries))
+    }
 
     private enum OutcomeFilter: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -49,80 +55,139 @@ struct SigningAuditLogView: View {
         }
     }
 
-    private struct DayGroup: Identifiable {
-        let day: Date
-        let title: String
-        let entries: [SigningAuditEntry]
-        var id: Date { day }
-    }
+    fileprivate struct PreparedRow: Identifiable {
+        let entry: SigningAuditEntry
+        let detail: SigningAuditDetail
+        let shortTimeText: String
+        let fullTimestampText: String
+        let searchFields: [String]
+        var id: UUID { entry.id }
 
-    private var searchedEntries: [SigningAuditEntry] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return appState.payload.auditLog }
-        return appState.payload.auditLog.filter { entry in
-            [
+        init(entry: SigningAuditEntry) {
+            let detail = entry.parsedDetail
+            self.entry = entry
+            self.detail = detail
+            shortTimeText = WorkspaceFormat.time(entry.timestamp, includingSeconds: true)
+            fullTimestampText = WorkspaceFormat.dateTimeWithSeconds(entry.timestamp)
+            searchFields = [
+                entry.eventKind.label,
                 entry.keyName,
                 entry.keyFingerprint,
                 entry.callerChain,
                 entry.callerPath,
                 entry.callerProcess,
-                entry.parsedDetail.sourceDisplayName,
+                detail.sourceDisplayName,
                 entry.purpose?.label ?? "",
                 entry.verifiedCaller?.label ?? "",
                 entry.resolvedTargetHost ?? "",
                 String(entry.callerPID),
-            ].contains { $0.localizedCaseInsensitiveContains(query) }
+            ]
+        }
+
+        func matches(query: String) -> Bool {
+            searchFields.contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+    }
+
+    private struct DayGroup: Identifiable {
+        let day: Date
+        let title: String
+        let rows: [PreparedRow]
+        var id: Date { day }
+    }
+
+    private struct DerivedAuditState {
+        var allRows: [PreparedRow] = []
+        var todayCount = 0
+        var matchedCount = 0
+        var allowedCount = 0
+        var deniedCount = 0
+        var filteredEntries: [SigningAuditEntry] = []
+        var filteredIDs: Set<UUID> = []
+        var groups: [DayGroup] = []
+
+        init(entries: [SigningAuditEntry] = []) {
+            if !entries.isEmpty {
+                rebuildAll(from: entries, searchText: "", filter: .all)
+            }
+        }
+
+        mutating func rebuildAll(from entries: [SigningAuditEntry], searchText: String, filter: OutcomeFilter) {
+            let calendar = Calendar.current
+            allRows = entries.map(PreparedRow.init)
+            todayCount = entries.count { calendar.isDateInToday($0.timestamp) }
+            rebuildFiltered(searchText: searchText, filter: filter, calendar: calendar)
+        }
+
+        mutating func rebuildFiltered(searchText: String, filter: OutcomeFilter, calendar: Calendar = .current) {
+            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matches = query.isEmpty ? allRows : allRows.filter { $0.matches(query: query) }
+            matchedCount = matches.count
+            var allowed = 0
+            for row in matches where row.entry.decision.wasAllowed {
+                allowed += 1
+            }
+            allowedCount = allowed
+            deniedCount = matchedCount - allowed
+
+            let visibleRows = filter == .all ? matches : matches.filter { filter.matches($0.entry.decision) }
+            filteredEntries = visibleRows.map(\.entry)
+            filteredIDs = Set(visibleRows.map(\.id))
+
+            var order: [Date] = []
+            var buckets: [Date: [PreparedRow]] = [:]
+            for row in visibleRows {
+                let day = calendar.startOfDay(for: row.entry.timestamp)
+                if buckets[day] == nil {
+                    order.append(day)
+                    buckets[day] = []
+                }
+                buckets[day]?.append(row)
+            }
+            let now = Date()
+            groups = order.compactMap { day in
+                guard let items = buckets[day] else { return nil }
+                return DayGroup(day: day, title: SigningAuditLogView.daySectionTitle(for: day, now: now, calendar: calendar), rows: items)
+            }
+        }
+
+        func count(for option: OutcomeFilter) -> Int {
+            switch option {
+            case .all: matchedCount
+            case .allowed: allowedCount
+            case .denied: deniedCount
+            }
         }
     }
 
     private var headerSubtitle: String {
-        let total = appState.payload.auditLog.count
-        guard total > 0 else { return "查看最近 300 次 SSH Agent 签名请求。" }
-        let calendar = Calendar.current
-        let todayCount = appState.payload.auditLog.count { calendar.isDateInToday($0.timestamp) }
-        if todayCount > 0 {
-            return "共 \(total) 条记录 · 今日 \(todayCount) 次签名"
+        let total = derived.allRows.count
+        guard total > 0 else { return "查看最近 \(VaultStore.maxAuditLogEntries) 条加密审计记录。" }
+        if derived.todayCount > 0 {
+            return "共 \(total) 条记录 · 今日 \(derived.todayCount) 次"
         }
-        return "共 \(total) 条记录 · 最近 300 次 SSH Agent 签名"
+        return "共 \(total) 条记录 · 最多保留最近 \(VaultStore.maxAuditLogEntries) 条"
     }
 
-    private func groupedByDay(_ entries: [SigningAuditEntry]) -> [DayGroup] {
-        let calendar = Calendar.current
-        var order: [Date] = []
-        var buckets: [Date: [SigningAuditEntry]] = [:]
-        for entry in entries {
-            let day = calendar.startOfDay(for: entry.timestamp)
-            if buckets[day] == nil {
-                order.append(day)
-                buckets[day] = []
-            }
-            buckets[day]?.append(entry)
-        }
-        return order.compactMap { day in
-            guard let items = buckets[day] else { return nil }
-            return DayGroup(day: day, title: Self.daySectionTitle(for: day, calendar: calendar), entries: items)
-        }
-    }
-
-    private static func daySectionTitle(for day: Date, calendar: Calendar) -> String {
-        let monthDay = day.formatted(.dateTime.month().day().locale(WorkspaceFormat.locale))
+    private static func daySectionTitle(for day: Date, now: Date, calendar: Calendar) -> String {
+        let monthDay = WorkspaceFormat.monthDay(day)
         if calendar.isDateInToday(day) {
             return "今天 · \(monthDay)"
         }
         if calendar.isDateInYesterday(day) {
             return "昨天 · \(monthDay)"
         }
-        if calendar.isDate(day, equalTo: Date(), toGranularity: .year) {
+        if calendar.isDate(day, equalTo: now, toGranularity: .year) {
             return monthDay
         }
         return WorkspaceFormat.date(day)
     }
 
     var body: some View {
-        let matches = searchedEntries
-        let entries = matches.filter { filter.matches($0.decision) }
-        let groups = groupedByDay(entries)
-        let visibleExpanded = expandedIDs.intersection(Set(entries.map(\.id)))
+        let entries = derived.filteredEntries
+        let groups = derived.groups
+        let visibleExpanded = expandedIDs.intersection(derived.filteredIDs)
+        let existingKeyIDs = Set(appState.payload.keys.map(\.id))
 
         VStack(spacing: 0) {
             WorkspacePageHeader(title: "签名记录", subtitle: headerSubtitle) {
@@ -150,7 +215,7 @@ struct SigningAuditLogView: View {
                     WorkspaceSearchField(prompt: "搜索软件、密钥、主机或仓库", query: $searchText)
                         .frame(maxWidth: 340)
                     Spacer(minLength: 8)
-                    outcomeFilters(for: matches)
+                    outcomeFilters
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
@@ -158,7 +223,7 @@ struct SigningAuditLogView: View {
                 Rectangle().fill(Color.ksLine).frame(height: 1)
 
                 if entries.isEmpty {
-                    let empty = appState.payload.auditLog.isEmpty
+                    let empty = appState.auditEntries.isEmpty
                     // With ssh not routed through KeySentry, waiting for records here would wait forever.
                     let notRouted = empty && !appState.isTakeoverEnabled
                     WorkspaceEmptyState(title: empty ? "暂无签名记录" : "没有匹配的记录",
@@ -184,15 +249,14 @@ struct SigningAuditLogView: View {
                             LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
                                 ForEach(groups) { group in
                                     Section {
-                                        ForEach(group.entries) { entry in
+                                        ForEach(group.rows) { row in
+                                            let entry = row.entry
                                             let isExpanded = expandedIDs.contains(entry.id)
                                             let draft = isExpanded ? appState.payload.hostDraft(from: entry, defaultUser: NSUserName()) : nil
-                                            let keyExists = entry.keyID.map { id in
-                                                appState.payload.keys.contains { $0.id == id }
-                                            } ?? false
+                                            let keyExists = entry.keyID.map { existingKeyIDs.contains($0) } ?? false
 
                                             AuditLogEntryRow(
-                                                entry: entry,
+                                                row: row,
                                                 isExpanded: isExpanded,
                                                 canInspectKey: keyExists,
                                                 onToggle: {
@@ -224,13 +288,13 @@ struct SigningAuditLogView: View {
                                             )
                                             .id(entry.id)
 
-                                            if entry.id != group.entries.last?.id {
+                                            if entry.id != group.rows.last?.id {
                                                 Divider()
                                                     .padding(.leading, 58)
                                             }
                                         }
                                     } header: {
-                                        dayHeader(title: group.title, count: group.entries.count)
+                                        dayHeader(title: group.title, count: group.rows.count)
                                     }
                                 }
                             }
@@ -247,17 +311,27 @@ struct SigningAuditLogView: View {
                     }
                 }
             }
+            .onChange(of: appState.auditEntries) { _, entries in
+                derived.rebuildAll(from: entries, searchText: searchText, filter: filter)
+            }
+            .onChange(of: searchText) { _, newQuery in
+                derived.rebuildFiltered(searchText: newQuery, filter: filter)
+            }
+            .onChange(of: filter) { _, newFilter in
+                derived.rebuildFiltered(searchText: searchText, filter: newFilter)
+            }
             .onChange(of: appState.focusedSigningLogEntryID, initial: true) { _, id in
                 guard let id else { return }
                 // A record hidden by the current search or filter could not be revealed, so reset them first.
-                if !entries.contains(where: { $0.id == id }) {
+                if !derived.filteredIDs.contains(id) {
                     searchText = ""
                     filter = .all
+                    derived.rebuildFiltered(searchText: "", filter: .all)
                 }
                 expandedIDs.insert(id)
             }
-            .workspaceSurface(cornerRadius: 10)
             .clipShape(RoundedRectangle(cornerRadius: 10))
+            .workspaceSurface(cornerRadius: 10)
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .padding(.bottom, WorkspaceMetrics.pageBottomInset)
         }
@@ -306,11 +380,11 @@ struct SigningAuditLogView: View {
         }
     }
 
-    private func outcomeFilters(for entries: [SigningAuditEntry]) -> some View {
+    private var outcomeFilters: some View {
         HStack(spacing: 3) {
             ForEach(OutcomeFilter.allCases) { option in
                 let selected = option == filter
-                let count = entries.count(where: { option.matches($0.decision) })
+                let count = derived.count(for: option)
                 Button {
                     filter = option
                 } label: {
@@ -356,7 +430,7 @@ struct SigningAuditLogView: View {
 }
 
 private struct AuditLogEntryRow: View {
-    let entry: SigningAuditEntry
+    let row: SigningAuditLogView.PreparedRow
     let isExpanded: Bool
     let canInspectKey: Bool
     let onToggle: () -> Void
@@ -366,7 +440,8 @@ private struct AuditLogEntryRow: View {
     @State private var isHovered = false
     @State private var copiedField: String?
 
-    private var detail: SigningAuditDetail { entry.parsedDetail }
+    private var entry: SigningAuditEntry { row.entry }
+    private var detail: SigningAuditDetail { row.detail }
 
     private var actionTitle: String {
         detail.actionKind.shortTitle
@@ -386,11 +461,11 @@ private struct AuditLogEntryRow: View {
     }
 
     private var shortTimeText: String {
-        WorkspaceFormat.time(entry.timestamp, includingSeconds: true)
+        row.shortTimeText
     }
 
     private var fullTimestampText: String {
-        WorkspaceFormat.dateTimeWithSeconds(entry.timestamp)
+        row.fullTimestampText
     }
 
     var body: some View {

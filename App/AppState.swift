@@ -179,11 +179,15 @@ public final class AppState {
     }()
 
     @ObservationIgnored let idleLock = VaultIdleLock()
+    @ObservationIgnored var lastIdleActivityReschedule: ContinuousClock.Instant?
+    private static let idleActivityRescheduleThrottle = Duration.seconds(5)
     static let idleLockWarningLead = Duration.seconds(60)
     /// When the idle lock will fire, set only during the final warning window; any activity clears it.
     var idleLockDeadline: Date?
 
     public var payload = VaultPayload()
+    /// Decoupled rolling audit history persisted in `vault.ks.audit-log` (not inside `vault.ks`).
+    public var auditEntries: [SigningAuditEntry] = []
     public var scanReport: SecurityScanReport = .init(findings: [], localPrivateKeys: [], hasScanned: false)
     public var lastBackupReport: BackupImportReport?
     public var remoteAuditReports: [UUID: RemoteSSHAuditReport] = [:]
@@ -197,17 +201,17 @@ public final class AppState {
     public var focusedSigningLogEntryID: UUID?
 
     /// The request currently shown to the user (head of `approvalQueue`).
-    public var pendingApproval: SigningApprovalRequest?
-    public var onPendingApprovalChanged: (@MainActor (SigningApprovalRequest?) -> Void)?
+    public var pendingApproval: ApprovalRequest?
+    public var onPendingApprovalChanged: (@MainActor (ApprovalRequest?) -> Void)?
     /// The master-password panel on screen, if any: for an ssh/git client the agent is holding while locked, or
     /// opened by the user from the menu bar.
     public var unlockPrompt: UnlockPrompt?
     public var onUnlockPromptChanged: (@MainActor (UnlockPrompt?) -> Void)?
     /// Whether the unlock panel's password field holds text; decides if a withdrawn agent prompt stays open.
     @ObservationIgnored var unlockPromptHasInput = false
-    /// FIFO of requests waiting for the user. Concurrent ssh/git operations each get their own answer instead of
-    /// a new request silently denying the one on screen.
-    var approvalQueue: [(request: SigningApprovalRequest, continuation: CheckedContinuation<SigningApprovalOutcome, Never>)] = []
+    /// FIFO of requests waiting for the user. Concurrent ssh/git or broker operations each get their own answer
+    /// instead of a new request silently denying the one on screen.
+    var approvalQueue: [(request: ApprovalRequest, continuation: CheckedContinuation<ApprovalDecision, Never>)] = []
     public var queuedApprovalCount: Int { approvalQueue.count }
 
     public var gateError: String?
@@ -290,6 +294,10 @@ public final class AppState {
     /// resolves after `lockVault()` can never write decrypted keys back into `self.payload`.
     var vaultSessionGeneration: UInt64 = 0
     var pendingAuditEntries: [SigningAuditEntry] = []
+    /// Coalesced key `lastUsedAt` updates kept in memory so routine signing writes only to `vault.ks.audit-log`
+    /// instead of re-encrypting `vault.ks` on every call.
+    var pendingKeyLastUsedAt: [UUID: Date] = [:]
+    var lastPersistedKeyUsedAt: [UUID: Date] = [:]
     var scanTask: Task<(SecurityScanReport, (available: Bool, included: Bool)), Never>?
     @ObservationIgnored var scanScheduleTask: Task<Void, Never>?
     var scanGeneration: UInt64 = 0
@@ -342,11 +350,21 @@ public final class AppState {
         guard Self.idleLockChoices.contains(minutes), idleLockMinutes != minutes else { return }
         idleLockMinutes = minutes
         UserDefaults.standard.set(minutes, forKey: Self.idleLockDefaultsKey)
-        noteVaultActivity()
+        noteVaultActivity(force: true)
     }
 
-    func noteVaultActivity() {
+    func noteVaultActivity(force: Bool = false) {
         guard isUnlocked, !isLocking, !isShuttingDown else { return }
+        let now = ContinuousClock.now
+        // Scroll-wheel and key monitors fire at up to 120 Hz; idle lock granularity is in minutes, so avoid
+        // cancelling and reallocating the sleep Task on every input event unless the warning banner is up.
+        if !force, idleLockDeadline == nil,
+           let last = lastIdleActivityReschedule,
+           last.duration(to: now) < Self.idleActivityRescheduleThrottle
+        {
+            return
+        }
+        lastIdleActivityReschedule = now
         let session = vaultSessionGeneration
         // Called on every key press and click; assigning unconditionally would invalidate observers each time.
         if idleLockDeadline != nil { idleLockDeadline = nil }
@@ -419,14 +437,37 @@ public final class AppState {
     }
 
     /// Applies a mutation to the vault and updates `self.payload` only if the same unlock session is still active.
+    /// Piggybacks any coalesced `pendingKeyLastUsedAt` timestamps onto the same atomic write so other mutations
+    /// never revert an in-memory `lastUsedAt` back to an older persisted value.
     func updateVault(_ transform: @escaping @Sendable (inout VaultPayload) throws -> Void) async throws {
         guard acceptsWorkspaceResult else { throw VaultError.locked }
         let gen = vaultSessionGeneration
-        let updated = try await store.update(transform)
+        let lastUsedSnapshot = pendingKeyLastUsedAt
+        let updated = try await store.update { p in
+            for (kid, timestamp) in lastUsedSnapshot {
+                if let idx = p.keys.firstIndex(where: { $0.id == kid }) {
+                    if let existing = p.keys[idx].lastUsedAt, existing >= timestamp { continue }
+                    p.keys[idx].lastUsedAt = timestamp
+                }
+            }
+            try transform(&p)
+        }
         guard isUnlocked, gen == vaultSessionGeneration else {
             throw VaultError.locked
         }
-        payload = updated
+        var merged = updated
+        for (kid, timestamp) in lastUsedSnapshot {
+            lastPersistedKeyUsedAt[kid] = max(lastPersistedKeyUsedAt[kid] ?? .distantPast, timestamp)
+            if let currentPending = pendingKeyLastUsedAt[kid], currentPending <= timestamp {
+                pendingKeyLastUsedAt.removeValue(forKey: kid)
+            }
+        }
+        for (kid, timestamp) in pendingKeyLastUsedAt {
+            if let idx = merged.keys.firstIndex(where: { $0.id == kid }) {
+                merged.keys[idx].lastUsedAt = max(merged.keys[idx].lastUsedAt ?? .distantPast, timestamp)
+            }
+        }
+        payload = merged
     }
 
     // MARK: - Vault Lifecycle
@@ -447,11 +488,14 @@ public final class AppState {
                 vaultSessionGeneration &+= 1
                 let openedSession = vaultSessionGeneration
                 payload = created
+                auditEntries = []
+                pendingKeyLastUsedAt = [:]
+                lastPersistedKeyUsedAt = [:]
                 isInitialized = true
                 isUnlocked = true
                 masterPasswordVerifiedThisLaunch = true
                 isTouchIDUnlockEnabled = false
-                noteVaultActivity()
+                noteVaultActivity(force: true)
                 await syncAgentState()
                 await refreshScan()
                 guard isUnlocked, openedSession == vaultSessionGeneration else { return }
@@ -481,6 +525,9 @@ public final class AppState {
                 vaultSessionGeneration &+= 1
                 let openedSession = vaultSessionGeneration
                 payload = opened
+                lastPersistedKeyUsedAt = Dictionary(uniqueKeysWithValues: opened.keys.compactMap { key in
+                    key.lastUsedAt.map { (key.id, $0) }
+                })
                 if let previousSelection {
                     selectedKeyID = opened.keys.first(where: { $0.id == previousSelection.key })?.id
                     selectedHostID = opened.hosts.first(where: { $0.id == previousSelection.host })?.id
@@ -490,19 +537,45 @@ public final class AppState {
                 }
                 self.previousSelection = nil
                 isUnlocked = true
-                noteVaultActivity()
+                noteVaultActivity(force: true)
+                var recoveredEntries: [SigningAuditEntry] = []
                 do {
-                    let recovered = try await store.readAuditJournal()
-                    let knownIDs = Set(opened.auditLog.map(\.id))
-                    pendingAuditEntries = (pendingAuditEntries + recovered).filter { !knownIDs.contains($0.id) }
-                    if pendingAuditEntries.isEmpty {
-                        try? await store.clearAuditJournal()
+                    let loaded = try await store.loadAndMigrateAuditLog()
+                    guard isUnlocked, openedSession == vaultSessionGeneration else { return }
+                    auditEntries = loaded.entries
+                    recoveredEntries = loaded.recoveredEntries
+                    if let migrated = try? await store.currentPayload() {
+                        guard isUnlocked, openedSession == vaultSessionGeneration else { return }
+                        payload = migrated
+                    }
+                    let knownIDs = Set(loaded.entries.map(\.id))
+                    pendingAuditEntries = pendingAuditEntries.filter { !knownIDs.contains($0.id) }
+                    // Reconcile any allowed audit events newer than persisted `lastUsedAt` (e.g. after a crash
+                    // before the 5-minute metadata coalesce flushed to `vault.ks`).
+                    var latestByKey: [UUID: Date] = [:]
+                    for entry in loaded.entries where entry.decision.wasAllowed {
+                        if let kid = entry.keyID, latestByKey[kid] == nil {
+                            latestByKey[kid] = entry.timestamp
+                        }
+                    }
+                    for (kid, timestamp) in latestByKey {
+                        if let idx = payload.keys.firstIndex(where: { $0.id == kid }),
+                           (payload.keys[idx].lastUsedAt ?? .distantPast) < timestamp
+                        {
+                            payload.keys[idx].lastUsedAt = timestamp
+                            pendingKeyLastUsedAt[kid] = max(pendingKeyLastUsedAt[kid] ?? .distantPast, timestamp)
+                        }
                     }
                 } catch {
+                    guard isUnlocked, openedSession == vaultSessionGeneration else { return }
+                    auditEntries = opened.auditLog
                     gateError = "签名审计恢复失败：\(error.localizedDescription)"
                 }
-                if !pendingAuditEntries.isEmpty, await !flushPendingAuditNow() {
-                    gateError = "已有签名审计记录尚未保存，请确认磁盘可写后重试。"
+                if !recoveredEntries.isEmpty || !pendingAuditEntries.isEmpty {
+                    let needsMetadata = !recoveredEntries.isEmpty
+                    if await !flushPendingAuditNow(persistVaultMetadata: needsMetadata, recoveredForReconciliation: recoveredEntries) {
+                        gateError = "已有签名审计记录尚未保存，请确认磁盘可写后重试。"
+                    }
                 }
                 await repairLegacyRotationAccounts()
                 await syncAgentState()
@@ -542,12 +615,19 @@ public final class AppState {
             guard !isLocking, started == vaultSessionGeneration else { throw VaultError.locked }
             vaultSessionGeneration &+= 1
             let restoredSession = vaultSessionGeneration
+            let restoredAudit = await (try? store.readAuditLog()) ?? []
+            guard !isLocking, restoredSession == vaultSessionGeneration else { throw VaultError.locked }
             payload = restored
+            auditEntries = restoredAudit
+            pendingKeyLastUsedAt = [:]
+            lastPersistedKeyUsedAt = Dictionary(uniqueKeysWithValues: restored.keys.compactMap { key in
+                key.lastUsedAt.map { (key.id, $0) }
+            })
             isInitialized = true
             isUnlocked = true
             masterPasswordVerifiedThisLaunch = true
             isTouchIDUnlockEnabled = false
-            noteVaultActivity()
+            noteVaultActivity(force: true)
             await repairLegacyRotationAccounts()
             await syncAgentState()
             await refreshScan()
@@ -562,7 +642,7 @@ public final class AppState {
             return false
         }
         return await withBusy {
-            guard await flushPendingAuditNow() else {
+            guard await flushPendingAuditNow(persistVaultMetadata: true) else {
                 errorBanner = "签名审计保存失败，暂不能修改主密码。"
                 return false
             }
@@ -584,6 +664,7 @@ public final class AppState {
     public func lockVault(reason: String? = nil) async {
         guard !isLocking else { return }
         idleLock.cancel()
+        lastIdleActivityReschedule = nil
         scanScheduleTask?.cancel()
         scanScheduleTask = nil
         idleLockDeadline = nil
@@ -593,7 +674,7 @@ public final class AppState {
         if isUnlocked { previousSelection = (selectedKeyID, selectedHostID) }
         denyAllPendingApprovals()
         await agentServer.coordinator.updateKeys([], unlocked: false)
-        let auditSaved = await flushPendingAuditNow()
+        let auditSaved = await flushPendingAuditNow(persistVaultMetadata: true)
         vaultSessionGeneration &+= 1
         auditFlushTask?.cancel()
         auditFlushTask = nil
@@ -608,6 +689,9 @@ public final class AppState {
         hostChecks.removeAll()
         lastBackupReport = nil
         payload = VaultPayload()
+        auditEntries = []
+        pendingKeyLastUsedAt = [:]
+        lastPersistedKeyUsedAt = [:]
         isUnlocked = false
         selectedKeyID = nil
         selectedHostID = nil
@@ -622,11 +706,11 @@ public final class AppState {
         denyAllPendingApprovals()
         await agentServer.stopAndDrain()
         isAgentRunning = false
-        if await flushPendingAuditNow() { return true }
+        if await flushPendingAuditNow(persistVaultMetadata: true) { return true }
 
         // Keep the batch and restore normal operation if persistence fails. The user can retry quitting.
         isShuttingDown = false
-        noteVaultActivity()
+        noteVaultActivity(force: true)
         do {
             try agentServer.start()
             isAgentRunning = true

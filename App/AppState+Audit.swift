@@ -6,40 +6,47 @@ import UserNotifications
 
 @MainActor
 extension AppState {
-    // MARK: - Signing Approval & Audit
+    /// Minimum interval between persisting `key.lastUsedAt` updates to `vault.ks` during active sessions.
+    private static let keyLastUsedPersistInterval: TimeInterval = 300
 
-    func requestUserApproval(_ req: SigningApprovalRequest) async -> SigningApprovalOutcome {
+    // MARK: - Unified Approval Queue & Audit
+
+    func enqueueApproval(_ request: ApprovalRequest) async -> ApprovalDecision {
         await withTaskCancellationHandler {
             guard !Task.isCancelled, !isShuttingDown, !isLocking, isUnlocked else { return .deny }
             return await withCheckedContinuation { continuation in
-                approvalQueue.append((req, continuation))
+                approvalQueue.append((request, continuation))
                 if approvalQueue.count == 1 {
                     showHeadOfApprovalQueue()
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.completeApproval(req.id, with: .deny)
+                self?.completeApproval(request.id, with: .deny)
             }
         }
+    }
+
+    func requestUserApproval(_ req: SigningApprovalRequest) async -> SigningApprovalOutcome {
+        await enqueueApproval(.sshSigning(req)).signingOutcome
     }
 
     /// Answers the request currently on screen and shows the next queued one, if any.
     /// - Parameter requestID: the request the user actually answered; a stale click (e.g. on a panel that was
     ///   already replaced) is ignored instead of answering the next queued request.
-    public func resolvePendingApproval(_ outcome: SigningApprovalOutcome, requestID: UUID) {
+    public func resolvePendingApproval(_ decision: ApprovalDecision, requestID: UUID) {
         guard let head = approvalQueue.first, head.request.id == requestID else { return }
         noteVaultActivity()
-        completeApproval(requestID, with: outcome)
+        completeApproval(requestID, with: decision)
     }
 
-    func completeApproval(_ id: UUID, with outcome: SigningApprovalOutcome) {
+    func completeApproval(_ id: UUID, with decision: ApprovalDecision) {
         guard let index = approvalQueue.firstIndex(where: { $0.request.id == id }) else { return }
         let item = approvalQueue.remove(at: index)
         if index == 0 {
             showHeadOfApprovalQueue()
         }
-        item.continuation.resume(returning: outcome)
+        item.continuation.resume(returning: decision)
     }
 
     func denyAllPendingApprovals() {
@@ -66,16 +73,18 @@ extension AppState {
 
     func recordAudit(_ entry: SigningAuditEntry) async {
         guard isUnlocked, !isLocking else { return }
-        // Update UI immediately and coalesce disk writes to avoid re-encrypting the entire vault on every rapid sign call.
-        payload.auditLog.insert(entry, at: 0)
-        if payload.auditLog.count > 300 {
-            payload.auditLog = Array(payload.auditLog.prefix(300))
+        // Update UI immediately and coalesce disk writes into the dedicated rolling audit file (`vault.ks.audit-log`)
+        // so high-frequency signing/broker events do not re-encrypt `vault.ks` on every call.
+        auditEntries.insert(entry, at: 0)
+        if auditEntries.count > VaultStore.maxAuditLogEntries {
+            auditEntries = Array(auditEntries.prefix(VaultStore.maxAuditLogEntries))
         }
         if let kid = entry.keyID,
-           entry.decision == .approvedOnce || entry.decision == .approvedCached || entry.decision == .approvedAuto,
+           entry.decision.wasAllowed,
            let idx = payload.keys.firstIndex(where: { $0.id == kid })
         {
             payload.keys[idx].lastUsedAt = entry.timestamp
+            pendingKeyLastUsedAt[kid] = entry.timestamp
         }
         if entry.decision == .timedOut { notifyApprovalTimedOut(entry) }
         pendingAuditEntries.append(entry)
@@ -114,50 +123,112 @@ extension AppState {
     }
 
     @discardableResult
-    func flushPendingAuditNow() async -> Bool {
+    func flushPendingAuditNow(
+        persistVaultMetadata: Bool = false,
+        recoveredForReconciliation: [SigningAuditEntry] = []
+    ) async -> Bool {
         auditFlushTask?.cancel()
         auditFlushTask = nil
         while let write = auditWrite {
             guard await write.value else { return false }
         }
-        guard isUnlocked, !pendingAuditEntries.isEmpty else { return true }
+        guard isUnlocked else { return true }
+        let hasWork = !pendingAuditEntries.isEmpty
+            || !recoveredForReconciliation.isEmpty
+            || (persistVaultMetadata && !pendingKeyLastUsedAt.isEmpty)
+        guard hasWork else { return true }
         let write = Task {
             defer { auditWrite = nil }
-            return await writePendingAudit()
+            return await writePendingAudit(
+                persistVaultMetadata: persistVaultMetadata,
+                recoveredForReconciliation: recoveredForReconciliation
+            )
         }
         auditWrite = write
         return await write.value
     }
 
-    func writePendingAudit() async -> Bool {
+    func writePendingAudit(
+        persistVaultMetadata: Bool = false,
+        recoveredForReconciliation: [SigningAuditEntry] = []
+    ) async -> Bool {
         let batch = pendingAuditEntries
         pendingAuditEntries.removeAll()
         let gen = vaultSessionGeneration
+
+        if !batch.isEmpty {
+            do {
+                let updatedLog = try await store.appendAuditEntries(batch)
+                if isUnlocked, gen == vaultSessionGeneration {
+                    auditEntries = updatedLog
+                }
+                try? await store.clearAuditJournal()
+            } catch {
+                if isUnlocked, gen == vaultSessionGeneration {
+                    pendingAuditEntries.insert(contentsOf: batch, at: 0)
+                    errorBanner = "签名审计保存失败：\(error.localizedDescription)"
+                }
+                return false
+            }
+        }
+
+        let reconciliationBatch = recoveredForReconciliation + batch
+        let currentAuditSnapshot = auditEntries
+        var probe = payload
+        let rotationChanged = !reconciliationBatch.isEmpty && Self.reconcileRotationAccounts(
+            in: &probe,
+            auditEntries: currentAuditSnapshot,
+            newEntries: reconciliationBatch
+        )
+        let lastUsedSnapshot = pendingKeyLastUsedAt
+        let shouldPersistLastUsed = !lastUsedSnapshot.isEmpty && (
+            persistVaultMetadata || lastUsedSnapshot.contains { kid, timestamp in
+                guard let persisted = lastPersistedKeyUsedAt[kid] else { return true }
+                return timestamp.timeIntervalSince(persisted) >= Self.keyLastUsedPersistInterval
+            }
+        )
+        guard rotationChanged || shouldPersistLastUsed else { return true }
+
         do {
             let updated = try await store.update { p in
-                for entry in batch {
-                    p.auditLog.insert(entry, at: 0)
-                    if let kid = entry.keyID,
-                       entry.decision == .approvedOnce || entry.decision == .approvedCached || entry.decision == .approvedAuto,
-                       let idx = p.keys.firstIndex(where: { $0.id == kid })
-                    {
-                        p.keys[idx].lastUsedAt = entry.timestamp
+                if shouldPersistLastUsed {
+                    for (kid, timestamp) in lastUsedSnapshot {
+                        if let idx = p.keys.firstIndex(where: { $0.id == kid }) {
+                            if let existing = p.keys[idx].lastUsedAt, existing >= timestamp { continue }
+                            p.keys[idx].lastUsedAt = timestamp
+                        }
                     }
                 }
-                Self.reconcileRotationAccounts(in: &p, newEntries: batch)
-                if p.auditLog.count > 300 {
-                    p.auditLog = Array(p.auditLog.prefix(300))
+                if !reconciliationBatch.isEmpty {
+                    _ = Self.reconcileRotationAccounts(
+                        in: &p,
+                        auditEntries: currentAuditSnapshot,
+                        newEntries: reconciliationBatch
+                    )
                 }
             }
             if isUnlocked, gen == vaultSessionGeneration {
-                payload = updated
+                var mergedPayload = updated
+                if shouldPersistLastUsed {
+                    for (kid, timestamp) in lastUsedSnapshot {
+                        lastPersistedKeyUsedAt[kid] = max(lastPersistedKeyUsedAt[kid] ?? .distantPast, timestamp)
+                        if let currentPending = pendingKeyLastUsedAt[kid], currentPending <= timestamp {
+                            pendingKeyLastUsedAt.removeValue(forKey: kid)
+                        }
+                    }
+                }
+                // Re-apply any newer in-memory timestamps that arrived while `store.update` was awaiting.
+                for (kid, timestamp) in pendingKeyLastUsedAt {
+                    if let idx = mergedPayload.keys.firstIndex(where: { $0.id == kid }) {
+                        mergedPayload.keys[idx].lastUsedAt = max(mergedPayload.keys[idx].lastUsedAt ?? .distantPast, timestamp)
+                    }
+                }
+                payload = mergedPayload
             }
-            try? await store.clearAuditJournal()
             return true
         } catch {
             if isUnlocked, gen == vaultSessionGeneration {
-                pendingAuditEntries.insert(contentsOf: batch, at: 0)
-                errorBanner = "签名审计保存失败：\(error.localizedDescription)"
+                errorBanner = "保险库元数据更新失败：\(error.localizedDescription)"
             }
             return false
         }

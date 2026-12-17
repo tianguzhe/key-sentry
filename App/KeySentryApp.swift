@@ -185,8 +185,8 @@ struct KeySentryApp: App {
             }
         }
         state.onPendingApprovalChanged = { req in
-            SigningApprovalPanelController.shared.sync(request: req, appState: state, configuredHost: req.flatMap { state.configuredHost(for: $0) }) { outcome, id in
-                state.resolvePendingApproval(outcome, requestID: id)
+            SigningApprovalPanelController.shared.sync(request: req, appState: state) { decision, id in
+                state.resolvePendingApproval(decision, requestID: id)
             }
         }
         _appState = State(initialValue: state)
@@ -392,20 +392,17 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
     private var pinnedTopY: CGFloat?
 
     func sync(
-        request: SigningApprovalRequest?,
+        request: ApprovalRequest?,
         appState: AppState,
-        configuredHost: ParsedSSHHostEntry? = nil,
-        resolve: @escaping @MainActor (SigningApprovalOutcome, UUID) -> Void
+        resolve: @escaping @MainActor (ApprovalDecision, UUID) -> Void
     ) {
         guard let request else {
             if case .approval = current { dismiss() }
             return
         }
         present(.approval(request.id), takesKeyboard: false, onClose: { resolve(.deny, request.id) }) { arrowCenterX in
-            SigningApprovalModal(request: request, appState: appState, configuredHost: configuredHost,
-                                 arrowCenterX: arrowCenterX)
-            { outcome in
-                resolve(outcome, request.id)
+            ApprovalPromptModal(request: request, appState: appState, arrowCenterX: arrowCenterX) { decision in
+                resolve(decision, request.id)
             }
         }
     }
@@ -625,15 +622,15 @@ struct MenuBarContentView: View {
                     Label("待处理的请求（\(appState.queuedApprovalCount)）", systemImage: "hourglass")
                         .font(.ksLabel)
                         .foregroundStyle(Color.ksWarning)
-                    Text(verbatim: request.keyName)
+                    Text(verbatim: request.menuBarSummary)
                         .font(.ksDetail)
                         .foregroundStyle(Color.ksInk)
                         .lineLimit(2)
                     HStack(spacing: 8) {
                         Button("查看请求") {
                             dismissMenuBarPopover()
-                            SigningApprovalPanelController.shared.sync(request: request, appState: appState, configuredHost: appState.configuredHost(for: request)) { outcome, id in
-                                appState.resolvePendingApproval(outcome, requestID: id)
+                            SigningApprovalPanelController.shared.sync(request: request, appState: appState) { decision, id in
+                                appState.resolvePendingApproval(decision, requestID: id)
                             }
                         }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
@@ -742,7 +739,7 @@ struct MenuBarContentView: View {
 
     /// The latest signing requests, so "who just used my key" is answered without opening the main window.
     private var recentSigningList: some View {
-        let entries = appState.payload.auditLog.prefix(Self.recentSigningLimit)
+        let entries = appState.auditEntries.prefix(Self.recentSigningLimit)
         return VStack(alignment: .leading, spacing: 3) {
             MenuBarSectionHeader(title: "最近签名", icon: "clock.arrow.circlepath") {
                 if !entries.isEmpty {

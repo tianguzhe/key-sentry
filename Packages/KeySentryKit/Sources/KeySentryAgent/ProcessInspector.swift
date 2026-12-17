@@ -1,7 +1,5 @@
-import Darwin
 import Foundation
 import KeySentryCore
-import Security
 
 public enum SSHRequestKind: Sendable {
     case gitPush, gitFetch, gitTest, git, login, remoteCommand, transfer, unknown
@@ -67,85 +65,40 @@ public struct AgentCallerInfo: Sendable, Equatable {
 
 public enum ProcessInspector {
     public static func inspect(socketFD: Int32) -> AgentCallerInfo {
-        var pid: pid_t = 0
-        var token = audit_token_t()
-        var tokenSize = socklen_t(MemoryLayout<audit_token_t>.size)
-        let hasToken = getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenSize) == 0
-        var len = socklen_t(MemoryLayout<pid_t>.size)
-        let rc = getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERPID, &pid, &len)
-        guard rc == 0, pid > 0 else {
-            return AgentCallerInfo(
-                pid: -1,
-                processName: "未知进程",
-                executablePath: "",
-                parentChain: ["未知进程"]
-            )
-        }
-        var caller = inspect(pid: pid)
-        if hasToken, tokenSize == MemoryLayout<audit_token_t>.size {
-            caller.verifiedIdentity = verifiedIdentity(for: &token)
-        }
-        return caller
-    }
-
-    private static func verifiedIdentity(for token: inout audit_token_t) -> SigningCallerIdentity? {
-        // Verify the connecting process, not an executable found at a path or an ancestor's signature.
-        let auditToken = withUnsafeBytes(of: &token) { Data($0) }
-        var code: SecCode?
-        var staticCode: SecStaticCode?
-        var requirement: SecRequirement?
-        var information: CFDictionary?
-        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: auditToken] as CFDictionary, [], &code) == errSecSuccess,
-              let code,
-              SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
-              let requirement,
-              SecCodeCheckValidity(code, [], requirement) == errSecSuccess,
-              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
-              let staticCode,
-              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
-              let details = information as? [String: Any],
-              let identifier = details[kSecCodeInfoIdentifier as String] as? String,
-              let codeHash = details[kSecCodeInfoUnique as String] as? Data,
-              !codeHash.isEmpty else { return nil }
-        return SigningCallerIdentity(
-            identifier: identifier,
-            teamIdentifier: details[kSecCodeInfoTeamIdentifier as String] as? String,
-            codeHash: codeHash
-        )
+        inspect(snapshot: LocalProcessInspector.inspect(socketFD: socketFD))
     }
 
     public static func inspect(pid: Int32) -> AgentCallerInfo {
-        let path = executablePath(for: pid)
-        let name = path.isEmpty ? processNameFallback(for: pid) : URL(fileURLWithPath: path).lastPathComponent
-        let argv = processArguments(for: pid)
+        inspect(snapshot: LocalProcessInspector.inspect(pid: pid))
+    }
 
-        let ancestry = ancestry(
-            of: pid,
-            name: name,
-            path: path,
-            parentOf: parentPID(of:),
-            describe: { pid in
-                let path = executablePath(for: pid)
-                return (path.isEmpty ? processNameFallback(for: pid) : URL(fileURLWithPath: path).lastPathComponent, path)
-            }
-        )
-        let chain = ancestry.chain
-        let sourceApplication = ancestry.sourceApplication
-
+    public static func inspect(snapshot: LocalProcessSnapshot) -> AgentCallerInfo {
+        guard snapshot.pid > 0 else {
+            return AgentCallerInfo(
+                pid: snapshot.pid,
+                processName: snapshot.processName,
+                executablePath: snapshot.executablePath,
+                parentChain: snapshot.parentChain
+            )
+        }
         // Request classification looks for transfer tools (scp/rsync) anywhere in the chain; keep it to the
         // ancestors it always saw so the longer search for the source app cannot change how a request is read.
-        let parsed = parseRequest(argv: argv, parentChain: Array(chain.prefix(ancestry.classificationCount)))
+        let parsed = parseRequest(
+            argv: snapshot.arguments,
+            parentChain: Array(snapshot.parentChain.prefix(snapshot.classificationCount))
+        )
         var caller = AgentCallerInfo(
-            pid: pid,
-            processName: name.isEmpty ? "PID \(pid)" : name,
-            executablePath: path,
-            parentChain: chain,
-            commandLine: argv.joined(separator: " "),
+            pid: snapshot.pid,
+            processName: snapshot.processName,
+            executablePath: snapshot.executablePath,
+            parentChain: snapshot.parentChain,
+            commandLine: snapshot.commandLine,
             intentSummary: parsed.intentSummary,
             targetHost: parsed.targetHost,
             targetDetail: parsed.targetDetail
         )
-        caller.sourceApplication = sourceApplication
+        caller.sourceApplication = snapshot.sourceApplication
+        caller.verifiedIdentity = snapshot.verifiedIdentity
         caller.requestKind = parsed.kind
         caller.originalHost = parsed.originalHost
         caller.gitRepoPath = parsed.gitRepoPath
@@ -158,14 +111,10 @@ public enum ProcessInspector {
     }
 
     /// Parents always recorded, and the window request classification uses.
-    static let classificationDepth = 4
-    /// Hard cap on the walk while no `.app` has been found yet. A terminal adds several hops before the app
-    /// (`ssh ← git ← git ← zsh ← login ← Ghostty`), which the classification window alone cannot reach.
-    static let sourceApplicationSearchDepth = 12
+    static var classificationDepth: Int { LocalProcessInspector.classificationDepth }
+    /// Hard cap on the walk while no `.app` has been found yet.
+    static var sourceApplicationSearchDepth: Int { LocalProcessInspector.sourceApplicationSearchDepth }
 
-    /// Walks from `pid` towards launchd, leaf first. Collects at least `classificationDepth` parents, then keeps going
-    /// only until the first `.app` bundle is found, so the source shown (and used for unlock-prompt quieting) is the
-    /// app the user works in rather than `login` or a shell.
     static func ancestry(
         of pid: Int32,
         name: String,
@@ -173,31 +122,13 @@ public enum ProcessInspector {
         parentOf: (Int32) -> Int32,
         describe: (Int32) -> (name: String, path: String)
     ) -> (chain: [String], classificationCount: Int, sourceApplication: String?) {
-        var sourceApplication = applicationName(from: path)
-        var chain: [String] = [name]
-        // Entries gathered within the first `classificationDepth` hops; nameless (exited) parents are skipped,
-        // so this is counted rather than derived from the depth.
-        var classificationCount: Int?
-        var cursor = parentOf(pid)
-        var hops = 0
-        while cursor > 1, hops < classificationDepth || (sourceApplication == nil && hops < sourceApplicationSearchDepth) {
-            let parent = describe(cursor)
-            if sourceApplication == nil { sourceApplication = applicationName(from: parent.path) }
-            if !parent.name.isEmpty {
-                chain.append(parent.name)
-            }
-            let next = parentOf(cursor)
-            if next == cursor { break }
-            cursor = next
-            hops += 1
-            if hops == classificationDepth { classificationCount = chain.count }
-        }
-        return (chain, classificationCount ?? chain.count, sourceApplication)
-    }
-
-    private static func applicationName(from executablePath: String) -> String? {
-        guard let bundle = executablePath.split(separator: "/").first(where: { $0.hasSuffix(".app") }) else { return nil }
-        return String(bundle.dropLast(4))
+        LocalProcessInspector.ancestry(
+            of: pid,
+            name: name,
+            path: path,
+            parentOf: parentOf,
+            describe: describe
+        )
     }
 
     /// Splits what people paste into a host field — `user@host[:port]`, `ssh://user@host:port` or a whole
@@ -483,72 +414,5 @@ public enum ProcessInspector {
             return String(remainder[..<spaceIdx])
         }
         return remainder
-    }
-
-    /// Reads full argv array of a local process via Darwin `KERN_PROCARGS2` sysctl.
-    private static func processArguments(for pid: Int32) -> [String] {
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0,
-              size > MemoryLayout<Int32>.size,
-              size <= 1_048_576
-        else {
-            return []
-        }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return []
-        }
-
-        let argc: Int32 = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
-        guard argc > 0, argc < 256 else { return [] }
-
-        var idx = MemoryLayout<Int32>.size
-        // Skip exec_path (NUL-terminated)
-        while idx < size, buffer[idx] != 0 { idx += 1 }
-        // Skip trailing NUL padding after exec_path
-        while idx < size, buffer[idx] == 0 { idx += 1 }
-
-        var args: [String] = []
-        args.reserveCapacity(Int(argc))
-        while idx < size, args.count < Int(argc) {
-            let start = idx
-            while idx < size, buffer[idx] != 0 { idx += 1 }
-            let slice = buffer[start ..< idx]
-            if let str = String(bytes: slice, encoding: .utf8) {
-                args.append(str)
-            }
-            idx += 1
-        }
-        return args
-    }
-
-    private static func executablePath(for pid: Int32) -> String {
-        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let ret = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard ret > 0 else { return "" }
-        let bytes = buffer.prefix(Int(ret)).map { UInt8(bitPattern: $0) }
-        return String(decoding: bytes, as: UTF8.self)
-    }
-
-    private static func parentPID(of pid: Int32) -> Int32 {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
-        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
-        guard ret == size else { return 0 }
-        return Int32(info.pbi_ppid)
-    }
-
-    private static func processNameFallback(for pid: Int32) -> String {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
-        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
-        guard ret == size else { return "PID \(pid)" }
-        let name = withUnsafePointer(to: info.pbi_comm) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) { cstr in
-                String(cString: cstr)
-            }
-        }
-        return name.isEmpty ? "PID \(pid)" : name
     }
 }

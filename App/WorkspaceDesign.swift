@@ -66,8 +66,14 @@ extension Font {
 enum WorkspaceFormat {
     static let locale = Locale(identifier: "zh_Hans")
 
+    private static let relativeStyle = Date.RelativeFormatStyle(presentation: .named).locale(locale)
+    private static let dateStyle = Date.FormatStyle.dateTime.year().month().day().locale(locale)
+    private static let monthDayStyle = Date.FormatStyle.dateTime.month().day().locale(locale)
+    private static let dateTimeStyle = Date.FormatStyle.dateTime.year().month().day().hour().minute().locale(locale)
+    private static let dateTimeSecondsStyle = Date.FormatStyle.dateTime.year().month().day().hour().minute().second().locale(locale)
+
     static func relative(_ date: Date) -> String {
-        date.formatted(.relative(presentation: .named).locale(locale))
+        relativeStyle.format(date)
     }
 
     static func time(_ date: Date, includingSeconds: Bool = false) -> String {
@@ -77,16 +83,20 @@ enum WorkspaceFormat {
         return time + String(format: ":%02d", components.second ?? 0)
     }
 
+    static func monthDay(_ date: Date) -> String {
+        monthDayStyle.format(date)
+    }
+
     static func date(_ date: Date) -> String {
-        date.formatted(.dateTime.year().month().day().locale(locale))
+        dateStyle.format(date)
     }
 
     static func dateTime(_ date: Date) -> String {
-        date.formatted(.dateTime.year().month().day().hour().minute().locale(locale))
+        dateTimeStyle.format(date)
     }
 
     static func dateTimeWithSeconds(_ date: Date) -> String {
-        date.formatted(.dateTime.year().month().day().hour().minute().second().locale(locale))
+        dateTimeSecondsStyle.format(date)
     }
 }
 
@@ -96,11 +106,17 @@ enum WorkspaceMetrics {
 }
 
 extension View {
+    /// Applies the standard elevated card surface. The shadow is attached strictly to the opaque background shape
+    /// rather than the composite container so scrolling subviews (`ScrollView` / `NSTableView`) do not trigger
+    /// per-frame CoreAnimation offscreen rasterization.
     func workspaceSurface(cornerRadius: CGFloat = 8) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius)
-        return background(Color.ksSurface, in: shape)
-            .overlay { shape.strokeBorder(Color.ksLine).allowsHitTesting(false) }
-            .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
+        return background {
+            shape
+                .fill(Color.ksSurface)
+                .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
+        }
+        .overlay { shape.strokeBorder(Color.ksLine).allowsHitTesting(false) }
     }
 
     func workspaceTextInput() -> some View {

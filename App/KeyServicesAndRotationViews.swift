@@ -39,6 +39,11 @@ struct KeyBoundServicesSection: View {
     }
 
     var body: some View {
+        let boundHosts = boundHosts
+        let boundGitRoutes = boundGitRoutes
+        let otherHosts = otherHosts
+        let externalServices = externalServices
+
         WorkspaceSection(title: "已绑定的主机与 Git 路径路由") {
             VStack(alignment: .leading, spacing: 10) {
                 if boundHosts.isEmpty, boundGitRoutes.isEmpty {

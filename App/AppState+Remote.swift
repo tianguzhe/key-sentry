@@ -40,7 +40,7 @@ extension AppState {
 
     func hostCheckLabel(_ check: HostCheck, kind: HostCheckKind) -> String {
         if let result = check.result { return result }
-        if let pid = check.pid, approvalQueue.contains(where: { $0.request.caller.pid == pid }) { return "等待签名批准…" }
+        if let pid = check.pid, approvalQueue.contains(where: { $0.request.callerPID == pid }) { return "等待签名批准…" }
         return kind == .audit ? "正在巡检 sshd…" : "正在连接…"
     }
 
@@ -73,7 +73,7 @@ extension AppState {
     /// key. The agent records its decision before replying, so a refusal for this ssh process is already logged.
     func signingRefusal(pid: Int32?, since start: Date) -> SigningDecision? {
         guard let pid else { return nil }
-        return payload.auditLog.first { $0.callerPID == pid && $0.timestamp >= start && !$0.decision.wasAllowed }?.decision
+        return auditEntries.first { $0.callerPID == pid && $0.timestamp >= start && !$0.decision.wasAllowed }?.decision
     }
 
     static func signingRefusalMessage(_ decision: SigningDecision) -> String {
@@ -113,7 +113,7 @@ extension AppState {
             if acceptsWorkspaceResult, let configuration, let key, let check, let pid = check.pid,
                hostChecks[host.id]?[.publicKeyDiagnostic] === check,
                (try? SSHConfigManager.migrationConfigurationFingerprint()) == configuration,
-               (pendingAuditEntries + payload.auditLog).contains(where: {
+               (pendingAuditEntries + auditEntries).contains(where: {
                    $0.callerPID == pid && $0.timestamp >= start && $0.keyID == key.id && $0.purpose == .sshLogin
                        && [.approvedOnce, .approvedCached, .approvedAuto].contains($0.decision)
                })

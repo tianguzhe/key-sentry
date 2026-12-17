@@ -68,7 +68,7 @@ public extension AppState {
     /// already explicitly bound to this key (or dismissed by the user) and deduplicating host aliases against IPs.
     func recentExternalServices(for keyID: UUID, includingDismissed: Bool = false) -> [KeyObservedService] {
         let dismissed = includingDismissed ? [] : payload.keys.first(where: { $0.id == keyID })?.dismissedObservedServices ?? []
-        return Self.observedServices(for: keyID, hosts: payload.hosts, routes: payload.gitRoutes, entries: payload.auditLog, dismissed: Set(dismissed))
+        return Self.observedServices(for: keyID, hosts: payload.hosts, routes: payload.gitRoutes, entries: auditEntries, dismissed: Set(dismissed))
     }
 
     internal nonisolated static func observedServices(for keyID: UUID, hosts: [ManagedHost], routes: [GitIdentityRoute], entries: [SigningAuditEntry],
@@ -118,14 +118,21 @@ public extension AppState {
 
     internal func repairLegacyRotationAccounts() async {
         guard payload.rotationPlans.contains(where: { $0.accountsReconciled != true }) else { return }
-        do { try await updateVault { Self.reconcileRotationAccounts(in: &$0, newEntries: []) } }
+        let snapshot = auditEntries
+        do { try await updateVault { _ = Self.reconcileRotationAccounts(in: &$0, auditEntries: snapshot, newEntries: []) } }
         catch { errorBanner = error.localizedDescription }
     }
 
-    internal nonisolated static func reconcileRotationAccounts(in payload: inout VaultPayload, newEntries: [SigningAuditEntry]) {
+    @discardableResult
+    internal nonisolated static func reconcileRotationAccounts(
+        in payload: inout VaultPayload,
+        auditEntries: [SigningAuditEntry],
+        newEntries: [SigningAuditEntry]
+    ) -> Bool {
+        var changed = false
         for index in payload.rotationPlans.indices {
             let plan = payload.rotationPlans[index]
-            let entries = plan.accountsReconciled == true ? newEntries : payload.auditLog
+            let entries = plan.accountsReconciled == true ? newEntries : auditEntries
             let services = observedServices(for: plan.oldKeyID, hosts: payload.hosts, routes: payload.gitRoutes, entries: entries)
             for service in services {
                 let listed = plan.targets.contains { target in
@@ -135,10 +142,15 @@ public extension AppState {
                 if !listed {
                     payload.rotationPlans[index].targets.append(service.rotationTarget)
                     payload.rotationPlans[index].completedAt = nil
+                    changed = true
                 }
             }
-            payload.rotationPlans[index].accountsReconciled = true
+            if payload.rotationPlans[index].accountsReconciled != true {
+                payload.rotationPlans[index].accountsReconciled = true
+                changed = true
+            }
         }
+        return changed
     }
 
     func dismissObservedService(_ serviceID: String, for keyID: UUID) async {

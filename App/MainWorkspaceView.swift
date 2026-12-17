@@ -443,7 +443,7 @@ struct SigningActivityStrip: View {
     private static let expandedLimit = 5
 
     var body: some View {
-        let entries = appState.payload.auditLog
+        let entries = appState.auditEntries
         VStack(spacing: 0) {
             Rectangle().fill(Color.ksLine).frame(height: 1).accessibilityHidden(true)
             HStack(spacing: 12) {
