@@ -96,6 +96,7 @@ struct SigningAuditLogView: View {
         var id: Date { day }
     }
 
+    @MainActor
     private struct DerivedAuditState {
         var allRows: [PreparedRow] = []
         var todayCount = 0
@@ -192,12 +193,20 @@ struct SigningAuditLogView: View {
         VStack(spacing: 0) {
             WorkspacePageHeader(title: "签名记录", subtitle: headerSubtitle) {
                 Menu {
-                    Button("CSV…") { export(entries, as: .csv) }
-                    Button("JSON…") { export(entries, as: .json) }
+                    Button("导出筛选结果（CSV）…") { export(entries, as: .csv) }
+                        .disabled(entries.isEmpty)
+                    Button("导出筛选结果（JSON）…") { export(entries, as: .json) }
+                        .disabled(entries.isEmpty)
+                    Divider()
+                    Button("校验审计哈希链") {
+                        appState.performWorkspaceTask { await appState.verifyAuditLogChain() }
+                    }
+                    Button("复制验签公钥（PEM）") {
+                        appState.performWorkspaceTask { await appState.copyAuditAttestationPublicKey() }
+                    }
                 } label: {
-                    Label("导出筛选结果", systemImage: "square.and.arrow.up")
+                    Label("导出与验证", systemImage: "checkmark.seal")
                 }
-                .disabled(entries.isEmpty)
                 if !visibleExpanded.isEmpty {
                     Button {
                         withAnimation(.snappy(duration: 0.2)) {
@@ -284,6 +293,9 @@ struct SigningAuditLogView: View {
                                                         } ?? "请根据原连接核对并填写服务器地址和端口。")
                                                         hostDraft = candidate
                                                     }
+                                                },
+                                                onCopyAttestation: {
+                                                    appState.performWorkspaceTask { await appState.copyAuditAttestationReceipt(for: entry) }
                                                 }
                                             )
                                             .id(entry.id)
@@ -436,6 +448,7 @@ private struct AuditLogEntryRow: View {
     let onToggle: () -> Void
     let onInspectKey: () -> Void
     let onAddHost: (() -> Void)?
+    let onCopyAttestation: () -> Void
 
     @State private var isHovered = false
     @State private var copiedField: String?
@@ -733,6 +746,25 @@ private struct AuditLogEntryRow: View {
                                 .allowsHitTesting(false)
                         }
                     }
+                }
+            }
+
+            AuditDetailField(label: "防篡改与回执") {
+                HStack(spacing: 8) {
+                    if let link = entry.chainLink {
+                        Text(verbatim: "#\(link.sequence) · \(link.entryHash.prefix(12))…")
+                            .font(.ksMono)
+                            .foregroundStyle(Color.ksMuted)
+                            .help("审计哈希链序号 #\(link.sequence)\n条目摘要：\(link.entryHash)")
+                    } else {
+                        Text("历史记录（无链式锚点）")
+                            .font(.ksDetail)
+                            .foregroundStyle(Color.ksMuted)
+                    }
+                    Spacer(minLength: 4)
+                    Button("复制脱敏回执", systemImage: "checkmark.seal", action: onCopyAttestation)
+                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                        .help("生成 ES256 签名的脱敏验证回执，不含密钥与完整命令行")
                 }
             }
         }

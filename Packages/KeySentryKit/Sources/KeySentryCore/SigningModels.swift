@@ -260,11 +260,13 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var sourceApplication: String?
     /// Structured request facts; nil on entries recorded before it was introduced.
     public var context: SigningAuditContext?
+    /// Tamper-evident sequential hash chain metadata assigned when persisted to `vault.ks.audit-log`.
+    public var chainLink: AuditChainLink?
 
     private enum CodingKeys: String, CodingKey {
         case id, timestamp, eventKind, keyID, keyName, keyFingerprint, callerProcess, callerPath
         case callerChain, callerPID, decision, targetHost, purpose, verifiedCaller
-        case usesDefaultSSHConfig, sourceApplication, context
+        case usesDefaultSSHConfig, sourceApplication, context, chainLink
     }
 
     public init(
@@ -284,7 +286,8 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         verifiedCaller: SigningCallerIdentity? = nil,
         usesDefaultSSHConfig: Bool? = nil,
         sourceApplication: String? = nil,
-        context: SigningAuditContext? = nil
+        context: SigningAuditContext? = nil,
+        chainLink: AuditChainLink? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -303,6 +306,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         self.usesDefaultSSHConfig = usesDefaultSSHConfig
         self.sourceApplication = sourceApplication
         self.context = context
+        self.chainLink = chainLink
     }
 
     public init(from decoder: Decoder) throws {
@@ -325,6 +329,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
         usesDefaultSSHConfig = try c.decodeIfPresent(Bool.self, forKey: .usesDefaultSSHConfig)
         sourceApplication = try c.decodeIfPresent(String.self, forKey: .sourceApplication)
         context = try c.decodeIfPresent(SigningAuditContext.self, forKey: .context)
+        chainLink = try c.decodeIfPresent(AuditChainLink.self, forKey: .chainLink)
     }
 
     /// Returns `targetHost` if stored structurally, or falls back to extracting a `user@host[:port]` token from

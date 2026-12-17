@@ -233,4 +233,59 @@ extension AppState {
             return false
         }
     }
+
+    // MARK: - Audit Chain Integrity & Redacted Attestation Receipts
+
+    func verifyAuditLogChain() async {
+        guard isUnlocked else { return }
+        clearBanners()
+        _ = await flushPendingAuditNow()
+        do {
+            let report = try await store.verifyAuditChain()
+            if report.isValid {
+                if let first = report.firstSequence, let last = report.lastSequence {
+                    let windowNote = report.isTruncatedWindow ? "（滚动窗口）" : ""
+                    let legacyNote = report.legacyUnchainedEntries > 0 ? "，另含 \(report.legacyUnchainedEntries) 条升级前历史记录" : ""
+                    statusBanner = "审计哈希链校验通过：\(report.chainedEntries) 条记录连续完整（#\(first)–#\(last)\(windowNote)）\(legacyNote)"
+                } else {
+                    statusBanner = report.totalEntries == 0
+                        ? "当前暂无审计记录"
+                        : "当前 \(report.totalEntries) 条均为升级前历史记录，新记录将自动加入防篡改哈希链"
+                }
+            } else {
+                errorBanner = "审计哈希链检测到 \(report.issues.count) 处异常，日志可能已被篡改或截断。"
+            }
+        } catch {
+            errorBanner = "审计链校验失败：\(error.localizedDescription)"
+        }
+    }
+
+    func copyAuditAttestationPublicKey() async {
+        guard isUnlocked else { return }
+        clearBanners()
+        do {
+            let info = try await store.attestationPublicKey()
+            WorkspaceClipboard.copy(info.publicKeyPEM)
+            let backing = info.isHardwareBacked ? "安全隔区硬件密钥" : "保险库加密软件密钥"
+            statusBanner = "已复制审计验签公钥（P-256 PEM · \(backing) · \(info.keyID.prefix(12))…）"
+        } catch {
+            errorBanner = "导出验签公钥失败：\(error.localizedDescription)"
+        }
+    }
+
+    func copyAuditAttestationReceipt(for entry: SigningAuditEntry) async {
+        guard isUnlocked else { return }
+        clearBanners()
+        if entry.chainLink == nil, !pendingAuditEntries.isEmpty {
+            _ = await flushPendingAuditNow()
+        }
+        do {
+            let receipt = try await store.issueAttestationReceipt(for: entry)
+            let json = try String(decoding: receipt.encodePrettyJSON(), as: UTF8.self)
+            WorkspaceClipboard.copy(json)
+            statusBanner = "已复制脱敏验证回执（ES256 签名，不含私钥、Token 或完整命令）"
+        } catch {
+            errorBanner = "生成验证回执失败：\(error.localizedDescription)"
+        }
+    }
 }
