@@ -214,7 +214,7 @@ public actor VaultStore {
     private func writeAuditJournalToDisk(_ entries: [SigningAuditEntry], context: SealContext) throws {
         let payload = AuditJournalPayload(version: 1, vaultID: context.vaultID, entries: entries)
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .iso8601Milliseconds
         encoder.outputFormatting = [.sortedKeys]
         try writeSealed(
             seal(encoder.encode(payload), purpose: "audit-journal", context: context),
@@ -232,7 +232,7 @@ public actor VaultStore {
         }
         let data = try openStored(stored, key: activeKey, purpose: "audit-journal")
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601Milliseconds
         let journal = try decoder.decode(AuditJournalPayload.self, from: data)
         guard journal.version == 1, journal.vaultID == vaultID, journal.entries.count <= 1000 else {
             throw VaultError.invalidEnvelope("审计 journal 版本或大小无效")
@@ -436,7 +436,7 @@ public actor VaultStore {
         }
         let data = try openStored(stored, key: symmetricKey, purpose: "audit-log")
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601Milliseconds
         let log = try decoder.decode(AuditLogPayload.self, from: data)
         guard log.version == 1, log.vaultID == vaultID, log.entries.count <= Self.maxAuditLogEntries else {
             throw VaultError.invalidEnvelope("审计日志版本或大小无效")
@@ -463,7 +463,7 @@ public actor VaultStore {
             headHash: head.sequence > 0 ? head.hash : nil
         )
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .iso8601Milliseconds
         encoder.outputFormatting = [.sortedKeys]
         try writeSealed(
             seal(encoder.encode(logPayload), purpose: "audit-log", context: context),
@@ -960,6 +960,7 @@ public actor VaultStore {
                 kdf: context.kdf
             )
             let encoder = JSONEncoder()
+            // Frozen v1/v2 container format (its exportedAt is part of the v2 AAD): keep `.iso8601`.
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             return try encoder.encode(envelope)
@@ -973,7 +974,7 @@ public actor VaultStore {
     /// Same plaintext encoding as `VaultCrypto.seal`, so v1/v2 and v3 vaults carry identical payload JSON.
     private static func encodePayload(_ payload: VaultPayload) throws -> Data {
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .iso8601Milliseconds
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(payload)
     }
@@ -981,7 +982,7 @@ public actor VaultStore {
     /// Like `VaultCrypto.openWithKey`, an undecodable payload is reported as an authentication failure.
     private static func decodePayload(_ data: Data) throws -> VaultPayload {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601Milliseconds
         do {
             return try decoder.decode(VaultPayload.self, from: data)
         } catch {
@@ -1032,6 +1033,7 @@ public actor VaultStore {
             return try .v3(VaultEnvelopeV3.parse(data))
         }
         let decoder = JSONDecoder()
+        // Frozen v1/v2 container format written by older releases: keep `.iso8601`.
         decoder.dateDecodingStrategy = .iso8601
         do {
             return try .legacy(decoder.decode(VaultEnvelope.self, from: data))

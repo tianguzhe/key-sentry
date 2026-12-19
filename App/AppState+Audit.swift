@@ -246,7 +246,9 @@ extension AppState {
                 if let first = report.firstSequence, let last = report.lastSequence {
                     let windowNote = report.isTruncatedWindow ? "（滚动窗口）" : ""
                     let legacyNote = report.legacyUnchainedEntries > 0 ? "，另含 \(report.legacyUnchainedEntries) 条升级前历史记录" : ""
-                    statusBanner = "审计哈希链校验通过：\(report.chainedEntries) 条记录连续完整（#\(first)–#\(last)\(windowNote)）\(legacyNote)"
+                    let precisionNote = report.recoveredPrecisionEntries > 0
+                        ? "，其中 \(report.recoveredPrecisionEntries) 条为旧版本按秒保存的记录（已补算毫秒后通过）" : ""
+                    statusBanner = "审计哈希链校验通过：\(report.chainedEntries) 条记录连续完整（#\(first)–#\(last)\(windowNote)）\(legacyNote)\(precisionNote)"
                 } else {
                     statusBanner = report.totalEntries == 0
                         ? "当前暂无审计记录"

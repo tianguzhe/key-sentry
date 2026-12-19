@@ -40,6 +40,9 @@ public struct AuditChainVerificationReport: Sendable, Equatable {
     public let lastSequence: UInt64?
     public let headHash: String?
     public let issues: [AuditChainVerificationIssue]
+    /// Entries stored before timestamps kept milliseconds: their hash matched only after recovering the millisecond
+    /// value that whole-second storage dropped (see `AuditChainHasher.matchesWithRecoveredMilliseconds`).
+    public let recoveredPrecisionEntries: Int
 }
 
 public enum AuditChainHasher {
@@ -79,13 +82,36 @@ public enum AuditChainHasher {
         sequence: UInt64,
         previousHash: String
     ) throws -> String {
-        let record = CanonicalRecord(
+        let record = canonicalRecord(
+            for: entry,
+            vaultID: vaultID,
+            sequence: sequence,
+            previousHash: previousHash,
+            timestampMillis: timestampMillis(for: entry.timestamp)
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let payload = try encoder.encode(record)
+        var hasher = SHA256()
+        hasher.update(data: domainSeparator)
+        hasher.update(data: payload)
+        return hexString(Data(hasher.finalize()))
+    }
+
+    private static func canonicalRecord(
+        for entry: SigningAuditEntry,
+        vaultID: UUID,
+        sequence: UInt64,
+        previousHash: String,
+        timestampMillis: Int64
+    ) -> CanonicalRecord {
+        CanonicalRecord(
             version: 1,
             vaultID: vaultID.uuidString,
             sequence: sequence,
             previousHash: previousHash,
             eventID: entry.id.uuidString,
-            timestampMillis: timestampMillis(for: entry.timestamp),
+            timestampMillis: timestampMillis,
             eventKind: entry.eventKind.rawValue,
             keyID: entry.keyID?.uuidString,
             keyName: entry.keyName,
@@ -101,13 +127,47 @@ public enum AuditChainHasher {
             isForwarded: entry.context?.isForwarded ?? false,
             actionKind: entry.context?.actionKind.rawValue
         )
+    }
+
+    /// Recovers entries written while audit files stored whole-second timestamps. The hash was computed over the
+    /// original milliseconds, but the file kept only the (truncated) second, so a reloaded entry no longer matched.
+    /// For an entry whose stored timestamp is a whole second, this tries every millisecond the original could have
+    /// rounded to (S*1000 … S*1000+1000). Only the timestamp's sub-second part is searched; every other field must still
+    /// match exactly, so this cannot hide any other edit.
+    ///
+    /// Cost: the canonical record is encoded once with a sentinel timestamp and only the digits are swapped per
+    /// candidate, so each candidate is one SHA-256 (~2M hashes for a full 2,000-entry log).
+    static func matchesWithRecoveredMilliseconds(
+        _ entry: SigningAuditEntry,
+        vaultID: UUID,
+        link: AuditChainLink
+    ) -> Bool {
+        let storedMillis = timestampMillis(for: entry.timestamp)
+        guard storedMillis % 1000 == 0, let expected = hexData(link.entryHash) else { return false }
+        let sentinel = Int64.min
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let payload = try encoder.encode(record)
-        var hasher = SHA256()
-        hasher.update(data: domainSeparator)
-        hasher.update(data: payload)
-        return hexString(Data(hasher.finalize()))
+        guard let payload = try? encoder.encode(canonicalRecord(
+            for: entry,
+            vaultID: vaultID,
+            sequence: link.sequence,
+            previousHash: link.previousHash,
+            timestampMillis: sentinel
+        )) else { return false }
+        // The unescaped key only occurs as the real field: string values containing it are encoded with \".
+        let marker = Data("\"timestampMillis\":\(sentinel)".utf8)
+        guard let range = payload.range(of: marker) else { return false }
+        let prefix = payload[..<range.lowerBound] + Data("\"timestampMillis\":".utf8)
+        let suffix = payload[range.upperBound...]
+        for candidate in storedMillis ... storedMillis + 1000 {
+            var hasher = SHA256()
+            hasher.update(data: domainSeparator)
+            hasher.update(data: prefix)
+            hasher.update(data: Data(String(candidate).utf8))
+            hasher.update(data: suffix)
+            if Data(hasher.finalize()) == expected { return true }
+        }
+        return false
     }
 
     public static func makeLink(
@@ -128,6 +188,7 @@ public enum AuditChainHasher {
         var isTruncatedWindow = false
         var firstSequence: UInt64?
         var previousLink: AuditChainLink?
+        var recoveredPrecisionCount = 0
 
         for entry in newestFirst.reversed() {
             guard let link = entry.chainLink else {
@@ -175,7 +236,11 @@ public enum AuditChainHasher {
                 previousHash: link.previousHash
             ) {
                 if recomputed != link.entryHash {
-                    issues.append(.entryHashMismatch(entryID: entry.id, sequence: link.sequence))
+                    if matchesWithRecoveredMilliseconds(entry, vaultID: vaultID, link: link) {
+                        recoveredPrecisionCount += 1
+                    } else {
+                        issues.append(.entryHashMismatch(entryID: entry.id, sequence: link.sequence))
+                    }
                 }
             } else {
                 issues.append(.entryHashMismatch(entryID: entry.id, sequence: link.sequence))
@@ -193,7 +258,8 @@ public enum AuditChainHasher {
             firstSequence: firstSequence,
             lastSequence: previousLink?.sequence,
             headHash: previousLink?.entryHash,
-            issues: issues
+            issues: issues,
+            recoveredPrecisionEntries: recoveredPrecisionCount
         )
     }
 
@@ -202,6 +268,20 @@ public enum AuditChainHasher {
         return value.unicodeScalars.allSatisfy { scalar in
             (scalar >= "0" && scalar <= "9") || (scalar >= "a" && scalar <= "f")
         }
+    }
+
+    /// Inverse of `hexString` for a well-formed SHA-256 hex digest; nil for anything else.
+    private static func hexData(_ hex: String) -> Data? {
+        guard isValidSHA256Hex(hex) else { return nil }
+        var bytes = Data(capacity: 32)
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = hex.index(index, offsetBy: 2)
+            guard let byte = UInt8(hex[index ..< next], radix: 16) else { return nil }
+            bytes.append(byte)
+            index = next
+        }
+        return bytes
     }
 
     static func hexString(_ data: Data) -> String {
@@ -393,7 +473,7 @@ public struct AuditAttestationReceipt: Codable, Sendable, Equatable {
             throw AuditAttestationError.invalidSignature
         }
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601Milliseconds
         let claims: AuditAttestationClaims
         do {
             claims = try decoder.decode(AuditAttestationClaims.self, from: claimsJSON)
@@ -520,7 +600,7 @@ public struct AuditAttestationKeyProvider: Sendable {
         provider: AuditAttestationKeyProvider
     ) throws -> AuditAttestationReceipt {
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .iso8601Milliseconds
         encoder.outputFormatting = [.sortedKeys]
         let claimsJSON = try encoder.encode(claims)
         let signatureDER = try provider.sign(AuditAttestationReceipt.signingInput(for: claimsJSON), record)

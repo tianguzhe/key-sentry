@@ -20,9 +20,7 @@ final class VaultFormatMigrationTests: XCTestCase {
 
     private func makeEntry(_ name: String) -> SigningAuditEntry {
         SigningAuditEntry(
-            // Whole seconds: the chain hash uses milliseconds but the audit files store ISO 8601 seconds, so a
-            // sub-second timestamp fails `verifyAuditChain` after any reload, in v2 as well (pre-existing, not v3).
-            timestamp: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)),
+            timestamp: Date(),
             keyID: nil,
             keyName: name,
             keyFingerprint: "SHA256:\(name)",

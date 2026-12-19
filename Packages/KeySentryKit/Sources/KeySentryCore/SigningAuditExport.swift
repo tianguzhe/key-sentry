@@ -8,16 +8,14 @@ public enum SigningAuditExport: String, Sendable {
         switch self {
         case .json:
             let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
+            encoder.dateEncodingStrategy = .iso8601Milliseconds
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             return try encoder.encode(entries)
         case .csv:
-            let date = ISO8601DateFormatter()
-            date.formatOptions.insert(.withFractionalSeconds)
             let header = "时间,事件类型,密钥,指纹,签名用途,结果,进程,进程 ID,已验证代码身份,目标,详细信息,命令"
             let rows = entries.map { entry in
                 [
-                    date.string(from: entry.timestamp), entry.eventKind.label, entry.keyName, entry.keyFingerprint,
+                    KeySentryDateCoding.string(from: entry.timestamp), entry.eventKind.label, entry.keyName, entry.keyFingerprint,
                     entry.purpose?.label ?? "", entry.decision.label, entry.callerProcess,
                     String(entry.callerPID), entry.verifiedCaller?.label ?? "",
                     entry.resolvedTargetHost ?? "", entry.callerChain, entry.callerPath,

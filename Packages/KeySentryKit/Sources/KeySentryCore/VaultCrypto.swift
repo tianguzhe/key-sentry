@@ -191,6 +191,7 @@ public enum VaultCrypto {
             exportedAt: exportedAt
         )
         let encoder = JSONEncoder()
+        // Frozen: the v2 AAD must stay byte-identical to what older releases computed, so no milliseconds here.
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(header)
@@ -206,7 +207,7 @@ public enum VaultCrypto {
         let salt = try randomBytes(16)
         let key = try deriveKey(password: password, salt: salt, params: kdf)
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .iso8601Milliseconds
         encoder.outputFormatting = [.sortedKeys]
         let plaintext = try encoder.encode(payload)
         return try sealEncodedData(
@@ -245,7 +246,7 @@ public enum VaultCrypto {
     ) throws -> VaultPayload {
         let plaintext = try openDataWithKey(envelope: envelope, symmetricKey: symmetricKey, expectedPurpose: expectedPurpose)
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601Milliseconds
         do {
             return try decoder.decode(VaultPayload.self, from: plaintext)
         } catch {
@@ -316,7 +317,7 @@ public enum VaultCrypto {
     ) throws -> VaultEnvelope {
         try validateKDF(kdf, saltLength: salt.count)
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .iso8601Milliseconds
         encoder.outputFormatting = [.sortedKeys]
         let plaintext = try encoder.encode(payload)
         return try sealEncodedData(
