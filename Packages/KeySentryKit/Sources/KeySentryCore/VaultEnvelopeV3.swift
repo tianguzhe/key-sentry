@@ -195,6 +195,13 @@ enum VaultEnvelopeV3 {
         }
     }
 
+    /// Whether the password's UTF-8 bytes are unchanged by NFC, i.e. v1/v2 (raw bytes) and v3 (NFC bytes) derive
+    /// the same key from it. Compares bytes on purpose: Swift's `String ==` uses canonical equivalence, so it would
+    /// report "e\u{301}" == "\u{e9}" and hide exactly the difference that matters here.
+    static func isNFC(_ password: String) -> Bool {
+        Array(password.utf8) == Array(password.precomposedStringWithCanonicalMapping.utf8)
+    }
+
     // MARK: - Seal and open
 
     /// Seals with a fresh random nonce. Under one `K_aead`, random 96-bit nonces are limited to 2^32 encryptions
@@ -251,7 +258,11 @@ enum VaultEnvelopeV3 {
 
     /// Opens with a cached master key (an unlocked session). Structure is validated before decryption.
     static func open(_ data: Data, masterKey: SymmetricKey, expectedPurpose: String?) throws -> Data {
-        let parsed = try parse(data)
+        try open(parse(data), masterKey: masterKey, expectedPurpose: expectedPurpose)
+    }
+
+    /// Opens an envelope that `parse` already validated (callers that need the header before decrypting).
+    static func open(_ parsed: Parsed, masterKey: SymmetricKey, expectedPurpose: String?) throws -> Data {
         try requirePurpose(parsed, expectedPurpose)
         return try decrypt(parsed, masterKey: masterKey)
     }
@@ -262,7 +273,14 @@ enum VaultEnvelopeV3 {
         password: String,
         expectedPurpose: String?
     ) throws -> (plaintext: Data, masterKey: SymmetricKey) {
-        let parsed = try parse(data)
+        try open(parse(data), password: password, expectedPurpose: expectedPurpose)
+    }
+
+    static func open(
+        _ parsed: Parsed,
+        password: String,
+        expectedPurpose: String?
+    ) throws -> (plaintext: Data, masterKey: SymmetricKey) {
         try requirePurpose(parsed, expectedPurpose)
         let masterKey = try deriveMasterKey(password: password, salt: parsed.header.salt, kdf: parsed.header.kdf)
         return try (decrypt(parsed, masterKey: masterKey), masterKey)

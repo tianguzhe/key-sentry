@@ -507,7 +507,18 @@ public final class AppState {
     }
 
     public func unlockVault(masterPassword: String) async {
+        let hadTouchID = isTouchIDUnlockEnabled
         await unlockVault(usingMasterPassword: true) { [store] in try await store.unlock(masterPassword: masterPassword) }
+        guard isUnlocked else { return }
+        // A master-password unlock may upgrade a v2 vault to v3. A password whose NFC form differs is re-keyed with a
+        // new salt, which invalidates the Touch ID wrap; a failed upgrade leaves the vault usable and retries next time.
+        isTouchIDUnlockEnabled = await store.isBiometricUnlockEnabled
+        if hadTouchID, !isTouchIDUnlockEnabled {
+            statusBanner = "保险库已升级为新的加密格式，Touch ID 解锁随之失效，可在 SSH Agent 设置中重新开启。"
+        }
+        if let failure = await store.formatMigrationFailure {
+            errorBanner = "保险库加密格式升级失败，下次用主密码解锁时会重试：\(failure)"
+        }
     }
 
     /// Shared by the master-password and Touch ID paths so both finish the session identically (audit recovery,

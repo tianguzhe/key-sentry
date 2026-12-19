@@ -16,6 +16,73 @@ private struct AuditLogPayload: Codable, Sendable {
     let headHash: String?
 }
 
+/// The two on-disk envelope families: v1/v2 JSON (`VaultEnvelope`) and the portable binary v3 (`VaultEnvelopeV3`,
+/// spec: docs/design/envelope-format-v3.md).
+private enum EnvelopeFormat {
+    case legacyJSON
+    case v3
+}
+
+/// One encrypted file as read from disk. Readers dispatch on each file's own format, so a vault and its sidecars stay
+/// readable when an interrupted migration leaves them in different formats.
+private enum StoredEnvelope {
+    case legacy(VaultEnvelope)
+    case v3(VaultEnvelopeV3.Parsed)
+
+    var format: EnvelopeFormat {
+        switch self {
+        case .legacy: .legacyJSON
+        case .v3: .v3
+        }
+    }
+
+    var vaultID: UUID {
+        switch self {
+        case let .legacy(envelope): envelope.vaultID
+        case let .v3(parsed): parsed.header.vaultID
+        }
+    }
+
+    var salt: Data {
+        switch self {
+        case let .legacy(envelope): envelope.salt
+        case let .v3(parsed): parsed.header.salt
+        }
+    }
+
+    var kdf: Argon2Parameters {
+        switch self {
+        case let .legacy(envelope): envelope.kdf
+        case let .v3(parsed): parsed.header.kdf
+        }
+    }
+
+    var purpose: String {
+        switch self {
+        case let .legacy(envelope): envelope.purpose
+        case let .v3(parsed): parsed.header.purpose
+        }
+    }
+
+    /// When a `.keysentry` backup was exported; nil if the file does not record it.
+    var exportedAt: Date? {
+        switch self {
+        case let .legacy(envelope): envelope.exportedAt
+        case let .v3(parsed):
+            parsed.header.createdAt == 0 ? nil : Date(timeIntervalSince1970: TimeInterval(parsed.header.createdAt))
+        }
+    }
+}
+
+/// Everything needed to seal files for one generation of the vault key.
+private struct SealContext {
+    let key: SymmetricKey
+    let salt: Data
+    let kdf: Argon2Parameters
+    let vaultID: UUID
+    let format: EnvelopeFormat
+}
+
 public actor VaultStore {
     /// Maximum entries kept in the independent encrypted rolling audit log (`vault.ks.audit-log`).
     public static let maxAuditLogEntries = 2000
@@ -32,10 +99,17 @@ public actor VaultStore {
     private var salt: Data?
     private var activeKDF: Argon2Parameters?
     private var activeKey: SymmetricKey?
+    /// Format used for every write in this session. A v1/v2 vault keeps writing v1/v2 until a master-password unlock
+    /// migrates it: v3 derives from the NFC-normalized password, which a Touch ID session cannot check.
+    private var activeFormat: EnvelopeFormat?
     private var payload: VaultPayload?
     private var cachedAuditLog: [SigningAuditEntry]?
     private var cachedAuditChainHead: (sequence: UInt64, hash: String)?
     private var cachedAttestationKey: AuditAttestationKeyRecord?
+
+    /// Why the last attempt to upgrade a v1/v2 vault to v3 failed, or nil. The unlock itself still succeeds and the
+    /// next master-password unlock retries, so callers only need to surface this.
+    public private(set) var formatMigrationFailure: String?
 
     public init(vaultURL: URL = KeySentryPaths.vaultFileURL, kdfParameters: Argon2Parameters = .standard) {
         let resolvedVaultURL = vaultURL.resolvingSymlinksInPath().standardizedFileURL
@@ -57,9 +131,9 @@ public actor VaultStore {
     /// so a passer-by at an unlocked Mac cannot switch the vault to Touch ID on their own.
     public func enableBiometricUnlock(masterPassword: String, sealer: BiometricKeySealer = .secureEnclave) throws {
         guard isUnlocked else { throw VaultError.locked }
-        let envelope = try readEnvelope(from: vaultURL)
-        let (_, key) = try VaultCrypto.openReturningKey(envelope: envelope, password: masterPassword, expectedPurpose: "vault")
-        let wrap = try BiometricKeyWrap.seal(key, vaultID: envelope.vaultID, salt: envelope.salt, sealer: sealer)
+        let stored = try readStored(from: vaultURL)
+        let (_, key) = try openStored(stored, password: masterPassword, purpose: "vault")
+        let wrap = try BiometricKeyWrap.seal(key, vaultID: stored.vaultID, salt: stored.salt, sealer: sealer)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         try AtomicFileWriter.write(encoder.encode(wrap), to: biometricWrapURL, permissions: 0o600)
@@ -81,8 +155,8 @@ public actor VaultStore {
             try disableBiometricUnlock()
             throw BiometricUnlockError.invalidated
         }
-        let envelope = try readEnvelope(from: vaultURL)
-        guard wrap.vaultID == envelope.vaultID, wrap.salt == envelope.salt else {
+        let stored = try readStored(from: vaultURL)
+        guard wrap.vaultID == stored.vaultID, wrap.salt == stored.salt else {
             try disableBiometricUnlock()
             throw BiometricUnlockError.invalidated
         }
@@ -93,19 +167,21 @@ public actor VaultStore {
     /// yields, so the session is indistinguishable from a password unlock.
     public func unlock(biometricKey key: SymmetricKey) throws -> VaultPayload {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
-        let envelope = try readEnvelope(from: vaultURL)
+        let stored = try readStored(from: vaultURL)
         let opened: VaultPayload
         do {
-            opened = try VaultCrypto.openWithKey(envelope: envelope, symmetricKey: key, expectedPurpose: "vault")
+            opened = try Self.decodePayload(openStored(stored, key: key, purpose: "vault"))
         } catch VaultError.invalidPasswordOrCorrupted {
             // Salt matched but the key does not open the vault: the wrap is not trustworthy, so drop it.
             try disableBiometricUnlock()
             throw BiometricUnlockError.invalidated
         }
-        vaultID = envelope.vaultID
-        salt = envelope.salt
-        activeKDF = envelope.kdf
+        vaultID = stored.vaultID
+        salt = stored.salt
+        activeKDF = stored.kdf
         activeKey = key
+        // No password here, so a v1/v2 vault stays v1/v2 until the next master-password unlock migrates it.
+        activeFormat = stored.format
         writerLease = lease
         payload = opened
         cachedAuditLog = nil
@@ -124,7 +200,7 @@ public actor VaultStore {
 
     /// Persists pending audit entries in a separate envelope so a failed Vault write does not lose them on restart.
     public func writeAuditJournal(_ entries: [SigningAuditEntry]) throws {
-        guard let activeKey, let salt, let vaultID, let activeKDF else { throw VaultError.locked }
+        let context = try sessionContext()
         guard entries.count <= 1000 else {
             throw VaultError.ioFailed("待保存的签名审计记录过多")
         }
@@ -132,33 +208,29 @@ public actor VaultStore {
             try clearAuditJournal()
             return
         }
-        let payload = AuditJournalPayload(version: 1, vaultID: vaultID, entries: entries)
+        try writeAuditJournalToDisk(entries, context: context)
+    }
+
+    private func writeAuditJournalToDisk(_ entries: [SigningAuditEntry], context: SealContext) throws {
+        let payload = AuditJournalPayload(version: 1, vaultID: context.vaultID, entries: entries)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
-        let envelope = try VaultCrypto.sealDataWithKey(
-            encoder.encode(payload),
-            symmetricKey: activeKey,
-            salt: salt,
-            vaultID: vaultID,
-            purpose: "audit-journal",
-            kdf: activeKDF
+        try writeSealed(
+            seal(encoder.encode(payload), purpose: "audit-journal", context: context),
+            to: auditJournalURL,
+            allowProtectedInternal: true
         )
-        try writeEnvelope(envelope, to: auditJournalURL, allowProtectedInternal: true)
     }
 
     public func readAuditJournal() throws -> [SigningAuditEntry] {
         guard let activeKey, let vaultID else { throw VaultError.locked }
         guard FileManager.default.fileExists(atPath: auditJournalURL.path) else { return [] }
-        let envelope = try readEnvelope(from: auditJournalURL)
-        guard envelope.vaultID == vaultID else {
+        let stored = try readStored(from: auditJournalURL)
+        guard stored.vaultID == vaultID else {
             throw VaultError.invalidEnvelope("审计 journal 不属于当前保险库")
         }
-        let data = try VaultCrypto.openDataWithKey(
-            envelope: envelope,
-            symmetricKey: activeKey,
-            expectedPurpose: "audit-journal"
-        )
+        let data = try openStored(stored, key: activeKey, purpose: "audit-journal")
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let journal = try decoder.decode(AuditJournalPayload.self, from: data)
@@ -187,17 +259,10 @@ public actor VaultStore {
 
     /// Replaces the independent rolling audit log on disk, capping at `maxAuditLogEntries` without rewriting `vault.ks`.
     public func writeAuditLog(_ entries: [SigningAuditEntry]) throws {
-        guard let activeKey, let salt, let vaultID else { throw VaultError.locked }
+        let context = try sessionContext()
         let normalized = Self.mergeAuditEntries([], into: entries)
         let head = Self.deriveChainHead(from: normalized)
-        try writeAuditLogToDisk(
-            normalized,
-            head: head,
-            symmetricKey: activeKey,
-            salt: salt,
-            vaultID: vaultID,
-            kdf: activeKDF ?? kdfParameters
-        )
+        try writeAuditLogToDisk(normalized, head: head, context: context)
         cachedAuditLog = normalized
         cachedAuditChainHead = head
     }
@@ -206,24 +271,17 @@ public actor VaultStore {
     /// stamping each new entry with a sequential tamper-evident `AuditChainLink` without re-encrypting `vault.ks`.
     @discardableResult
     public func appendAuditEntries(_ newEntries: [SigningAuditEntry]) throws -> [SigningAuditEntry] {
-        guard let activeKey, let salt, let vaultID else { throw VaultError.locked }
+        let context = try sessionContext()
         let existing = try readAuditLog()
         guard !newEntries.isEmpty else { return existing }
         let (stamped, nextHead) = try stampChainLinks(
             on: newEntries,
-            vaultID: vaultID,
+            vaultID: context.vaultID,
             existingNewestFirst: existing,
             startingHead: cachedAuditChainHead ?? Self.deriveChainHead(from: existing)
         )
         let merged = Self.mergeAuditEntries(stamped, into: existing)
-        try writeAuditLogToDisk(
-            merged,
-            head: nextHead,
-            symmetricKey: activeKey,
-            salt: salt,
-            vaultID: vaultID,
-            kdf: activeKDF ?? kdfParameters
-        )
+        try writeAuditLogToDisk(merged, head: nextHead, context: context)
         cachedAuditLog = merged
         cachedAuditChainHead = nextHead
         return merged
@@ -289,7 +347,9 @@ public actor VaultStore {
     /// Loads the rolling audit log and performs one-time migration of legacy `VaultPayload.auditLog` entries and
     /// crash-recovery `vault.ks.audit-journal` entries into `vault.ks.audit-log`.
     public func loadAndMigrateAuditLog() throws -> (entries: [SigningAuditEntry], recoveredEntries: [SigningAuditEntry]) {
-        guard var current = payload, let activeKey, let salt, let vaultID else { throw VaultError.locked }
+        guard var current = payload, let activeKey else { throw VaultError.locked }
+        let context = try sessionContext()
+        let vaultID = context.vaultID
         let loaded = try readAuditLogFromDisk(symmetricKey: activeKey, vaultID: vaultID)
         let stored = loaded.entries
         let journal = try readAuditJournal()
@@ -309,14 +369,7 @@ public actor VaultStore {
 
         let needsAuditLogWrite = !legacy.isEmpty || !stampedRecovered.isEmpty
         if needsAuditLogWrite {
-            try writeAuditLogToDisk(
-                merged,
-                head: nextHead,
-                symmetricKey: activeKey,
-                salt: salt,
-                vaultID: vaultID,
-                kdf: activeKDF ?? kdfParameters
-            )
+            try writeAuditLogToDisk(merged, head: nextHead, context: context)
         }
         if !journal.isEmpty {
             try clearAuditJournal()
@@ -324,14 +377,7 @@ public actor VaultStore {
         if !legacy.isEmpty {
             current.auditLog = []
             current.updatedAt = Date()
-            let envelope = try VaultCrypto.sealWithKey(
-                payload: current,
-                symmetricKey: activeKey,
-                salt: salt,
-                vaultID: vaultID,
-                kdf: activeKDF ?? kdfParameters
-            )
-            try writeEnvelope(envelope)
+            try writeSealed(sealPayload(current, context: context))
             payload = current
         }
         cachedAuditLog = merged
@@ -340,35 +386,26 @@ public actor VaultStore {
     }
 
     private func loadOrCreateAttestationKey(provider: AuditAttestationKeyProvider) throws -> AuditAttestationKeyRecord {
-        guard let activeKey, let salt, let vaultID else { throw VaultError.locked }
+        guard let activeKey else { throw VaultError.locked }
+        let context = try sessionContext()
         if let cachedAttestationKey { return cachedAttestationKey }
-        if let existing = try readAttestationKeyFromDisk(symmetricKey: activeKey, vaultID: vaultID) {
+        if let existing = try readAttestationKeyFromDisk(symmetricKey: activeKey, vaultID: context.vaultID) {
             cachedAttestationKey = existing
             return existing
         }
-        let created = try provider.createKey(vaultID)
-        try writeAttestationKeyToDisk(
-            created,
-            symmetricKey: activeKey,
-            salt: salt,
-            vaultID: vaultID,
-            kdf: activeKDF ?? kdfParameters
-        )
+        let created = try provider.createKey(context.vaultID)
+        try writeAttestationKeyToDisk(created, context: context)
         cachedAttestationKey = created
         return created
     }
 
     private func readAttestationKeyFromDisk(symmetricKey: SymmetricKey, vaultID: UUID) throws -> AuditAttestationKeyRecord? {
         guard FileManager.default.fileExists(atPath: attestationKeyURL.path) else { return nil }
-        let envelope = try readEnvelope(from: attestationKeyURL)
-        guard envelope.vaultID == vaultID else {
+        let stored = try readStored(from: attestationKeyURL)
+        guard stored.vaultID == vaultID else {
             throw VaultError.invalidEnvelope("审计签名密钥不属于当前保险库")
         }
-        let data = try VaultCrypto.openDataWithKey(
-            envelope: envelope,
-            symmetricKey: symmetricKey,
-            expectedPurpose: "attestation-key"
-        )
+        let data = try openStored(stored, key: symmetricKey, purpose: "attestation-key")
         let record = try JSONDecoder().decode(AuditAttestationKeyRecord.self, from: data)
         guard record.version == AuditAttestationKeyRecord.currentVersion, record.vaultID == vaultID else {
             throw VaultError.invalidEnvelope("审计签名密钥版本或归属无效")
@@ -376,24 +413,14 @@ public actor VaultStore {
         return record
     }
 
-    private func writeAttestationKeyToDisk(
-        _ record: AuditAttestationKeyRecord,
-        symmetricKey: SymmetricKey,
-        salt: Data,
-        vaultID: UUID,
-        kdf: Argon2Parameters
-    ) throws {
+    private func writeAttestationKeyToDisk(_ record: AuditAttestationKeyRecord, context: SealContext) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let envelope = try VaultCrypto.sealDataWithKey(
-            encoder.encode(record),
-            symmetricKey: symmetricKey,
-            salt: salt,
-            vaultID: vaultID,
-            purpose: "attestation-key",
-            kdf: kdf
+        try writeSealed(
+            seal(encoder.encode(record), purpose: "attestation-key", context: context),
+            to: attestationKeyURL,
+            allowProtectedInternal: true
         )
-        try writeEnvelope(envelope, to: attestationKeyURL, allowProtectedInternal: true)
     }
 
     private func readAuditLogFromDisk(
@@ -403,15 +430,11 @@ public actor VaultStore {
         guard FileManager.default.fileExists(atPath: auditLogURL.path) else {
             return ([], (0, AuditChainLink.genesisHash))
         }
-        let envelope = try readEnvelope(from: auditLogURL)
-        guard envelope.vaultID == vaultID else {
+        let stored = try readStored(from: auditLogURL)
+        guard stored.vaultID == vaultID else {
             throw VaultError.invalidEnvelope("审计日志不属于当前保险库")
         }
-        let data = try VaultCrypto.openDataWithKey(
-            envelope: envelope,
-            symmetricKey: symmetricKey,
-            expectedPurpose: "audit-log"
-        )
+        let data = try openStored(stored, key: symmetricKey, purpose: "audit-log")
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let log = try decoder.decode(AuditLogPayload.self, from: data)
@@ -430,14 +453,11 @@ public actor VaultStore {
     private func writeAuditLogToDisk(
         _ entries: [SigningAuditEntry],
         head: (sequence: UInt64, hash: String),
-        symmetricKey: SymmetricKey,
-        salt: Data,
-        vaultID: UUID,
-        kdf: Argon2Parameters
+        context: SealContext
     ) throws {
         let logPayload = AuditLogPayload(
             version: 1,
-            vaultID: vaultID,
+            vaultID: context.vaultID,
             entries: Array(entries.prefix(Self.maxAuditLogEntries)),
             lastSequence: head.sequence > 0 ? head.sequence : nil,
             headHash: head.sequence > 0 ? head.hash : nil
@@ -445,15 +465,11 @@ public actor VaultStore {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
-        let envelope = try VaultCrypto.sealDataWithKey(
-            encoder.encode(logPayload),
-            symmetricKey: symmetricKey,
-            salt: salt,
-            vaultID: vaultID,
-            purpose: "audit-log",
-            kdf: kdf
+        try writeSealed(
+            seal(encoder.encode(logPayload), purpose: "audit-log", context: context),
+            to: auditLogURL,
+            allowProtectedInternal: true
         )
-        try writeEnvelope(envelope, to: auditLogURL, allowProtectedInternal: true)
     }
 
     private func stampChainLinks(
@@ -525,20 +541,15 @@ public actor VaultStore {
         try disableBiometricUnlock()
         let id = UUID()
         let salt = try VaultCrypto.randomBytes(16)
-        let key = try VaultCrypto.deriveKey(password: masterPassword, salt: salt, params: kdfParameters)
+        let key = try VaultEnvelopeV3.deriveMasterKey(password: masterPassword, salt: salt, kdf: kdfParameters)
         let initial = VaultPayload()
-        let envelope = try VaultCrypto.sealWithKey(
-            payload: initial,
-            symmetricKey: key,
-            salt: salt,
-            vaultID: id,
-            kdf: kdfParameters
-        )
-        try writeEnvelope(envelope)
+        let context = SealContext(key: key, salt: salt, kdf: kdfParameters, vaultID: id, format: .v3)
+        try writeSealed(sealPayload(initial, context: context))
         vaultID = id
         self.salt = salt
         activeKDF = kdfParameters
         activeKey = key
+        activeFormat = .v3
         writerLease = lease
         payload = initial
         cachedAuditLog = []
@@ -547,14 +558,24 @@ public actor VaultStore {
         return initial
     }
 
+    /// Unlocks with the master password and, for a v1/v2 vault, upgrades it to v3 (see `migrateToV3IfNeeded`).
+    /// A failed upgrade does not fail the unlock; it is reported through `formatMigrationFailure`.
     public func unlock(masterPassword: String) throws -> VaultPayload {
+        let opened = try unlockWithoutMigration(masterPassword: masterPassword)
+        migrateToV3IfNeeded(masterPassword: masterPassword)
+        return payload ?? opened
+    }
+
+    private func unlockWithoutMigration(masterPassword: String) throws -> VaultPayload {
         let lease = try writerLease ?? ExclusiveFileLease(for: vaultURL)
-        let envelope = try readEnvelope(from: vaultURL)
-        let (opened, key) = try VaultCrypto.openReturningKey(envelope: envelope, password: masterPassword, expectedPurpose: "vault")
-        vaultID = envelope.vaultID
-        salt = envelope.salt
-        activeKDF = envelope.kdf
+        let stored = try readStored(from: vaultURL)
+        let (data, key) = try openStored(stored, password: masterPassword, purpose: "vault")
+        let opened = try Self.decodePayload(data)
+        vaultID = stored.vaultID
+        salt = stored.salt
+        activeKDF = stored.kdf
         activeKey = key
+        activeFormat = stored.format
         writerLease = lease
         payload = opened
         cachedAuditLog = nil
@@ -563,11 +584,42 @@ public actor VaultStore {
         return opened
     }
 
+    /// Upgrades a v1/v2 vault and its sidecar files to v3 (spec §7.2, "P2 迁移规则"). Must run in a master-password
+    /// session: v3 derives from NFC(password), and only the password tells whether that equals the old raw bytes.
+    /// - Password already NFC (all ASCII passwords): same key and salt, files are rewritten as v3, Touch ID stays valid.
+    /// - Otherwise: re-keyed with a new salt like a password change, which invalidates the Touch ID wrap.
+    /// Files are replaced one by one, so a failure can leave a mix of v2 and v3 files; readers dispatch per file, and the
+    /// next master-password unlock finishes the job.
+    private func migrateToV3IfNeeded(masterPassword: String) {
+        guard activeFormat == .legacyJSON, let activeKey, let salt, let vaultID else { return }
+        do {
+            try VaultEnvelopeV3.requirePortablePassword(masterPassword)
+            if VaultEnvelopeV3.isNFC(masterPassword) {
+                let kdf = activeKDF ?? kdfParameters
+                try resealSession(
+                    to: SealContext(key: activeKey, salt: salt, kdf: kdf, vaultID: vaultID, format: .v3),
+                    invalidatesBiometric: false
+                )
+            } else {
+                let newSalt = try VaultCrypto.randomBytes(16)
+                let newKey = try VaultEnvelopeV3.deriveMasterKey(password: masterPassword, salt: newSalt, kdf: kdfParameters)
+                try resealSession(
+                    to: SealContext(key: newKey, salt: newSalt, kdf: kdfParameters, vaultID: vaultID, format: .v3),
+                    invalidatesBiometric: true
+                )
+            }
+            formatMigrationFailure = nil
+        } catch {
+            formatMigrationFailure = error.localizedDescription
+        }
+    }
+
     public func lock() {
         vaultID = nil
         salt = nil
         activeKDF = nil
         activeKey = nil
+        activeFormat = nil
         payload = nil
         cachedAuditLog = nil
         cachedAuditChainHead = nil
@@ -581,19 +633,11 @@ public actor VaultStore {
     }
 
     public func update(_ transform: @Sendable (inout VaultPayload) throws -> Void) throws -> VaultPayload {
-        guard var current = payload, let activeKey, let salt, let vaultID else {
-            throw VaultError.locked
-        }
+        guard var current = payload else { throw VaultError.locked }
+        let context = try sessionContext()
         try transform(&current)
         current.updatedAt = Date()
-        let envelope = try VaultCrypto.sealWithKey(
-            payload: current,
-            symmetricKey: activeKey,
-            salt: salt,
-            vaultID: vaultID,
-            kdf: activeKDF ?? kdfParameters
-        )
-        try writeEnvelope(envelope)
+        try writeSealed(sealPayload(current, context: context))
         payload = current
         return current
     }
@@ -611,69 +655,49 @@ public actor VaultStore {
     }
 
     public func changeMasterPassword(currentPassword: String, newPassword: String) throws {
-        let current = try unlock(masterPassword: currentPassword)
-        guard let oldKey = activeKey, let oldVaultID = vaultID else { throw VaultError.locked }
+        // No format migration first: the re-seal below writes v3 anyway.
+        _ = try unlockWithoutMigration(masterPassword: currentPassword)
+        guard let vaultID else { throw VaultError.locked }
+        let newSalt = try VaultCrypto.randomBytes(16)
+        let newKey = try VaultEnvelopeV3.deriveMasterKey(password: newPassword, salt: newSalt, kdf: kdfParameters)
+        try resealSession(
+            to: SealContext(key: newKey, salt: newSalt, kdf: kdfParameters, vaultID: vaultID, format: .v3),
+            invalidatesBiometric: true
+        )
+    }
+
+    /// Rewrites `vault.ks` and every sidecar file under `target` (a new key, a new format, or both). Shared by password
+    /// changes and the v1/v2 → v3 migration so both keep the same write order and failure behaviour.
+    private func resealSession(to target: SealContext, invalidatesBiometric: Bool) throws {
+        guard let current = payload, let oldKey = activeKey, let oldVaultID = vaultID else { throw VaultError.locked }
+        // Read every sidecar with the old key first; each reader dispatches on the file's own format.
         let existingAuditLog = try readAuditLog()
         let existingAuditHead = cachedAuditChainHead ?? Self.deriveChainHead(from: existingAuditLog)
         let hadAuditLogFile = FileManager.default.fileExists(atPath: auditLogURL.path)
         let existingJournal = try readAuditJournal()
         let existingAttestationKey = try readAttestationKeyFromDisk(symmetricKey: oldKey, vaultID: oldVaultID)
-        let newID = oldVaultID
-        let newSalt = try VaultCrypto.randomBytes(16)
-        let newKey = try VaultCrypto.deriveKey(password: newPassword, salt: newSalt, params: kdfParameters)
-        let envelope = try VaultCrypto.sealWithKey(
-            payload: current,
-            symmetricKey: newKey,
-            salt: newSalt,
-            vaultID: newID,
-            kdf: kdfParameters
-        )
-        try writeEnvelope(envelope)
+        try writeSealed(sealPayload(current, context: target))
         // Commit the new vault credentials in memory right after `vault.ks` is replaced so a sidecar I/O failure
         // cannot leave in-memory state out of sync with the newly encrypted vault on disk.
-        try? disableBiometricUnlock()
-        vaultID = newID
-        salt = newSalt
-        activeKDF = kdfParameters
-        activeKey = newKey
+        if invalidatesBiometric { try? disableBiometricUnlock() }
+        vaultID = target.vaultID
+        salt = target.salt
+        activeKDF = target.kdf
+        activeKey = target.key
+        activeFormat = target.format
         payload = current
         cachedAuditLog = existingAuditLog
         cachedAuditChainHead = existingAuditHead
         cachedAttestationKey = existingAttestationKey
         // Re-seal sidecar encrypted files under the new master key so audit history & signer stay usable after re-unlock.
         if hadAuditLogFile || !existingAuditLog.isEmpty {
-            try writeAuditLogToDisk(
-                existingAuditLog,
-                head: existingAuditHead,
-                symmetricKey: newKey,
-                salt: newSalt,
-                vaultID: newID,
-                kdf: kdfParameters
-            )
+            try writeAuditLogToDisk(existingAuditLog, head: existingAuditHead, context: target)
         }
         if let existingAttestationKey {
-            try writeAttestationKeyToDisk(
-                existingAttestationKey,
-                symmetricKey: newKey,
-                salt: newSalt,
-                vaultID: newID,
-                kdf: kdfParameters
-            )
+            try writeAttestationKeyToDisk(existingAttestationKey, context: target)
         }
         if !existingJournal.isEmpty {
-            let journalPayload = AuditJournalPayload(version: 1, vaultID: newID, entries: existingJournal)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.sortedKeys]
-            let journalEnvelope = try VaultCrypto.sealDataWithKey(
-                encoder.encode(journalPayload),
-                symmetricKey: newKey,
-                salt: newSalt,
-                vaultID: newID,
-                purpose: "audit-journal",
-                kdf: kdfParameters
-            )
-            try writeEnvelope(journalEnvelope, to: auditJournalURL, allowProtectedInternal: true)
+            try writeAuditJournalToDisk(existingJournal, context: target)
         }
     }
 
@@ -716,33 +740,32 @@ public actor VaultStore {
             let rollingAudit = try readAuditLog()
             exportPayload.auditLog = Self.mergeAuditEntries([], into: rollingAudit + current.auditLog)
         }
-        let envelope = try VaultCrypto.seal(
-            payload: exportPayload,
-            password: exportPassword,
+        // Backups are always v3, independent of the vault's own format (no downgrade path; spec §7.2).
+        let exportSalt = try VaultCrypto.randomBytes(16)
+        let exportKey = try VaultEnvelopeV3.deriveMasterKey(password: exportPassword, salt: exportSalt, kdf: kdfParameters)
+        let bundle = try VaultEnvelopeV3.seal(
+            Self.encodePayload(exportPayload),
+            masterKey: exportKey,
+            salt: exportSalt,
+            kdf: kdfParameters,
             vaultID: vaultID,
             purpose: "export",
-            kdf: kdfParameters
+            createdAt: UInt64(Date().timeIntervalSince1970)
         )
-        try writeEnvelope(envelope, to: destinationURL)
+        try writeSealed(bundle, to: destinationURL)
     }
 
     /// Imports keys and hosts from an encrypted `.keysentry` bundle, deduplicating by SHA-256 fingerprint.
     /// Bundles are untrusted input: keys are re-parsed and self-tested (recomputing public blobs/fingerprints/lines),
     /// and hosts failing `ManagedHost.validate()` are dropped and listed in `BackupImportReport.failedHosts`.
     public func importEncryptedBundleWithReport(from sourceURL: URL, exportPassword: String, localSSHHosts: [ManagedHost] = []) throws -> BackupImportReport {
-        guard var current = payload, let activeKey, let salt, let vaultID else { throw VaultError.locked }
+        guard var current = payload else { throw VaultError.locked }
+        let context = try sessionContext()
         let imported = try openBackup(at: sourceURL, password: exportPassword).payload
         var report = BackupImportReport()
         _ = Self.mergeRecords(imported, into: &current, localSSHHosts: localSSHHosts, report: &report)
         current.updatedAt = Date()
-        let outEnvelope = try VaultCrypto.sealWithKey(
-            payload: current,
-            symmetricKey: activeKey,
-            salt: salt,
-            vaultID: vaultID,
-            kdf: activeKDF ?? kdfParameters
-        )
-        try writeEnvelope(outEnvelope)
+        try writeSealed(sealPayload(current, context: context))
         payload = current
         return report
     }
@@ -788,30 +811,18 @@ public actor VaultStore {
         restored.backedUpKeyIDs = Set(restored.keys.map(\.id))
         let id = sourceVaultID
         let salt = try VaultCrypto.randomBytes(16)
-        let key = try VaultCrypto.deriveKey(password: newMasterPassword, salt: salt, params: kdfParameters)
-        let vaultEnv = try VaultCrypto.sealWithKey(
-            payload: restored,
-            symmetricKey: key,
-            salt: salt,
-            vaultID: id,
-            kdf: kdfParameters
-        )
-        try writeEnvelope(vaultEnv)
+        let key = try VaultEnvelopeV3.deriveMasterKey(password: newMasterPassword, salt: salt, kdf: kdfParameters)
+        let context = SealContext(key: key, salt: salt, kdf: kdfParameters, vaultID: id, format: .v3)
+        try writeSealed(sealPayload(restored, context: context))
         let restoredAuditHead = Self.deriveChainHead(from: restoredAuditLog)
         if !restoredAuditLog.isEmpty {
-            try writeAuditLogToDisk(
-                restoredAuditLog,
-                head: restoredAuditHead,
-                symmetricKey: key,
-                salt: salt,
-                vaultID: id,
-                kdf: kdfParameters
-            )
+            try writeAuditLogToDisk(restoredAuditLog, head: restoredAuditHead, context: context)
         }
         vaultID = id
         self.salt = salt
         activeKDF = kdfParameters
         activeKey = key
+        activeFormat = .v3
         writerLease = lease
         payload = restored
         cachedAuditLog = restoredAuditLog
@@ -920,7 +931,89 @@ public actor VaultStore {
         return remapped
     }
 
-    private func writeEnvelope(_ envelope: VaultEnvelope, to url: URL? = nil, allowProtectedInternal: Bool = false) throws {
+    // MARK: Envelope I/O (v1/v2 JSON and v3 binary)
+
+    private func sessionContext() throws -> SealContext {
+        guard let activeKey, let salt, let vaultID, let activeFormat else { throw VaultError.locked }
+        return SealContext(key: activeKey, salt: salt, kdf: activeKDF ?? kdfParameters, vaultID: vaultID, format: activeFormat)
+    }
+
+    /// Seals `plaintext` for `purpose` in the context's format and returns the bytes to write.
+    private func seal(_ plaintext: Data, purpose: String, context: SealContext) throws -> Data {
+        switch context.format {
+        case .v3:
+            return try VaultEnvelopeV3.seal(
+                plaintext,
+                masterKey: context.key,
+                salt: context.salt,
+                kdf: context.kdf,
+                vaultID: context.vaultID,
+                purpose: purpose
+            )
+        case .legacyJSON:
+            let envelope = try VaultCrypto.sealDataWithKey(
+                plaintext,
+                symmetricKey: context.key,
+                salt: context.salt,
+                vaultID: context.vaultID,
+                purpose: purpose,
+                kdf: context.kdf
+            )
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            return try encoder.encode(envelope)
+        }
+    }
+
+    private func sealPayload(_ payload: VaultPayload, context: SealContext) throws -> Data {
+        try seal(Self.encodePayload(payload), purpose: "vault", context: context)
+    }
+
+    /// Same plaintext encoding as `VaultCrypto.seal`, so v1/v2 and v3 vaults carry identical payload JSON.
+    private static func encodePayload(_ payload: VaultPayload) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(payload)
+    }
+
+    /// Like `VaultCrypto.openWithKey`, an undecodable payload is reported as an authentication failure.
+    private static func decodePayload(_ data: Data) throws -> VaultPayload {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            return try decoder.decode(VaultPayload.self, from: data)
+        } catch {
+            throw VaultError.invalidPasswordOrCorrupted
+        }
+    }
+
+    private func openStored(_ stored: StoredEnvelope, key: SymmetricKey, purpose: String) throws -> Data {
+        switch stored {
+        case let .legacy(envelope):
+            try VaultCrypto.openDataWithKey(envelope: envelope, symmetricKey: key, expectedPurpose: purpose)
+        case let .v3(parsed):
+            try VaultEnvelopeV3.open(parsed, masterKey: key, expectedPurpose: purpose)
+        }
+    }
+
+    /// v1/v2 derive from the raw password bytes, v3 from NFC(password); each file is opened by its own rule.
+    private func openStored(
+        _ stored: StoredEnvelope,
+        password: String,
+        purpose: String
+    ) throws -> (data: Data, key: SymmetricKey) {
+        switch stored {
+        case let .legacy(envelope):
+            return try VaultCrypto.openDataReturningKey(envelope: envelope, password: password, expectedPurpose: purpose)
+        case let .v3(parsed):
+            let opened = try VaultEnvelopeV3.open(parsed, password: password, expectedPurpose: purpose)
+            return (opened.plaintext, opened.masterKey)
+        }
+    }
+
+    private func writeSealed(_ data: Data, to url: URL? = nil, allowProtectedInternal: Bool = false) throws {
         if let url, !allowProtectedInternal { try validateExportDestination(url) }
         let target = url ?? vaultURL
         let dir = target.deletingLastPathComponent()
@@ -929,15 +1022,26 @@ public actor VaultStore {
         if url == nil || dir.standardizedFileURL == vaultURL.deletingLastPathComponent().standardizedFileURL {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         }
-
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(envelope)
         try AtomicFileWriter.write(data, to: target, permissions: 0o600)
     }
 
-    private func readEnvelope(from url: URL) throws -> VaultEnvelope {
+    /// Reads one encrypted file and dispatches on its leading bytes: the v3 magic, otherwise v1/v2 JSON.
+    private func readStored(from url: URL) throws -> StoredEnvelope {
+        let data = try readEnvelopeData(from: url)
+        if VaultEnvelopeV3.hasV3Magic(data) {
+            return try .v3(VaultEnvelopeV3.parse(data))
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            return try .legacy(decoder.decode(VaultEnvelope.self, from: data))
+        } catch {
+            // The decoder's own message is generic system English; the useful fact is that this is not our format.
+            throw VaultError.invalidEnvelope("文件内容不是 KeySentry 格式")
+        }
+    }
+
+    private func readEnvelopeData(from url: URL) throws -> Data {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw VaultError.vaultNotFound
         }
@@ -963,32 +1067,27 @@ public actor VaultStore {
         guard data.count == expectedSize else {
             throw VaultError.ioFailed("保险库文件在读取期间发生变化，请重试")
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        do {
-            return try decoder.decode(VaultEnvelope.self, from: data)
-        } catch {
-            // The decoder's own message is generic system English; the useful fact is that this is not our format.
-            throw VaultError.invalidEnvelope("文件内容不是 KeySentry 格式")
-        }
+        return data
     }
 
-    /// Opens a `.keysentry` migration bundle, naming the usual mistakes (wrong file, wrong password) precisely.
+    /// Opens a `.keysentry` migration bundle (v1/v2 or v3), naming the usual mistakes (wrong file, wrong password).
     private func openBackup(at url: URL, password: String) throws -> (payload: VaultPayload, vaultID: UUID, exportedAt: Date?) {
         guard FileManager.default.fileExists(atPath: url.path) else { throw VaultError.notABackup(.missing) }
-        let envelope: VaultEnvelope
+        let stored: StoredEnvelope
         do {
-            envelope = try readEnvelope(from: url)
+            stored = try readStored(from: url)
         } catch VaultError.invalidEnvelope {
             throw VaultError.notABackup(.foreignFile)
         }
-        guard envelope.magic == VaultEnvelope.magicHeader else { throw VaultError.notABackup(.foreignFile) }
-        guard envelope.purpose == "export" else {
-            throw VaultError.notABackup(envelope.purpose == "vault" ? .vaultFile : .foreignFile)
+        if case let .legacy(envelope) = stored, envelope.magic != VaultEnvelope.magicHeader {
+            throw VaultError.notABackup(.foreignFile)
+        }
+        guard stored.purpose == "export" else {
+            throw VaultError.notABackup(stored.purpose == "vault" ? .vaultFile : .foreignFile)
         }
         do {
-            return try (VaultCrypto.open(envelope: envelope, password: password, expectedPurpose: "export"),
-                        envelope.vaultID, envelope.exportedAt)
+            let (data, _) = try openStored(stored, password: password, purpose: "export")
+            return try (Self.decodePayload(data), stored.vaultID, stored.exportedAt)
         } catch VaultError.invalidPasswordOrCorrupted {
             throw VaultError.wrongBackupPassword
         }

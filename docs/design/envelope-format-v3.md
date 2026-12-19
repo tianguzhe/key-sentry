@@ -1,6 +1,6 @@
 # 设计草案：加密信封格式 v3（跨平台规范）
 
-> **状态**：设计草案，尚未实现。当前代码只读写 v1 / v2（见 `Packages/KeySentryKit/Sources/KeySentryCore/VaultCrypto.swift`），现状以源码为准。
+> **状态**：P1、P2 已实现。编解码见 `Packages/KeySentryKit/Sources/KeySentryCore/VaultEnvelopeV3.swift`，保险库读写与 v1 / v2 → v3 迁移见 `CryptoVault.swift`（`VaultStore`）；现状以源码为准。
 >
 > **目标**：定义一种不依赖任何语言序列化库的信封格式，让 macOS（Swift / CryptoKit）、浏览器（WASM Argon2id + Web Crypto）以及未来的 CLI / 服务端按同一份规范独立实现，并用同一组测试向量验证逐字节互通。
 >
