@@ -39,7 +39,8 @@ let package = Package(
         ),
         .testTarget(
             name: "KeySentryKitTests",
-            dependencies: ["KeySentryCore", "KeySentryAgent", "KeySentryAudit", "CArgon2"]
+            dependencies: ["KeySentryCore", "KeySentryAgent", "KeySentryAudit", "CArgon2"],
+            resources: [.copy("Fixtures")]
         ),
     ],
     swiftLanguageModes: [.v6]

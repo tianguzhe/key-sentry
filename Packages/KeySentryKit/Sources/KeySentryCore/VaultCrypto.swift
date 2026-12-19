@@ -20,6 +20,8 @@ public enum VaultError: Error, LocalizedError, Sendable, Equatable {
     case wrongBackupPassword
     case notABackup(NotABackupReason)
     case invalidEnvelope(String)
+    /// The password contains characters that platforms encode differently (unpaired surrogates or U+FFFD).
+    case invalidPasswordEncoding
     case kdfFailed(Int32)
     case ioFailed(String)
 
@@ -37,6 +39,7 @@ public enum VaultError: Error, LocalizedError, Sendable, Equatable {
             "所选文件是 KeySentry 保险库本身（vault.ks），不能直接恢复。请在原电脑的「备份与导出」中导出 .keysentry 备份后选择它"
         case .notABackup(.foreignFile): "所选文件不是 KeySentry 迁移备份，请选择导出的 .keysentry 文件"
         case let .invalidEnvelope(msg): "保险库文件格式无效：\(msg)"
+        case .invalidPasswordEncoding: "主密码包含无效字符（如替换字符 U+FFFD），请重新输入"
         case let .kdfFailed(code): "Argon2id 密钥派生失败（错误码 \(code)）"
         case let .ioFailed(msg): "文件读写失败：\(msg)"
         }
