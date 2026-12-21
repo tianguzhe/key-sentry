@@ -9,6 +9,8 @@ let package = Package(
         .library(name: "KeySentryCore", targets: ["KeySentryCore"]),
         .library(name: "KeySentryAgent", targets: ["KeySentryAgent"]),
         .library(name: "KeySentryAudit", targets: ["KeySentryAudit"]),
+        // Foundation-only age wire formats, shared with the standalone age-plugin-keysentry binary.
+        .library(name: "KeySentryAgeWire", targets: ["KeySentryAgeWire"]),
     ],
     targets: [
         .target(
@@ -26,8 +28,22 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
+            name: "CMLKEM",
+            exclude: ["LICENSE", "UPSTREAM.md"],
+            publicHeadersPath: "include",
+            cSettings: [
+                // ML-KEM-768 only, portable C backends only (no assembly), and no randomized API:
+                // KeySentry derives every key from its own seed, so mlkem-native needs no RNG.
+                .define("MLK_CONFIG_PARAMETER_SET", to: "768"),
+                .define("MLK_CONFIG_NAMESPACE_PREFIX", to: "ks_mlkem"),
+                .define("MLK_CONFIG_NO_RANDOMIZED_API"),
+                .headerSearchPath("mlkem"),
+            ]
+        ),
+        .target(name: "KeySentryAgeWire"),
+        .target(
             name: "KeySentryCore",
-            dependencies: ["CArgon2", "CBcryptPBKDF"]
+            dependencies: ["CArgon2", "CBcryptPBKDF", "CMLKEM", "KeySentryAgeWire"]
         ),
         .target(
             name: "KeySentryAgent",
@@ -39,7 +55,7 @@ let package = Package(
         ),
         .testTarget(
             name: "KeySentryKitTests",
-            dependencies: ["KeySentryCore", "KeySentryAgent", "KeySentryAudit", "CArgon2"],
+            dependencies: ["KeySentryCore", "KeySentryAgent", "KeySentryAudit", "KeySentryAgeWire", "CArgon2"],
             resources: [.copy("Fixtures")]
         ),
     ],

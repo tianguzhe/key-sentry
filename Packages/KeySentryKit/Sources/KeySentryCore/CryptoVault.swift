@@ -732,6 +732,8 @@ public actor VaultStore {
                 return selectedKeyIDs.contains(kid)
             }
             exportPayload.gitRoutes = current.gitRoutes.filter { selectedKeyIDs.contains($0.keyID) }
+            // A partial export must not carry along age secrets the user did not select.
+            exportPayload.ageIdentities = current.ageIdentities.filter { selectedKeyIDs.contains($0.id) }
             exportPayload.auditLog = []
             exportPayload.rotationPlans = current.rotationPlans.filter {
                 selectedKeyIDs.contains($0.oldKeyID) && selectedKeyIDs.contains($0.newKeyID)
@@ -787,6 +789,8 @@ public actor VaultStore {
         restored.gitRoutes = []
         restored.auditLog = []
         restored.verifiedSSHIdentities = []
+        // Re-added below only after validation; never trust the bundle's copy as-is.
+        restored.ageIdentities = []
         var report = BackupImportReport()
         let keyIDs = Self.mergeRecords(source, into: &restored, localSSHHosts: localSSHHosts, report: &report)
         let validHostIDs = Set(restored.hosts.map(\.id))
@@ -808,7 +812,7 @@ public actor VaultStore {
         }
         // Every restored key came from this bundle, so it is backed up as of the bundle's own export time.
         restored.lastBackupAt = sourceExportedAt ?? Date()
-        restored.backedUpKeyIDs = Set(restored.keys.map(\.id))
+        restored.backedUpKeyIDs = Set(restored.keys.map(\.id)).union(restored.ageIdentities.map(\.id))
         let id = sourceVaultID
         let salt = try VaultCrypto.randomBytes(16)
         let key = try VaultEnvelopeV3.deriveMasterKey(password: newMasterPassword, salt: salt, kdf: kdfParameters)
@@ -928,7 +932,40 @@ public actor VaultStore {
             route.keyID = keyID
             current.gitRoutes.append(route)
         }
+        mergeAgeIdentities(source.ageIdentities, into: &current, report: &report)
         return remapped
+    }
+
+    /// Merges age identities from an untrusted bundle: recipients are re-derived from seeds, and duplicates are
+    /// detected by recipient so the local copy (and its name and policy) wins.
+    ///
+    /// IDs are kept whenever possible because the ID is the plugin handle: changing it would break handle files
+    /// already exported from the other Mac. A colliding ID with a different key gets a fresh ID and a note.
+    private static func mergeAgeIdentities(_ incoming: [ManagedAgeIdentity], into current: inout VaultPayload,
+                                           report: inout BackupImportReport)
+    {
+        var recipients = Set(current.ageIdentities.map(\.recipient))
+        var usedIDs = Set(current.ageIdentities.map(\.id)).union(current.keys.map(\.id))
+        for raw in incoming {
+            let identity: ManagedAgeIdentity
+            do { identity = try raw.revalidated() }
+            catch {
+                report.failedAgeIdentities.append("\(raw.name)（\(error.localizedDescription)）")
+                continue
+            }
+            guard recipients.insert(identity.recipient).inserted else {
+                report.duplicateAgeIdentities.append(identity.name)
+                continue
+            }
+            var copy = identity
+            if usedIDs.contains(copy.id) {
+                copy.id = UUID()
+                report.notes.append("「\(copy.name)」的 ID 与本机冲突，已重新分配。从另一台 Mac 导出的句柄文件对它无效，请重新导出。")
+            }
+            usedIDs.insert(copy.id)
+            current.ageIdentities.append(copy)
+            report.addedAgeIdentities += 1
+        }
     }
 
     // MARK: Envelope I/O (v1/v2 JSON and v3 binary)

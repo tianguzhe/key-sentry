@@ -1,0 +1,2 @@
+# Upstream test vectors must stay byte-identical (header_crlf deliberately contains CRLF).
+* -text

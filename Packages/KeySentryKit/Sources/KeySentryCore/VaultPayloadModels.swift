@@ -21,7 +21,13 @@ public struct VerifiedSSHIdentity: Codable, Sendable, Equatable {
 }
 
 public struct VaultPayload: Codable, Sendable, Equatable {
-    public static let currentVersion = 1
+    /// Highest payload version this build can read. Version 2 adds `ageIdentities`.
+    ///
+    /// Builds before age support reject versions above 1 instead of silently dropping unknown fields on the
+    /// next save, so a payload holding age identities is written as version 2 to make a downgraded KeySentry
+    /// refuse it rather than lose those keys. Payloads without age identities stay at version 1 so a downgrade
+    /// still works for users who never used the feature.
+    public static let currentVersion = 2
 
     public var version: Int
     public var keys: [ManagedSSHKey]
@@ -36,13 +42,22 @@ public struct VaultPayload: Codable, Sendable, Equatable {
     /// Every key that has been in an exported backup. Private keys exist only in the vault, so a key missing here
     /// is lost for good if this Mac or the master password is lost.
     public var backedUpKeyIDs: Set<UUID>
+    /// age post-quantum identities. Their IDs share `backedUpKeyIDs` with SSH keys (UUIDs never collide).
+    public var ageIdentities: [ManagedAgeIdentity]
 
     public var keysMissingFromBackup: [ManagedSSHKey] { keys.filter { !backedUpKeyIDs.contains($0.id) } }
+    public var ageIdentitiesMissingFromBackup: [ManagedAgeIdentity] {
+        ageIdentities.filter { !backedUpKeyIDs.contains($0.id) }
+    }
+
+    /// The version written to disk: 2 only when the payload holds data older builds cannot represent.
+    var requiredVersion: Int { ageIdentities.isEmpty ? 1 : 2 }
 
     /// Marks the current keys as contained in a backup exported at `date`.
     public mutating func recordBackup(at date: Date) {
         lastBackupAt = date
         backedUpKeyIDs.formUnion(keys.map(\.id))
+        backedUpKeyIDs.formUnion(ageIdentities.map(\.id))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -56,6 +71,7 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         case updatedAt
         case lastBackupAt
         case backedUpKeyIDs
+        case ageIdentities
     }
 
     public init(
@@ -68,7 +84,8 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         rotationPlans: [KeyRotationPlan] = [],
         updatedAt: Date = Date(),
         lastBackupAt: Date? = nil,
-        backedUpKeyIDs: Set<UUID> = []
+        backedUpKeyIDs: Set<UUID> = [],
+        ageIdentities: [ManagedAgeIdentity] = []
     ) {
         self.version = version
         self.keys = keys
@@ -80,6 +97,7 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         self.updatedAt = updatedAt
         self.lastBackupAt = lastBackupAt
         self.backedUpKeyIDs = backedUpKeyIDs
+        self.ageIdentities = ageIdentities
     }
 
     public init(from decoder: Decoder) throws {
@@ -102,6 +120,23 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         lastBackupAt = try c.decodeIfPresent(Date.self, forKey: .lastBackupAt)
         backedUpKeyIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .backedUpKeyIDs) ?? []
+        ageIdentities = try c.decodeIfPresent([ManagedAgeIdentity].self, forKey: .ageIdentities) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(requiredVersion, forKey: .version)
+        try c.encode(keys, forKey: .keys)
+        try c.encode(hosts, forKey: .hosts)
+        try c.encode(gitRoutes, forKey: .gitRoutes)
+        try c.encode(auditLog, forKey: .auditLog)
+        try c.encode(verifiedSSHIdentities, forKey: .verifiedSSHIdentities)
+        try c.encode(rotationPlans, forKey: .rotationPlans)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encodeIfPresent(lastBackupAt, forKey: .lastBackupAt)
+        try c.encode(backedUpKeyIDs, forKey: .backedUpKeyIDs)
+        // Omitted when empty so version-1 payloads stay byte-compatible with what older builds wrote.
+        if !ageIdentities.isEmpty { try c.encode(ageIdentities, forKey: .ageIdentities) }
     }
 }
 
