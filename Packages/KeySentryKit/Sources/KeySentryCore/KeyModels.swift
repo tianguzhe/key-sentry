@@ -132,6 +132,15 @@ public enum ApprovalPolicy: Codable, Sendable, Equatable, Hashable {
     case approveForMinutes(Int)
     case autoWhileUnlocked
 
+    /// Never weaken an existing stricter policy when retiring automatic Git access.
+    public var backgroundGitFallback: Self {
+        switch self {
+        case .alwaysAsk: self
+        case let .approveForMinutes(minutes) where minutes <= 5: self
+        default: .approveForMinutes(5)
+        }
+    }
+
     public var displayName: String {
         switch self {
         case .alwaysAsk: "每次弹窗确认"
@@ -211,6 +220,31 @@ public struct CertificateInfo: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Owned by the running app, independent of vault lock cycles. Never retain private material here.
+public struct BackgroundGitSession: Sendable {
+    private var publicKeys: [UUID: Data] = [:]
+
+    public init() {}
+
+    public func contains(_ key: ManagedSSHKey) -> Bool {
+        publicKeys[key.id] == key.publicKeyBlob
+    }
+
+    public mutating func setEnabled(_ enabled: Bool, for key: ManagedSSHKey) {
+        publicKeys[key.id] = enabled ? key.publicKeyBlob : nil
+    }
+
+    public mutating func revoke(_ id: UUID) {
+        publicKeys.removeValue(forKey: id)
+    }
+
+    public func applying(to key: ManagedSSHKey) -> ManagedSSHKey {
+        var copy = key
+        copy.allowsBackgroundGit = contains(key)
+        return copy
+    }
+}
+
 public struct ManagedSSHKey: Codable, Sendable, Identifiable, Equatable {
     public var id: UUID
     public var name: String
@@ -226,6 +260,9 @@ public struct ManagedSSHKey: Codable, Sendable, Identifiable, Equatable {
     public var privateKeyOpenSSH: Data
     public var certificate: CertificateInfo?
     public var approvalPolicy: ApprovalPolicy
+    // Runtime projection for the agent and risk scanner only. Deliberately excluded from CodingKeys.
+    public fileprivate(set) var allowsBackgroundGit = false
+    private enum LegacyCodingKeys: String, CodingKey { case allowsBackgroundGit }
     public var sourcePath: String?
     public var createdAt: Date
     public var updatedAt: Date
@@ -295,6 +332,10 @@ public struct ManagedSSHKey: Codable, Sendable, Identifiable, Equatable {
         privateKeyOpenSSH = try c.decode(Data.self, forKey: .privateKeyOpenSSH)
         certificate = try c.decodeIfPresent(CertificateInfo.self, forKey: .certificate)
         approvalPolicy = try c.decode(ApprovalPolicy.self, forKey: .approvalPolicy)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        if try legacy.decodeIfPresent(Bool.self, forKey: .allowsBackgroundGit) == true {
+            approvalPolicy = approvalPolicy.backgroundGitFallback
+        }
         sourcePath = try c.decodeIfPresent(String.self, forKey: .sourcePath)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)

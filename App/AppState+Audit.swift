@@ -72,7 +72,16 @@ extension AppState {
     }
 
     func recordAudit(_ entry: SigningAuditEntry) async {
-        guard isUnlocked, !isLocking else { return }
+        guard isUnlocked, !isLocking else {
+            // The journal key is unavailable while locked. Bound the queue and never buffer arbitrary denied requests.
+            if entry.decision == .approvedAuto, entry.purpose == .sshLogin,
+               entry.context?.actionKind == .gitPush || entry.context?.actionKind == .gitFetch
+            {
+                lockedGitAudit.append(entry)
+                if lockedGitAudit.count > VaultStore.maxAuditLogEntries { lockedGitAudit.removeFirst() }
+            }
+            return
+        }
         // Update UI immediately and coalesce disk writes into the dedicated rolling audit file (`vault.ks.audit-log`)
         // so high-frequency signing/broker events do not re-encrypt `vault.ks` on every call.
         auditEntries.insert(entry, at: 0)

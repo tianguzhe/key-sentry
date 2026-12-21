@@ -541,6 +541,29 @@ struct KeyDetailInspector: View {
                         }
                         .pickerStyle(.menu)
                         .fixedSize(horizontal: true, vertical: false)
+
+                        Toggle(isOn: Binding(
+                            get: { appState.backgroundGit.contains(key) },
+                            set: { enabled in
+                                appState.performWorkspaceTask {
+                                    await appState.setBackgroundGit(enabled, for: key)
+                                }
+                            }
+                        )) {
+                            Text("自动放行 Git 推送和拉取（包括锁定期间）")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(Color.ksMochaRed)
+                        }
+                        .toggleStyle(.checkbox)
+                        .tint(Color.ksMochaRed)
+                        .environment(\.colorScheme, .dark)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.ksMochaBase, in: RoundedRectangle(cornerRadius: 7))
+                        Text("仅本次运行有效。锁定后私钥仍保留在 Agent 内存中，退出后需重新开启。开启时，审批频率会收紧至 5 分钟，已有更严格的设置保持不变。")
+                            .font(.ksDetail)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }

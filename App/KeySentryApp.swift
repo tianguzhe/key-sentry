@@ -915,8 +915,8 @@ private struct MenuBarSigningRow: View {
                     if detail.isForwarded {
                         flag("转发")
                     }
-                    if !entry.decision.wasAllowed {
-                        flag(entry.decision.shortLabel)
+                    if !entry.decision.wasAllowed || entry.decision == .approvedAuto {
+                        flag(entry.decision.shortLabel, color: entry.decision.statusColor)
                     }
                 }
                 .foregroundStyle(Color.ksMuted)
@@ -942,13 +942,13 @@ private struct MenuBarSigningRow: View {
             ? WorkspaceFormat.time(entry.timestamp) : WorkspaceFormat.relative(entry.timestamp)
     }
 
-    private func flag(_ title: String) -> some View {
+    private func flag(_ title: String, color: Color = .ksDanger) -> some View {
         Text(title)
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Color.ksDanger)
+            .foregroundStyle(color)
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)
-            .background(Color.ksDanger.opacity(0.13), in: Capsule())
+            .background(color.opacity(0.13), in: Capsule())
             .fixedSize()
     }
 

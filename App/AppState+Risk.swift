@@ -32,7 +32,7 @@ public extension AppState {
         let request = scanGeneration
         let session = vaultSessionGeneration
         // Background scans need only public metadata; a worker may still be unwinding after lock.
-        let metadata = isUnlocked ? VaultPayload(keys: payload.keys.map { key in
+        let metadata = isUnlocked ? VaultPayload(keys: agentKeys.map { key in
             var copy = key
             copy.privateKeyOpenSSH = Data()
             return copy
@@ -65,9 +65,10 @@ public extension AppState {
                 await rotateWeakKeyToP384(keyID)
                 selectedSection = .keys
             case let .tightenApprovalPolicy(keyID):
-                if let key = payload.keys.first(where: { $0.id == keyID }),
-                   await editKey(keyID, changes: { $0.approvalPolicy = .alwaysAsk })
-                {
+                guard let key = payload.keys.first(where: { $0.id == keyID }) else { return }
+                // Revoke the in-memory exception before awaiting any disk or config writes.
+                await setBackgroundGit(false, for: key)
+                if await editKey(keyID, changes: { $0.approvalPolicy = .alwaysAsk }) {
                     statusBanner = "已将「\(key.name)」收紧为「每次弹窗确认」"
                 }
             case .exportBackup:

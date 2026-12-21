@@ -398,12 +398,12 @@ public enum RiskScanner {
                     }
                 }
 
-                if key.category.isHighValue && key.approvalPolicy == .autoWhileUnlocked {
+                if key.category.isHighValue && (key.approvalPolicy == .autoWhileUnlocked || key.allowsBackgroundGit) {
                     findings.append(RiskFinding(
                         severity: .warning,
                         category: .keyReuseOrPolicy,
                         title: "高价值密钥未开启签名审批：\(key.name)",
-                        detail: "该密钥属于「\(key.category.label)」，但当前设为「解锁期间自动放行」，恶意脚本可能趁解锁期静默盗签。",
+                        detail: key.allowsBackgroundGit ? "该密钥允许后台 Git 推送和拉取，保险库锁定后仍可使用。" : "该密钥属于「\(key.category.label)」，但当前设为「解锁期间自动放行」，恶意脚本可能趁解锁期静默盗签。",
                         recommendation: "建议将高价值密钥改为「每次弹窗确认」。",
                         keyID: key.id,
                         action: .tightenApprovalPolicy(keyID: key.id)

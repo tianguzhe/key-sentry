@@ -87,15 +87,17 @@ public struct AgentUnlockRequest: Sendable, Equatable, Identifiable {
 }
 
 public actor SSHAgentCoordinator {
-    /// Scope of a time-limited approval: the key, the calling program and the destination. The destination is the
-    /// host key proven via session-bind when available, otherwise the argv-derived target (best effort for
-    /// clients without session-bind). Without the destination, approving `/usr/bin/ssh` once would silently
-    /// cover every ssh invocation to any server for the whole window.
+    /// Scope grants to the verified caller, key, SSH account and requested endpoint.
+    /// Session binding adds a proven host key; a bound grant can never be used unbound.
     private struct CacheKey: Hashable {
         let keyID: UUID
         let callerPath: String
         let identity: SigningCallerIdentity
-        let destination: String
+        // A host key may be shared by several accounts, aliases or ports.
+        let loginUser: String
+        let requestedHost: String
+        let requestedPort: Int?
+        let boundFingerprint: String?
     }
 
     private var keys: [ManagedSSHKey] = []
@@ -103,6 +105,7 @@ public actor SSHAgentCoordinator {
     private var boundHosts: [ManagedHost] = []
     private var verifiedSSHIdentities: [VerifiedSSHIdentity] = []
     private var isUnlocked: Bool = false
+    public var hasLockedGitKeys: Bool { !isUnlocked && !keys.isEmpty }
     /// A remembered "放行 N 分钟" approval plus what the UI needs to list it and let the user revoke it early.
     private struct CachedApproval {
         let id = UUID()
@@ -163,6 +166,7 @@ public actor SSHAgentCoordinator {
         // A forwarded channel is driven by a remote host. Letting it raise a master-password prompt on this Mac
         // would let any server the user hops through solicit the password.
         guard !bindings.contains(where: \.isForwarding), unlockRequestHandler != nil else { return false }
+        if !backgroundGitKeys(for: caller, bindings: bindings).isEmpty { return false }
         let source = caller.sourceApplication ?? caller.parentChain.last ?? caller.processName
         let now = ContinuousClock.now
         quietUnlockSources = quietUnlockSources.filter { $0.value > now }
@@ -233,15 +237,32 @@ public actor SSHAgentCoordinator {
         verifiedSSHIdentities: [VerifiedSSHIdentity] = []
     ) {
         let previousKeys = Dictionary(self.keys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        self.keys = unlocked ? keys : []
-        self.gitRoutes = unlocked ? gitRoutes : []
+        self.keys = unlocked ? keys : keys.filter(\.allowsBackgroundGit).map { key in
+            var retained = key
+            retained.notes = ""
+            retained.tags = []
+            retained.sourcePath = nil
+            retained.dismissedObservedServices = []
+            return retained
+        }
+        // Keep competing routes so locking cannot redirect a repository to a different key.
+        if unlocked {
+            self.gitRoutes = gitRoutes
+        } else {
+            approvalCache.removeAll()
+            self.gitRoutes = self.keys.isEmpty ? [] : gitRoutes.map {
+                GitIdentityRoute(host: $0.host, pathPrefix: $0.pathPrefix, keyID: $0.keyID)
+            }
+        }
         boundHosts = unlocked ? hosts.filter { $0.keyID != nil } : []
         self.verifiedSSHIdentities = unlocked ? verifiedSSHIdentities : []
+        let wasUnlocked = isUnlocked
         isUnlocked = unlocked
         var revisions: [UUID: UUID] = [:]
         for key in self.keys {
             let before = previousKeys[key.id]
-            if before?.approvalPolicy == key.approvalPolicy,
+            if unlocked == wasUnlocked, before?.approvalPolicy == key.approvalPolicy,
+               before?.allowsBackgroundGit == key.allowsBackgroundGit,
                before?.publicKeyBlob == key.publicKeyBlob,
                before?.privateKeyOpenSSH == key.privateKeyOpenSSH,
                before?.certificate == key.certificate
@@ -307,12 +328,24 @@ public actor SSHAgentCoordinator {
         )
     }
 
+    private func backgroundGitKeys(for caller: AgentCallerInfo, bindings: [SessionBinding]) -> [ManagedSSHKey] {
+        guard caller.isLocalGitTransport, bindings.count == 1, bindings.first?.isForwarding == false else { return [] }
+        let host = GitIdentityRoute.normalizeHost(caller.originalHost)
+        let routes = gitRoutes.filter { $0.normalizedHost == host }
+        let route = GitIdentityRoute.match(host: caller.originalHost, repoPath: caller.gitRepoPath, in: routes)
+        return keys.filter { key in
+            key.allowsBackgroundGit && (routes.isEmpty || route?.keyID == key.id)
+        }
+    }
+
     public func advertisedIdentities(
         for caller: AgentCallerInfo? = nil, bindings: [SessionBinding] = []
     ) -> [(blob: Data, comment: String)] {
-        guard isUnlocked else { return [] }
         let candidateKeys: [ManagedSSHKey]
-        if let caller, !caller.hasExplicitIdentityFlag, !caller.originalHost.isEmpty, !gitRoutes.isEmpty {
+        if !isUnlocked {
+            guard let caller else { return [] }
+            candidateKeys = backgroundGitKeys(for: caller, bindings: bindings)
+        } else if let caller, !caller.hasExplicitIdentityFlag, !caller.originalHost.isEmpty, !gitRoutes.isEmpty {
             if let route = matchedGitRoute(for: caller),
                let routedKey = keys.first(where: { $0.id == route.keyID })
             {
@@ -383,7 +416,9 @@ public actor SSHAgentCoordinator {
         var enrichedCaller = caller
         enrichedCaller.signingPurpose = auth != nil ? .sshLogin : Self.signaturePurpose(dataToSign)
         enrichedCaller.isForwarded = bindings.contains(where: \.isForwarding)
-        guard isUnlocked else {
+        let backgroundKeys = auth?.user == "git" ? backgroundGitKeys(for: caller, bindings: bindings) : []
+        let backgroundGit = backgroundKeys.contains { $0.publicKeyBlob == keyBlob || $0.certificate?.rawCertBlob == keyBlob }
+        guard isUnlocked || backgroundGit else {
             await emitAudit(
                 keyID: nil,
                 keyName: "（已锁定）",
@@ -394,7 +429,8 @@ public actor SSHAgentCoordinator {
             return nil
         }
 
-        guard let matched = keys.first(where: {
+        let eligibleKeys = backgroundGit ? backgroundKeys : keys
+        guard let matched = eligibleKeys.first(where: {
             $0.publicKeyBlob == keyBlob || $0.certificate?.rawCertBlob == keyBlob
         }), let revision = approvalRevisions[matched.id] else { return nil }
 
@@ -442,7 +478,8 @@ public actor SSHAgentCoordinator {
 
         // Annotate matched Git route for approval UI & audit log, and enforce specific path routes
         // so a client cannot bypass advertised identity filtering to sign with a different org's key.
-        if !enrichedCaller.isForwarded, let route = matchedGitRoute(for: enrichedCaller) {
+        let auditRoute = backgroundGit ? GitIdentityRoute.match(host: caller.originalHost, repoPath: caller.gitRepoPath, in: gitRoutes) : matchedGitRoute(for: enrichedCaller)
+        if !enrichedCaller.isForwarded, let route = auditRoute {
             enrichedCaller.matchedGitRoute = route.displayPattern
             if !route.isHostDefault, matched.id != route.keyID {
                 await emitAudit(
@@ -457,16 +494,22 @@ public actor SSHAgentCoordinator {
         }
 
         // Only authenticated SSH payloads with an identified destination can redeem a remembered approval.
-        let destination = bindings.last?.hostKeyFingerprint ?? unboundDestination
+        let boundFingerprint = bindings.last?.hostKeyFingerprint
         let canApproveAutomatically = !enrichedCaller.isForwarded && caller.verifiedIdentity != nil
         var cacheKey: CacheKey?
         if case .approveForMinutes = matched.approvalPolicy, canApproveAutomatically,
-           auth != nil, !destination.isEmpty, let identity = caller.verifiedIdentity
+           let auth, boundFingerprint != nil || !unboundDestination.isEmpty, let identity = caller.verifiedIdentity
         {
-            cacheKey = CacheKey(keyID: matched.id, callerPath: caller.executablePath, identity: identity, destination: destination)
+            cacheKey = CacheKey(
+                keyID: matched.id, callerPath: caller.executablePath, identity: identity,
+                loginUser: auth.user,
+                requestedHost: boundFingerprint == nil || caller.originalHost.isEmpty ? unboundDestination : caller.originalHost.lowercased(),
+                requestedPort: caller.requestedPort,
+                boundFingerprint: boundFingerprint
+            )
         }
 
-        let approval: ApprovalResolution = if matched.approvalPolicy == .autoWhileUnlocked && canApproveAutomatically {
+        let approval: ApprovalResolution = if backgroundGit || (matched.approvalPolicy == .autoWhileUnlocked && canApproveAutomatically) {
             ApprovalResolution(decision: .approvedAuto)
         } else {
             await decideApproval(for: matched, caller: enrichedCaller, cacheKey: cacheKey, revision: revision)
@@ -479,7 +522,7 @@ public actor SSHAgentCoordinator {
         let decision = approval.decision
         let refusal: SigningDecision? = if Task.isCancelled {
             .clientDisconnected
-        } else if !isUnlocked {
+        } else if !isUnlocked && !backgroundGit {
             .deniedLocked
         } else if approvalRevisions[matched.id] != revision {
             .deniedPolicyChanged
@@ -512,7 +555,7 @@ public actor SSHAgentCoordinator {
                     expiry: .now.advanced(by: duration),
                     keyName: matched.name,
                     processName: enrichedCaller.processName,
-                    target: enrichedCaller.targetHost.isEmpty ? cacheKey.destination : enrichedCaller.targetHost
+                    target: caller.originalHost.isEmpty && caller.targetHost.isEmpty ? (cacheKey.boundFingerprint ?? enrichedCaller.targetHost) : enrichedCaller.targetHost
                 )
                 if approvalCache.count > Self.maxApprovalCacheEntries {
                     let excess = approvalCache.count - Self.maxApprovalCacheEntries

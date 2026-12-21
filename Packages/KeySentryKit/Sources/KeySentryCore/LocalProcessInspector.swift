@@ -199,7 +199,12 @@ public enum LocalProcessInspector {
             return []
         }
 
-        let argc: Int32 = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        return parseArguments(buffer, size: size)
+    }
+
+    static func parseArguments(_ buffer: [UInt8], size: Int) -> [String] {
+        guard size > MemoryLayout<Int32>.size, size <= buffer.count else { return [] }
+        let argc: Int32 = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
         guard argc > 0, argc < 256 else { return [] }
 
         var idx = MemoryLayout<Int32>.size
@@ -213,13 +218,13 @@ public enum LocalProcessInspector {
         while idx < size, args.count < Int(argc) {
             let start = idx
             while idx < size, buffer[idx] != 0 { idx += 1 }
-            let slice = buffer[start ..< idx]
-            if let str = String(bytes: slice, encoding: .utf8) {
-                args.append(str)
-            }
+            // Dropping a malformed argument would shift option positions and could read environment
+            // strings as arguments. Never use a partial argv to authorize background Git.
+            guard idx < size, let str = String(bytes: buffer[start ..< idx], encoding: .utf8) else { return [] }
+            args.append(str)
             idx += 1
         }
-        return args
+        return args.count == Int(argc) ? args : []
     }
 
     public static func executablePath(for pid: Int32) -> String {

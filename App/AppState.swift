@@ -186,6 +186,8 @@ public final class AppState {
     var idleLockDeadline: Date?
 
     public var payload = VaultPayload()
+    var backgroundGit = BackgroundGitSession()
+    var agentKeys: [ManagedSSHKey] { payload.keys.map(backgroundGit.applying) }
     /// Decoupled rolling audit history persisted in `vault.ks.audit-log` (not inside `vault.ks`).
     public var auditEntries: [SigningAuditEntry] = []
     public var scanReport: SecurityScanReport = .init(findings: [], localPrivateKeys: [], hasScanned: false)
@@ -294,6 +296,7 @@ public final class AppState {
     /// resolves after `lockVault()` can never write decrypted keys back into `self.payload`.
     var vaultSessionGeneration: UInt64 = 0
     var pendingAuditEntries: [SigningAuditEntry] = []
+    var lockedGitAudit: [SigningAuditEntry] = []
     /// Coalesced key `lastUsedAt` updates kept in memory so routine signing writes only to `vault.ks.audit-log`
     /// instead of re-encrypting `vault.ks` on every call.
     var pendingKeyLastUsedAt: [UUID: Date] = [:]
@@ -328,7 +331,7 @@ public final class AppState {
             }
         }
         // Locking the screen (Ctrl-Cmd-Q, hot corner, lid-less displays) or switching to another user does not
-        // necessarily sleep the display, yet leaves the Mac unattended; the agent must not keep signing meanwhile.
+        // necessarily sleep the display, yet leaves the Mac unattended; only the opt-in Git transport exception survives.
         // `com.apple.screenIsLocked` is undocumented but long-stable; the session notification covers Fast User
         // Switching, where the lock notification is not posted.
         let obs3 = DistributedNotificationCenter.default().addObserver(
@@ -487,6 +490,7 @@ public final class AppState {
                 guard started == vaultSessionGeneration, !isLocking else { return }
                 vaultSessionGeneration &+= 1
                 let openedSession = vaultSessionGeneration
+                backgroundGit = BackgroundGitSession()
                 payload = created
                 auditEntries = []
                 pendingKeyLastUsedAt = [:]
@@ -547,6 +551,8 @@ public final class AppState {
                     selectedHostID = opened.hosts.first?.id
                 }
                 self.previousSelection = nil
+                pendingAuditEntries.append(contentsOf: lockedGitAudit)
+                lockedGitAudit.removeAll()
                 isUnlocked = true
                 noteVaultActivity(force: true)
                 var recoveredEntries: [SigningAuditEntry] = []
@@ -564,9 +570,9 @@ public final class AppState {
                     // Reconcile any allowed audit events newer than persisted `lastUsedAt` (e.g. after a crash
                     // before the 5-minute metadata coalesce flushed to `vault.ks`).
                     var latestByKey: [UUID: Date] = [:]
-                    for entry in loaded.entries where entry.decision.wasAllowed {
-                        if let kid = entry.keyID, latestByKey[kid] == nil {
-                            latestByKey[kid] = entry.timestamp
+                    for entry in loaded.entries + pendingAuditEntries where entry.decision.wasAllowed {
+                        if let kid = entry.keyID {
+                            latestByKey[kid] = max(latestByKey[kid] ?? .distantPast, entry.timestamp)
                         }
                     }
                     for (kid, timestamp) in latestByKey {
@@ -628,6 +634,7 @@ public final class AppState {
             let restoredSession = vaultSessionGeneration
             let restoredAudit = await (try? store.readAuditLog()) ?? []
             guard !isLocking, restoredSession == vaultSessionGeneration else { throw VaultError.locked }
+            backgroundGit = BackgroundGitSession()
             payload = restored
             auditEntries = restoredAudit
             pendingKeyLastUsedAt = [:]
@@ -684,7 +691,11 @@ public final class AppState {
         busyCount = 0
         if isUnlocked { previousSelection = (selectedKeyID, selectedHostID) }
         denyAllPendingApprovals()
-        await agentServer.coordinator.updateKeys([], unlocked: false)
+        // Screen lock, display sleep and system sleep may arrive in succession after an idle lock.
+        if isUnlocked {
+            await agentServer.coordinator.updateKeys(agentKeys, unlocked: false, gitRoutes: payload.gitRoutes)
+        }
+        let backgroundGitEnabled = await agentServer.coordinator.hasLockedGitKeys
         let auditSaved = await flushPendingAuditNow(persistVaultMetadata: true)
         vaultSessionGeneration &+= 1
         auditFlushTask?.cancel()
@@ -694,7 +705,7 @@ public final class AppState {
         statusBannerFileURL = nil
         workspaceError = nil
         gateError = nil
-        gateStatus = [reason, auditSaved ? nil : "部分签名审计记录将在下次解锁后重试保存"].compactMap(\.self).joined(separator: "；")
+        gateStatus = [reason, backgroundGitEnabled ? "已启用的 Git 密钥仍可自动推送和拉取" : nil, auditSaved ? nil : "部分签名审计记录将在下次解锁后重试保存"].compactMap(\.self).joined(separator: "；")
         configSyncError = nil
         remoteAuditReports.removeAll()
         hostChecks.removeAll()
@@ -740,8 +751,9 @@ public final class AppState {
     }
 
     func syncAgentIdentities() async {
-        guard !isLocking else { return }
-        await agentServer.coordinator.updateKeys(payload.keys, unlocked: isUnlocked, gitRoutes: payload.gitRoutes,
+        // Late workspace tasks must not overwrite the locked agent with the cleared vault payload.
+        guard acceptsWorkspaceResult else { return }
+        await agentServer.coordinator.updateKeys(agentKeys, unlocked: true, gitRoutes: payload.gitRoutes,
                                                  hosts: payload.hosts, verifiedSSHIdentities: payload.verifiedSSHIdentities)
     }
 

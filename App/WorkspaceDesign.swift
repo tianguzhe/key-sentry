@@ -27,6 +27,8 @@ extension Color {
     static let ksCabinet = adaptive(0x1B2731, 0x0C141B)
     static let ksBrass = adaptive(0xD6A945, 0xD6A945)
     static let ksWarning = adaptive(0xA84300, 0xFF9E5E)
+    static let ksMochaRed = adaptive(0xF38BA8, 0xF38BA8)
+    static let ksMochaBase = adaptive(0x1E1E2E, 0x1E1E2E)
     static let ksDanger = adaptive(0xB1241C, 0xFF8F86)
     static let ksInfo = adaptive(0x2A5A8E, 0x9DC3F2)
     static let ksSuccess = adaptive(0x1C6A45, 0x7ED6A8)

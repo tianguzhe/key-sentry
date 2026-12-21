@@ -460,10 +460,6 @@ private struct AuditLogEntryRow: View {
         detail.actionKind.shortTitle
     }
 
-    private var statusColor: Color {
-        entry.decision.wasAllowed ? .ksSuccess : .ksDanger
-    }
-
     private var iconTint: Color {
         if !entry.decision.wasAllowed || detail.isForwarded { return .ksDanger }
         return .ksAccent
@@ -546,7 +542,7 @@ private struct AuditLogEntryRow: View {
                         WorkspacePill(
                             title: entry.decision.shortLabel,
                             icon: entry.decision.wasAllowed ? "checkmark.circle" : "xmark.circle",
-                            color: statusColor
+                            color: entry.decision.statusColor
                         )
                         .fixedSize()
 
@@ -607,7 +603,7 @@ private struct AuditLogEntryRow: View {
                 HStack(spacing: 8) {
                     Text(entry.decision.label)
                         .font(.ksBody.weight(.medium))
-                        .foregroundStyle(statusColor)
+                        .foregroundStyle(entry.decision.statusColor)
                     Text("·")
                         .foregroundStyle(Color.ksMuted.opacity(0.5))
                     Text(fullTimestampText)
@@ -888,6 +884,11 @@ private struct AuditTagFlowLayout: Layout {
 }
 
 extension SigningDecision {
+    var statusColor: Color {
+        if self == .approvedAuto { return .ksMochaRed }
+        return wasAllowed ? .ksSuccess : .ksDanger
+    }
+
     var wasAllowed: Bool {
         switch self {
         case .approvedOnce, .approvedCached, .approvedAuto: true

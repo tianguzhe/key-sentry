@@ -187,6 +187,20 @@ public extension AppState {
         statusBanner = "已关联 OpenSSH CA 证书（Key ID：\(parsed.info.keyID)）"
     }
 
+    internal func setBackgroundGit(_ enabled: Bool, for key: ManagedSSHKey) async {
+        guard acceptsWorkspaceResult,
+              let current = payload.keys.first(where: { $0.id == key.id && $0.publicKeyBlob == key.publicKeyBlob }) else { return }
+        // Persist only the safe fallback. A crash or force quit must never restore the grant.
+        if enabled, current.approvalPolicy != current.approvalPolicy.backgroundGitFallback {
+            let session = vaultSessionGeneration
+            guard await editKey(key.id, changes: { $0.approvalPolicy = $0.approvalPolicy.backgroundGitFallback }),
+                  isCurrent(session), payload.keys.contains(where: { $0.id == key.id && $0.publicKeyBlob == key.publicKeyBlob }) else { return }
+        }
+        backgroundGit.setEnabled(enabled, for: key)
+        await syncAgentIdentities()
+        scheduleScan()
+    }
+
     @discardableResult
     internal func editKey(_ id: UUID, changes: @escaping @Sendable (inout ManagedSSHKey) -> Void) async -> Bool {
         clearBanners()
@@ -239,6 +253,7 @@ public extension AppState {
                 p.verifiedSSHIdentities.removeAll { $0.keyID == keyID }
                 p.rotationPlans.removeAll { $0.oldKeyID == keyID || $0.newKeyID == keyID }
             }
+            backgroundGit.revoke(keyID)
             if selectedKeyID == keyID { selectedKeyID = payload.keys.first?.id }
             await syncAgentState()
             scheduleScan()

@@ -21,6 +21,16 @@ public struct AgentCallerInfo: Sendable, Equatable {
     public var gitRepoPath = ""
     /// The repository exactly as the remote command named it (e.g. "acme/app.git"), for display and audit.
     public var gitRepository = ""
+    fileprivate(set) var hasStandardGitArguments = false
+
+    var isLocalGitTransport: Bool {
+        hasStandardGitArguments && executablePath == "/usr/bin/ssh"
+            && verifiedIdentity?.identifier == "com.apple.ssh"
+            && parentChain.dropFirst().first == "git"
+            && (requestKind == .gitFetch || requestKind == .gitPush)
+            && !originalHost.isEmpty && !gitRepoPath.isEmpty
+    }
+
     /// True when the caller explicitly passed `-i <file>` or `-o IdentityFile=<file>` (not `none`), so dynamic
     /// Git routing should defer to the caller's explicit key selection (e.g. KeySentry's own connectivity tests).
     public var hasExplicitIdentityFlag = false
@@ -98,6 +108,7 @@ public enum ProcessInspector {
             targetDetail: parsed.targetDetail
         )
         caller.sourceApplication = snapshot.sourceApplication
+        caller.hasStandardGitArguments = standardGitArguments(snapshot.arguments, parsed: parsed)
         caller.verifiedIdentity = snapshot.verifiedIdentity
         caller.requestKind = parsed.kind
         caller.originalHost = parsed.originalHost
@@ -159,6 +170,7 @@ public enum ProcessInspector {
             targetHost: parsed.targetHost,
             targetDetail: parsed.targetDetail
         )
+        caller.hasStandardGitArguments = standardGitArguments(argv, parsed: parsed)
         caller.requestKind = parsed.kind
         caller.originalHost = parsed.originalHost
         caller.gitRepoPath = parsed.gitRepoPath
@@ -168,6 +180,29 @@ public enum ProcessInspector {
         caller.requestedPort = parsed.port
         caller.requestedUser = parsed.user
         return caller
+    }
+
+    /// Display classification accepts substrings. Authorization requires Git's entire argv shape,
+    /// including a single quoted pack command and no arbitrary SSH options or shell suffixes.
+    private static func standardGitArguments(_ argv: [String], parsed: ParsedRequest) -> Bool {
+        guard parsed.kind == .gitPush || parsed.kind == .gitFetch,
+              parsed.user == nil || parsed.user == "git",
+              !parsed.gitRepository.isEmpty, !parsed.gitRepository.hasPrefix("-"),
+              !parsed.gitRepository.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              parsed.gitRepository.allSatisfy({ $0.isLetter || $0.isNumber || "/._-+".contains($0) })
+        else { return false }
+        let command = parsed.kind == .gitPush ? "git-receive-pack" : "git-upload-pack"
+        var args = argv.dropFirst()
+        while args.count > 2 {
+            switch args.removeFirst() {
+            case "-4", "-6": continue
+            case "-o": guard args.popFirst() == "SendEnv=GIT_PROTOCOL" else { return false }
+            case "-p": guard let raw = args.popFirst(), let port = UInt16(raw), port > 0 else { return false }
+            default: return false
+            }
+        }
+        guard args.count == 2, let host = args.first, !host.hasPrefix("-") else { return false }
+        return args.last == "\(command) '\(parsed.gitRepository)'"
     }
 
     private struct ParsedRequest {

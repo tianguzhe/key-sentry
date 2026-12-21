@@ -538,7 +538,7 @@ private struct SigningActivityRow: View {
 
             Label(entry.decision.shortLabel, systemImage: allowed ? "checkmark.circle.fill" : "xmark.octagon.fill")
                 .font(.ksDetail.weight(.semibold))
-                .foregroundStyle(allowed ? Color.ksSuccess : Color.ksDanger)
+                .foregroundStyle(entry.decision.statusColor)
                 .fixedSize()
                 .frame(width: compact ? nil : 76, alignment: .leading)
 

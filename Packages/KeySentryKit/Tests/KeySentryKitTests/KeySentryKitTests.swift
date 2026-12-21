@@ -1406,6 +1406,132 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(prompts.count, hostAPrompts + 2)
     }
 
+    func testBackgroundGitIsLimitedToOneLaunch() throws {
+        let key = try approvalTestKey(policy: .approveForMinutes(5))
+        var launch = BackgroundGitSession()
+        launch.setEnabled(true, for: key)
+        let encoded = try JSONEncoder().encode(launch.applying(to: key))
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(fields["allowsBackgroundGit"])
+        let reopened = try JSONDecoder().decode(ManagedSSHKey.self, from: encoded)
+        XCTAssertFalse(reopened.allowsBackgroundGit)
+        XCTAssertTrue(launch.applying(to: reopened).allowsBackgroundGit)
+        let restarted = BackgroundGitSession().applying(to: reopened)
+        XCTAssertFalse(restarted.allowsBackgroundGit)
+        XCTAssertEqual(restarted.approvalPolicy, .approveForMinutes(5))
+        var replacement = try approvalTestKey(policy: .alwaysAsk)
+        replacement.id = key.id
+        XCTAssertFalse(launch.contains(replacement))
+        launch.revoke(key.id)
+        XCTAssertFalse(launch.contains(reopened))
+
+        for policy in [ApprovalPolicy.autoWhileUnlocked, .approveForMinutes(30), .alwaysAsk] {
+            fields["approvalPolicy"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(policy))
+            fields["allowsBackgroundGit"] = true
+            let migrated = try JSONDecoder().decode(ManagedSSHKey.self, from: JSONSerialization.data(withJSONObject: fields))
+            XCTAssertFalse(migrated.allowsBackgroundGit)
+            XCTAssertEqual(migrated.approvalPolicy, policy == .alwaysAsk ? .alwaysAsk : .approveForMinutes(5))
+        }
+    }
+
+    func testBackgroundGitWhileLocked() async throws {
+        var key = try approvalTestKey(policy: .alwaysAsk)
+        var launch = BackgroundGitSession()
+        launch.setEnabled(true, for: key)
+        key = launch.applying(to: key)
+        let other = try approvalTestKey(policy: .autoWhileUnlocked)
+        let coordinator = SSHAgentCoordinator(unlockWaitTimeout: .milliseconds(100))
+        await coordinator.setHandlers(approval: { _ in XCTFail("unexpected approval"); return .deny }, audit: nil, unlockRequest: { _ in XCTFail("unexpected unlock") })
+        let binding = SessionBinding(hostKeyBlob: Data([1]), sessionID: Data("session".utf8), isForwarding: false)
+        let hop = SessionBinding(hostKeyBlob: Data([2]), sessionID: Data([3]), isForwarding: true)
+        func caller(_ command: String, options: [String] = []) -> AgentCallerInfo {
+            var value = ProcessInspector.inspect(argv: ["/usr/bin/ssh"] + options + ["git@host.example", command], parentChain: ["ssh", "git"])
+            value.verifiedIdentity = SigningCallerIdentity(identifier: "com.apple.ssh", teamIdentifier: nil, codeHash: Data([1]))
+            return value
+        }
+        let fetch = caller("git-upload-pack 'org/repo.git'", options: ["-o", "SendEnv=GIT_PROTOCOL", "-p", "2222"])
+        let push = caller("git-receive-pack 'org/repo.git'")
+        let auth = Self.userAuthPayload(key.publicKeyBlob)
+        for unlocked in [true, false] {
+            await coordinator.updateKeys([key, other], unlocked: unlocked)
+            for source in [fetch, push] {
+                _ = await coordinator.awaitUnlock(for: source, bindings: [binding])
+                let signed = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: source, bindings: [binding])
+                XCTAssertNotNil(signed)
+            }
+        }
+        let listed = await coordinator.advertisedIdentities(for: fetch, bindings: [binding])
+        XCTAssertEqual(listed.map(\.blob), [key.publicKeyBlob])
+        var unknown = fetch
+        unknown.verifiedIdentity = nil
+        var shell = fetch
+        shell.parentChain = ["ssh", "zsh"]
+        var custom = fetch
+        custom.executablePath = "/opt/ssh"
+        for invalid in [unknown, shell, custom, caller(""), caller("uptime"), caller("git-upload-archive 'org/repo.git'"),
+                        caller("echo git-upload-pack 'org/repo.git'"), caller("git-upload-pack 'org/repo.git'; whoami"),
+                        caller("git-upload-pack 'org/repo.git'", options: ["-L", "8080:localhost:80"])]
+        {
+            let hidden = await coordinator.advertisedIdentities(for: invalid, bindings: [binding])
+            XCTAssertTrue(hidden.isEmpty)
+            let denied = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: invalid, bindings: [binding])
+            XCTAssertNil(denied)
+        }
+        for bindings in [[], [hop, binding], [hop], [SessionBinding(hostKeyBlob: Data([1]), sessionID: Data([4]), isForwarding: false)]] {
+            let denied = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: fetch, bindings: bindings)
+            XCTAssertNil(denied)
+        }
+        let raw = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: Data("SSHSIG".utf8), flags: 0, caller: push, bindings: [binding])
+        XCTAssertNil(raw)
+        let routes = [GitIdentityRoute(host: "host.example", keyID: key.id), GitIdentityRoute(host: "host.example", pathPrefix: "org", keyID: other.id)]
+        await coordinator.updateKeys([key, other], unlocked: false, gitRoutes: routes)
+        let routed = await coordinator.advertisedIdentities(for: fetch, bindings: [binding])
+        XCTAssertTrue(routed.isEmpty)
+        let wrong = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: fetch, bindings: [binding])
+        XCTAssertNil(wrong)
+        launch.setEnabled(false, for: key)
+        key = launch.applying(to: key)
+        await coordinator.updateKeys([key], unlocked: false)
+        let disabled = await coordinator.advertisedIdentities(for: push, bindings: [binding])
+        XCTAssertTrue(disabled.isEmpty)
+    }
+
+    func testBackgroundGitDoesNotGrantOrdinarySSHOrPreserveItsCache() async throws {
+        var key = try approvalTestKey(policy: .approveForMinutes(5))
+        var launch = BackgroundGitSession()
+        launch.setEnabled(true, for: key)
+        key = launch.applying(to: key)
+        let coordinator = SSHAgentCoordinator()
+        let prompts = ApprovalRecorder()
+        await coordinator.setHandlers(approval: { request in
+            prompts.record(request)
+            return .approveForMinutes(5)
+        }, audit: nil)
+        let binding = SessionBinding(hostKeyBlob: Data([1]), sessionID: Data("session".utf8), isForwarding: false)
+        var caller = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "git@host.example", "git-receive-pack 'org/repo.git'"], parentChain: ["ssh", "git"])
+        caller.verifiedIdentity = SigningCallerIdentity(identifier: "com.apple.ssh", teamIdentifier: nil, codeHash: Data([1]))
+        await coordinator.updateKeys([key], unlocked: true)
+        let auth = Self.userAuthPayload(key.publicKeyBlob)
+        let git = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: caller, bindings: [binding])
+        XCTAssertNotNil(git)
+        XCTAssertEqual(prompts.count, 0)
+        var login = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "git@host.example"], parentChain: ["ssh", "zsh"])
+        login.verifiedIdentity = caller.verifiedIdentity
+        for _ in 0 ..< 2 {
+            let signature = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: login, bindings: [binding])
+            XCTAssertNotNil(signature)
+        }
+        XCTAssertEqual(prompts.count, 1)
+        XCTAssertEqual(prompts.last?.policy, .approveForMinutes(5))
+        await coordinator.updateKeys([key], unlocked: false)
+        let grants = await coordinator.activeSigningGrants()
+        XCTAssertTrue(grants.isEmpty)
+        let locked = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: login, bindings: [binding])
+        XCTAssertNil(locked)
+        let otherUser = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: Self.userAuthPayload(key.publicKeyBlob, user: "root"), flags: 0, caller: caller, bindings: [binding])
+        XCTAssertNil(otherUser)
+    }
+
     func testPendingApprovalCannotSurvivePolicyChange() async throws {
         let key = try approvalTestKey(policy: .approveForMinutes(5))
         let coordinator = SSHAgentCoordinator(approvalTimeout: .seconds(3))
@@ -1437,6 +1563,67 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertNil(result)
         answers.continuation.finish()
         prompts.continuation.finish()
+    }
+
+    func testBoundGrantRequiresSameLoginAndEndpoint() async throws {
+        let key = try approvalTestKey(policy: .approveForMinutes(5))
+        let coordinator = SSHAgentCoordinator()
+        let prompts = ApprovalRecorder()
+        await coordinator.setHandlers(approval: { request in
+            prompts.record(request)
+            return .approveForMinutes(5)
+        }, audit: nil)
+        await coordinator.updateKeys([key], unlocked: true)
+        let server = SessionBinding(hostKeyBlob: Data([1]), sessionID: Data("session".utf8), isForwarding: false)
+        for (user, host, port, expected) in [("deploy", "vps.example", 22, 1), ("root", "vps.example", 22, 2),
+                                             ("root", "vps.example", 2222, 3), ("root", "other.example", 2222, 4),
+                                             ("root", "other.example", 2222, 4)]
+        {
+            var caller = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "-p", String(port), host], parentChain: ["ssh", "zsh"])
+            caller.verifiedIdentity = SigningCallerIdentity(identifier: "com.apple.ssh", teamIdentifier: nil, codeHash: Data([1]))
+            let signature = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: Self.userAuthPayload(key.publicKeyBlob, user: user), flags: 0, caller: caller, bindings: [server])
+            XCTAssertNotNil(signature)
+            XCTAssertEqual(prompts.count, expected)
+        }
+    }
+
+    func testLockedGitDoesNotFallBackFromMissingRouteKey() async throws {
+        let key = try approvalTestKey(policy: .alwaysAsk)
+        var launch = BackgroundGitSession()
+        launch.setEnabled(true, for: key)
+        let coordinator = SSHAgentCoordinator()
+        let routes = [GitIdentityRoute(host: "git.example", keyID: key.id),
+                      GitIdentityRoute(host: "git.example", pathPrefix: "org", keyID: UUID())]
+        let server = SessionBinding(hostKeyBlob: Data([1]), sessionID: Data("session".utf8), isForwarding: false)
+        var caller = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "git@git.example", "git-upload-pack 'org/project.git'"], parentChain: ["ssh", "git"])
+        caller.verifiedIdentity = SigningCallerIdentity(identifier: "com.apple.ssh", teamIdentifier: nil, codeHash: Data([1]))
+        await coordinator.updateKeys([launch.applying(to: key)], unlocked: false, gitRoutes: routes)
+        let identities = await coordinator.advertisedIdentities(for: caller, bindings: [server])
+        XCTAssertTrue(identities.isEmpty)
+        let signature = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: Self.userAuthPayload(key.publicKeyBlob), flags: 0, caller: caller, bindings: [server])
+        XCTAssertNil(signature)
+    }
+
+    func testVPSCommandsReuseOnlyExplicitTimedApproval() async throws {
+        let key = try approvalTestKey(policy: .approveForMinutes(5))
+        let coordinator = SSHAgentCoordinator()
+        let prompts = ApprovalRecorder()
+        await coordinator.setHandlers(approval: { request in
+            prompts.record(request)
+            return prompts.count == 1 ? .approveOnce : .approveForMinutes(5)
+        }, audit: nil)
+        await coordinator.updateKeys([key], unlocked: true)
+        let auth = Self.userAuthPayload(key.publicKeyBlob, user: "deploy")
+        let server = SessionBinding(hostKeyBlob: Data([1]), sessionID: Data("session".utf8), isForwarding: false)
+        for (index, command) in ["uptime", "df -h", "whoami"].enumerated() {
+            var caller = ProcessInspector.inspect(argv: ["/usr/bin/ssh", "deploy@vps.example", command], parentChain: ["ssh", "zsh"])
+            caller.verifiedIdentity = SigningCallerIdentity(identifier: "com.apple.ssh", teamIdentifier: nil, codeHash: Data([1]))
+            let signature = await coordinator.handleSignRequest(keyBlob: key.publicKeyBlob, dataToSign: auth, flags: 0, caller: caller, bindings: [server])
+            XCTAssertNotNil(signature)
+            XCTAssertEqual(prompts.count, index == 0 ? 1 : 2)
+            let grants = await coordinator.activeSigningGrants()
+            XCTAssertEqual(grants.count, index == 0 ? 0 : 1)
+        }
     }
 
     func testVerifiedApprovalsStayScopedToCodeAndHost() async throws {
@@ -1758,11 +1945,11 @@ final class KeySentryKitTests: XCTestCase {
                              privateKeyOpenSSH: key.normalizedOpenSSHPEM, approvalPolicy: policy)
     }
 
-    private static func userAuthPayload(_ keyBlob: Data) -> Data {
+    private static func userAuthPayload(_ keyBlob: Data, user: String = "git") -> Data {
         var request = SSHWireWriter()
         request.writeData(Data("session".utf8))
         request.writeByte(50)
-        request.writeString("git")
+        request.writeString(user)
         request.writeString("ssh-connection")
         request.writeString("publickey")
         request.writeByte(1)
