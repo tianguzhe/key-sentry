@@ -453,27 +453,30 @@ public enum ProcessInspector {
 }
 
 extension ProcessInspector {
-    /// Describes the program behind an `age-plugin-keysentry` connection.
+    /// Describes the program behind a connection to the age service.
     ///
-    /// The peer is always KeySentry's own plugin, which lives inside `KeySentry.app`. Tracing from it like any other
+    /// Normally the peer is KeySentry's own plugin, which lives inside `KeySentry.app`. Tracing from it like any other
     /// client would attribute every request to KeySentry itself, and the app declines unlock prompts from its own
-    /// tooling. The source app and command line therefore come from the parent (`age`). Only `verifiedIdentity`
-    /// describes the peer; the parent is display information that a local process could influence.
+    /// tooling, so the source app and command line come from its parent (`age`). A peer that was not launched the way
+    /// age launches plugins is described as itself; its parent would only hide who is really asking.
+    ///
+    /// Only `verifiedIdentity` is proven. Everything else is display information a local process could influence.
     static func inspectAgePlugin(socketFD: Int32) -> AgentCallerInfo {
-        let plugin = LocalProcessInspector.inspect(socketFD: socketFD)
-        let parentPID = plugin.pid > 0 ? LocalProcessInspector.parentPID(of: plugin.pid) : 0
+        let peer = LocalProcessInspector.inspect(socketFD: socketFD)
+        let isPlugin = peer.arguments.dropFirst().contains("--age-plugin=identity-v1")
+        let parentPID = isPlugin ? LocalProcessInspector.parentPID(of: peer.pid) : 0
         // An orphaned plugin is re-parented to launchd, which says nothing about who started it.
         let parent = parentPID > 1 ? LocalProcessInspector.inspect(pid: parentPID) : nil
         var caller = AgentCallerInfo(
-            pid: plugin.pid,
-            processName: plugin.processName,
-            executablePath: plugin.executablePath,
-            parentChain: [plugin.processName] + (parent?.parentChain ?? []),
-            commandLine: parent?.commandLine ?? "",
+            pid: peer.pid,
+            processName: peer.processName,
+            executablePath: peer.executablePath,
+            parentChain: isPlugin ? [peer.processName] + (parent?.parentChain ?? []) : peer.parentChain,
+            commandLine: isPlugin ? parent?.commandLine ?? "" : peer.commandLine,
             intentSummary: AuditEventKind.ageDecrypt.label
         )
-        caller.sourceApplication = parent?.sourceApplication
-        caller.verifiedIdentity = plugin.verifiedIdentity
+        caller.sourceApplication = isPlugin ? parent?.sourceApplication : peer.sourceApplication
+        caller.verifiedIdentity = peer.verifiedIdentity
         return caller
     }
 }

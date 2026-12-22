@@ -292,6 +292,26 @@ final class AgeAgentTests: XCTestCase {
         await fulfillment(of: [audited], timeout: 5)
     }
 
+    /// A program that connects without going through the plugin must be shown as itself, not as whoever launched it.
+    func testDirectConnectionIsAttributedToTheConnectingProcess() async throws {
+        let vector = try Vector()
+        let log = AgentLog()
+        let server = try AgeAgentServer(socketURL: shortTempDir().appendingPathComponent("age.sock"))
+        try server.start()
+        defer { server.stop() }
+        await server.coordinator.setHandlers(approval: { await log.add($0); return .deny }, audit: nil, awaitUnlock: nil)
+        await server.coordinator.updateIdentities([vector.identity], unlocked: true)
+        let request = vector.request(), url = server.socketURL
+        _ = try await Task.detached { try AgeAgentClient.send(request, to: url) }.value
+
+        let prompts = await log.prompts
+        let caller = try XCTUnwrap(prompts.first?.caller)
+        let own = LocalProcessInspector.inspect(pid: getpid())
+        XCTAssertEqual(caller.commandLine, own.commandLine)
+        XCTAssertEqual(caller.sourceApplication, own.sourceApplication)
+        XCTAssertEqual(caller.parentChain, own.parentChain)
+    }
+
     func testClientReportsStoppedServerAndVersionMismatch() throws {
         let url = try shortTempDir().appendingPathComponent("age.sock")
         let request = AgeDecryptRequest(version: 99, identities: [], files: [])

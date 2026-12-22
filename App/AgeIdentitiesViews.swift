@@ -472,7 +472,7 @@ struct AgeDecryptApprovalModal: View {
             VStack(alignment: .leading, spacing: 10) {
                 field("来源应用", caller.sourceApplication ?? "未识别", note: "来自进程链，未经验证")
                 // The plugin protocol carries no file names; age's own command line is the only hint.
-                field("age 命令", caller.commandLine.isEmpty ? "无法读取" : caller.commandLine, limit: 4)
+                field("发起命令", caller.commandLine.isEmpty ? "无法读取" : caller.commandLine, limit: 4)
                 field("文件数", "\(request.fileCount) 个")
                 if let identity = caller.verifiedIdentity {
                     field("已验证代码签名", identity.label)
