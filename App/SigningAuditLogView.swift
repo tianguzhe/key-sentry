@@ -188,7 +188,8 @@ struct SigningAuditLogView: View {
         let entries = derived.filteredEntries
         let groups = derived.groups
         let visibleExpanded = expandedIDs.intersection(derived.filteredIDs)
-        let existingKeyIDs = Set(appState.payload.keys.map(\.id))
+        let ageIdentityIDs = Set(appState.payload.ageIdentities.map(\.id))
+        let existingKeyIDs = ageIdentityIDs.union(appState.payload.keys.map(\.id))
 
         VStack(spacing: 0) {
             WorkspacePageHeader(title: "签名记录", subtitle: headerSubtitle) {
@@ -279,7 +280,12 @@ struct SigningAuditLogView: View {
                                                 },
                                                 onInspectKey: {
                                                     guard let keyID = entry.keyID else { return }
-                                                    appState.selectedKeyID = keyID
+                                                    if ageIdentityIDs.contains(keyID) {
+                                                        appState.selectedAgeIdentityID = keyID
+                                                        appState.selectedKeysTab = .age
+                                                    } else {
+                                                        appState.selectedKeyID = keyID
+                                                    }
                                                     appState.selectedSection = .keys
                                                 },
                                                 onAddHost: draft.map { candidate in

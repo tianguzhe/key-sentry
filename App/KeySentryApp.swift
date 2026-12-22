@@ -696,7 +696,7 @@ struct MenuBarContentView: View {
         // cancelled when it closes. Locking clears the agent's cache, and the list is hidden while locked.
         .task(id: appState.isUnlocked) {
             while !Task.isCancelled {
-                signingGrants = appState.isUnlocked ? await activeGrants() : []
+                signingGrants = appState.isUnlocked ? await appState.agentServer.coordinator.activeSigningGrants() : []
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -809,17 +809,9 @@ struct MenuBarContentView: View {
 
     private func revokeSigningGrants(_ ids: Set<UUID>?) {
         Task {
-            // Grant IDs are unique across both services, so each ignores the other's.
             await appState.agentServer.coordinator.revokeSigningGrants(ids)
-            await appState.ageServer.coordinator.revokeGrants(ids)
-            signingGrants = await activeGrants()
+            signingGrants = await appState.agentServer.coordinator.activeSigningGrants()
         }
-    }
-
-    private func activeGrants() async -> [ActiveSigningGrant] {
-        let signing = await appState.agentServer.coordinator.activeSigningGrants()
-        let decryption = await appState.ageServer.coordinator.activeGrants()
-        return (signing + decryption).sorted { $0.expiresAt < $1.expiresAt }
     }
 
     @ViewBuilder

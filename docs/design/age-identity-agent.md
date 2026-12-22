@@ -250,7 +250,7 @@ public struct ManagedAgeIdentity: Codable, Sendable, Identifiable, Equatable {
 3. 保险库锁定时，走现有"按需解锁"流程弹出解锁框，解锁后继续。
 4. 在进程内对每个文件、每个 stanza、每个身份做试解封。
 5. **全部未命中**：直接返回空结果，不弹审批框，避免对无关文件打扰用户。
-6. **有命中**：检查是否存在有效的临时放行授权；没有就弹审批框。批准后返回命中的 file key，拒绝则清零并丢弃。
+6. **有命中**：弹审批框。批准后返回命中的 file key，拒绝则清零并丢弃。
 7. 写审计记录。
 
 实现上复用 `SSHAgentServer` 的 socket 创建、`ExclusiveFileLease`、并发上限和 close-on-exec 逻辑，优先抽出公共部分，避免复制粘贴。
@@ -263,9 +263,9 @@ public struct ManagedAgeIdentity: Codable, Sendable, Identifiable, Equatable {
   - 将解密的文件数；
   - 调用进程链与代码签名验证结果（例如 `age-plugin-keysentry ← age ← AgeGUI`）；
   - 尽力显示 `age` 进程的命令行参数，以便看出文件名。插件协议本身不传文件名，这一点是规范层面的限制。
-- 每个身份可设审批策略，复用 `ApprovalPolicy`，默认"每次确认"。临时放行按"身份 + 已验证的调用程序"区分，可在菜单栏撤销。
+- 每次解密都弹窗确认，不提供审批策略和临时放行。
 - 审计：`AuditEventKind` 新增 `.ageDecrypt`，记录身份 ID/名称、调用链、文件数和结果，进入现有的防篡改哈希链。**不记录** file key 和 stanza 内容。
-- 锁定行为：锁定时清空所有 age 临时授权。是否像后台 Git 那样提供"锁定后仍放行"的选项？本期不做。
+- 锁定行为：锁定时拒绝等待审批的请求；锁定后不放行。
 
 ## 8. AgeGUI 侧改动
 
@@ -331,6 +331,7 @@ public struct ManagedAgeIdentity: Codable, Sendable, Identifiable, Equatable {
 - 2026-12-21：KeySentry 未运行时插件不自动拉起，只报错提示。「安装命令行插件」暂不提供，界面与 README 给出 `PATH` 设置命令。
 - 2026-12-21：临时放行除身份与插件的代码签名外，还要求进程链和来源应用一致。对端永远是同一个插件，只看插件签名等于对所有程序放行；后两项未经验证，但只会收窄范围。
 - 2026-12-21：插件为 ad-hoc 签名时没有可验证的身份，因此免确认策略不生效，每次都弹窗。用 Developer ID 签名后才会生效。
+- 2026-12-21：取代以上两条：age 解密取消审批策略和临时放行，一律每次手动确认。`ManagedAgeIdentity.approvalPolicy` 仅为兼容旧版解码而保留，不再读取。
 - 2026-12-21：支持 `age -d -j keysentry`（空载荷的默认句柄），自动试保险库中的全部 age 身份，与 SSH Agent 的体验一致，并作为首选用法；句柄文件保留，用于指定某一把密钥。只有能解开时才弹审批，因此不会增加打扰。
 - 2026-12-21：同一请求命中多个身份时，按身份分别审批。
 - 2026-12-21：导入后删除原文件的前提是文件内容全部导入成功；含 X25519 等未导入内容时保留原文件。

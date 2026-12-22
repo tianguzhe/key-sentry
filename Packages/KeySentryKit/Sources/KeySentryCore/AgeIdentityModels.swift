@@ -18,6 +18,8 @@ public struct ManagedAgeIdentity: Codable, Sendable, Identifiable, Equatable {
     /// `age1pq1…`, cached because deriving it costs an ML-KEM key generation. Always recomputed when a record
     /// crosses a trust boundary (see `revalidated()`).
     public var recipient: String
+    /// Not used: every decryption is approved by hand. Still stored because builds that read this field require it,
+    /// and dropping it would make them unable to open the vault.
     public var approvalPolicy: ApprovalPolicy
     public var createdAt: Date
     public var origin: Origin

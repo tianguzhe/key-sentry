@@ -135,6 +135,18 @@ extension AppState {
         }
     }
 
+    /// Writes a recipients file for `age -R`; the ~1960-character key is impractical as a command-line argument.
+    func exportAgeRecipient(_ identity: ManagedAgeIdentity, to url: URL) {
+        clearBanners()
+        do {
+            try store.validateExportDestination(url)
+            try AtomicFileWriter.write(Data((identity.recipient + "\n").utf8), to: url, permissions: 0o644)
+            showStatus("已导出公钥文件：\(url.lastPathComponent)", revealing: url)
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
     /// Unlike SSH keys, age identities do not appear in the managed ssh config, so only the services are synced.
     private func finishAgeChange(selecting id: UUID?) async {
         if let id { selectedAgeIdentityID = id }

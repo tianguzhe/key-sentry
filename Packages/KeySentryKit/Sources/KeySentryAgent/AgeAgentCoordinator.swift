@@ -9,31 +9,15 @@ public struct AgeDecryptApprovalRequest: Sendable, Identifiable {
     /// How many of the request's files this identity can open. The age plugin protocol does not carry file names.
     public let fileCount: Int
     public let caller: AgentCallerInfo
-    /// `.alwaysAsk` whenever a time-limited approval could not be remembered for this caller.
-    public let policy: ApprovalPolicy
     public let expiresAt: Date
 }
 
 /// Holds the unlocked age identities and decides whether a file key may leave KeySentry.
 ///
 /// Seeds never leave this process. A file key does (age needs it for the payload), so it is returned only after
-/// approval and wiped otherwise.
+/// approval and wiped otherwise. Every request is approved by hand and nothing is remembered: any local program can
+/// launch the plugin, so there is no caller identity a lasting approval could safely be tied to.
 public actor AgeAgentCoordinator {
-    /// The verified identity is that of the plugin, which any local program can launch. The process chain and source
-    /// app are unverified, but adding them can only narrow a grant: approving Terminal does not cover another app.
-    private struct GrantKey: Hashable {
-        let identityID: UUID
-        let caller: SigningCallerIdentity
-        let executablePath: String
-        let processChain: [String]
-        let sourceApplication: String?
-    }
-
-    private struct Grant {
-        let id = UUID()
-        let expiry: ContinuousClock.Instant
-    }
-
     private struct Match {
         let identity: ManagedAgeIdentity
         var fileKeys: [AgeDecryptResponse.FileKey]
@@ -44,7 +28,6 @@ public actor AgeAgentCoordinator {
     private var isUnlocked = false
     /// Changes on every lock and unlock, so an approval can never be redeemed in a later unlock session.
     private var session = 0
-    private var grants: [GrantKey: Grant] = [:]
     private var approvalHandler: (@Sendable (AgeDecryptApprovalRequest) async -> SigningApprovalOutcome)?
     private var auditHandler: (@Sendable (SigningAuditEntry) async -> Void)?
     private var unlockHandler: (@Sendable (AgentCallerInfo) async -> Bool)?
@@ -68,35 +51,7 @@ public actor AgeAgentCoordinator {
     public func updateIdentities(_ identities: [ManagedAgeIdentity], unlocked: Bool) {
         if unlocked != isUnlocked { session += 1 }
         isUnlocked = unlocked
-        let previous = self.identities
         self.identities = unlocked ? identities : []
-        // Deleting an identity or changing its policy ends the approvals given under the old one.
-        grants = grants.filter { key, _ in
-            guard let current = self.identities.first(where: { $0.id == key.identityID }),
-                  let before = previous.first(where: { $0.id == key.identityID }) else { return false }
-            return Self.sameAuthority(before, current)
-        }
-    }
-
-    public func activeGrants() -> [ActiveSigningGrant] {
-        let now = ContinuousClock.now
-        grants = grants.filter { $0.value.expiry > now }
-        return grants.compactMap { key, grant in
-            guard let identity = identities.first(where: { $0.id == key.identityID }) else { return nil }
-            return ActiveSigningGrant(
-                id: grant.id, keyID: identity.id, keyName: identity.name,
-                processName: key.sourceApplication ?? key.processChain.dropFirst().first ?? key.caller.identifier,
-                target: AuditEventKind.ageDecrypt.label,
-                expiresAt: Date().addingTimeInterval(now.duration(to: grant.expiry).timeInterval)
-            )
-        }
-        .sorted { $0.expiresAt < $1.expiresAt }
-    }
-
-    /// Revokes remembered approvals; `nil` revokes all of them.
-    public func revokeGrants(_ ids: Set<UUID>? = nil) {
-        guard let ids else { grants.removeAll(); return }
-        grants = grants.filter { !ids.contains($0.value.id) }
     }
 
     /// Answers one plugin request.
@@ -184,32 +139,13 @@ public actor AgeAgentCoordinator {
 
     private func decide(_ match: Match, caller: AgentCallerInfo, session startedIn: Int) async -> SigningDecision {
         let identity = match.identity
-        // Earlier matches of the same request may have waited for the user, so check before honoring a grant too.
+        // Earlier matches of the same request may have waited for the user, so check before prompting too.
         if let refusal = refusal(for: identity, session: startedIn) { return refusal }
-
-        // Same rule as SSH signing: only a caller whose code signature was verified may skip the prompt.
-        let grantKey = caller.verifiedIdentity.map {
-            GrantKey(identityID: identity.id, caller: $0, executablePath: caller.executablePath,
-                     processChain: caller.parentChain, sourceApplication: caller.sourceApplication)
-        }
-        var allowedMinutes: Int?
-        if let grantKey {
-            switch identity.approvalPolicy {
-            case .autoWhileUnlocked:
-                return .approvedAuto
-            case let .approveForMinutes(minutes):
-                if let grant = grants[grantKey], grant.expiry > .now { return .approvedCached }
-                allowedMinutes = minutes
-            case .alwaysAsk:
-                break
-            }
-        }
 
         guard let approvalHandler else { return .deniedByUser }
         let prompt = AgeDecryptApprovalRequest(
             id: UUID(), identityName: identity.name, identityFingerprint: identity.fingerprintSHA256,
             fileCount: match.fileKeys.count, caller: caller,
-            policy: allowedMinutes == nil ? .alwaysAsk : identity.approvalPolicy,
             expiresAt: Date().addingTimeInterval(approvalTimeout.timeInterval)
         )
         let outcome = await SigningApprovalOutcome.awaiting(timeout: approvalTimeout) { await approvalHandler(prompt) }
@@ -218,12 +154,8 @@ public actor AgeAgentCoordinator {
         switch outcome {
         case .deny: return .deniedByUser
         case .timedOut: return .timedOut
-        case .approveOnce: return .approvedOnce
-        case let .approveForMinutes(requested):
-            if let grantKey, let allowedMinutes, requested > 0, allowedMinutes > 0 {
-                grants[grantKey] = Grant(expiry: .now + .seconds(min(requested, allowedMinutes) * 60))
-            }
-            return .approvedOnce
+        // The shared prompt type can carry a duration, but age approvals only ever cover this request.
+        case .approveOnce, .approveForMinutes: return .approvedOnce
         }
     }
 
@@ -232,12 +164,8 @@ public actor AgeAgentCoordinator {
         if Task.isCancelled { return .clientDisconnected }
         guard isUnlocked else { return .deniedLocked }
         guard session == startedIn, let current = identities.first(where: { $0.id == identity.id }),
-              Self.sameAuthority(identity, current) else { return .deniedPolicyChanged }
+              current.seed == identity.seed else { return .deniedPolicyChanged }
         return nil
-    }
-
-    private static func sameAuthority(_ lhs: ManagedAgeIdentity, _ rhs: ManagedAgeIdentity) -> Bool {
-        lhs.seed == rhs.seed && lhs.approvalPolicy == rhs.approvalPolicy
     }
 
     private static func refusalMessage(_ decision: SigningDecision) -> String {
@@ -245,7 +173,7 @@ public actor AgeAgentCoordinator {
         case .deniedByUser: "已在 KeySentry 中拒绝解密请求"
         case .timedOut: "KeySentry 审批超时，已自动拒绝"
         case .deniedLocked: "KeySentry 保险库已锁定"
-        case .deniedPolicyChanged: "KeySentry 中的密钥或审批策略已变化，请重试"
+        case .deniedPolicyChanged: "KeySentry 中的密钥已变化，请重试"
         default: "KeySentry 未批准解密请求"
         }
     }

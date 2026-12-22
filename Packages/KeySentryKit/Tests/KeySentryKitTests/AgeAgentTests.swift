@@ -222,43 +222,23 @@ final class AgeAgentTests: XCTestCase {
         }
     }
 
-    func testTimedGrantIsScopedAndRevocable() async throws {
-        let vector = try Vector(policy: .approveForMinutes(5))
-        let log = AgentLog()
-        let agent = await coordinator(log) { _ in .approveForMinutes(30) }
-        await agent.updateIdentities([vector.identity], unlocked: true)
-
-        func ask(_ caller: AgentCallerInfo) async -> Int {
-            let response = await agent.handle(vector.request(), caller: caller)
-            XCTAssertEqual(response.fileKeys.count, 1)
-            return await log.prompts.count
+    /// Vaults may still hold a policy that once skipped the prompt; it must never do so again, even for a caller
+    /// with a verified signature.
+    func testEveryRequestPromptsWhateverPolicyIsStored() async throws {
+        for policy in [ApprovalPolicy.alwaysAsk, .approveForMinutes(5), .autoWhileUnlocked] {
+            let vector = try Vector(policy: policy)
+            let log = AgentLog()
+            let agent = await coordinator(log) { _ in .approveForMinutes(30) }
+            await agent.updateIdentities([vector.identity], unlocked: true)
+            for expected in 1 ... 2 {
+                let response = await agent.handle(vector.request(), caller: caller(verified: true))
+                XCTAssertEqual(response.fileKeys.count, 1)
+                let prompts = await log.prompts.count
+                XCTAssertEqual(prompts, expected, policy.displayName)
+            }
+            let decisions = await log.audits.map(\.decision)
+            XCTAssertEqual(decisions, [.approvedOnce, .approvedOnce])
         }
-        // An unverified caller is offered no grant and leaves none behind.
-        var count = await ask(caller())
-        XCTAssertEqual(count, 1)
-        let unverifiedPolicy = await log.prompts.last?.policy
-        XCTAssertEqual(unverifiedPolicy, .alwaysAsk)
-        var grants = await agent.activeGrants()
-        XCTAssertTrue(grants.isEmpty)
-
-        count = await ask(caller(verified: true))
-        XCTAssertEqual(count, 2)
-        count = await ask(caller(verified: true))
-        XCTAssertEqual(count, 2, "covered by the grant")
-        count = await ask(caller(verified: true, app: "Other"))
-        XCTAssertEqual(count, 3, "another app is not covered")
-
-        grants = await agent.activeGrants()
-        XCTAssertEqual(grants.count, 2)
-        XCTAssertLessThanOrEqual(try XCTUnwrap(grants.last).expiresAt.timeIntervalSinceNow, 300, "capped by the policy")
-        await agent.revokeGrants(Set(grants.map(\.id)))
-        count = await ask(caller(verified: true))
-        XCTAssertEqual(count, 4)
-
-        await agent.updateIdentities([], unlocked: false)
-        await agent.updateIdentities([vector.identity], unlocked: true)
-        grants = await agent.activeGrants()
-        XCTAssertTrue(grants.isEmpty, "locking clears every grant")
     }
 
     // MARK: - Socket

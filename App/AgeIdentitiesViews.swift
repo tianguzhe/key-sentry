@@ -40,13 +40,19 @@ struct AgeIdentitiesWorkspaceView: View {
             Group {
                 if identities.isEmpty {
                     WorkspaceEmptyState(title: "还没有 age 密钥",
-                                        detail: "age 密钥用于加密文件。私钥留在保险库中，每次解密都由你审批；使用后量子混合算法（ML-KEM-768 + X25519），需要 age 1.3 或更高版本。",
-                                        icon: "lock.doc") {}
+                                        detail: "让其他 App 通过 age 解密文件，私钥始终留在保险库中，由你审批每个请求。使用后量子混合算法（ML-KEM-768 + X25519），需要 age 1.3 或更高版本。",
+                                        icon: "lock.doc")
+                    {
+                        HStack(spacing: 8) {
+                            Button("导入私钥") { showImport = true }.buttonStyle(WorkspaceButtonStyle())
+                            Button("生成密钥") { showGenerate = true }.buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                        }
+                    }
                 } else {
                     HSplitView {
                         WorkspaceRecordList(records: identities, selection: $appState.selectedAgeIdentityID) { identity, selected, select in
                             Button(action: select) {
-                                WorkspaceRecordRow(title: identity.name, detail: identity.approvalPolicy.displayName,
+                                WorkspaceRecordRow(title: identity.name, detail: "创建于 \(WorkspaceFormat.date(identity.createdAt))",
                                                    icon: "lock.doc", selected: selected)
                             }
                         }
@@ -56,7 +62,7 @@ struct AgeIdentitiesWorkspaceView: View {
                             if let identity = identities.first(where: { $0.id == appState.selectedAgeIdentityID }) {
                                 AgeIdentityDetail(appState: appState, identity: identity).id(identity.id)
                             } else {
-                                WorkspaceEmptyState(title: "选择一把 age 密钥", detail: "查看公钥或调整审批策略。", icon: "lock.doc") {}
+                                WorkspaceEmptyState(title: "选择一把 age 密钥", detail: "查看公钥、使用记录和接入方法。", icon: "lock.doc") {}
                             }
                         }
                         .frame(minWidth: 510, maxWidth: .infinity, maxHeight: .infinity)
@@ -85,6 +91,15 @@ private struct AgeIdentityDetail: View {
     @State private var confirmDelete = false
 
     private static let pluginDirectory = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers").path
+    private static let recentUseLimit = 5
+
+    private var recentUses: [SigningAuditEntry] {
+        Array(appState.auditEntries.lazy.filter { $0.eventKind == .ageDecrypt && $0.keyID == identity.id }.prefix(Self.recentUseLimit))
+    }
+
+    private var isBackedUp: Bool {
+        !appState.payload.ageIdentitiesMissingFromBackup.contains { $0.id == identity.id }
+    }
 
     private var originText: String {
         switch identity.origin {
@@ -112,7 +127,7 @@ private struct AgeIdentityDetail: View {
                     .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                     WorkspaceMenu("更多", icon: "ellipsis") {
                         Button("重命名…") { showRename = true }
-                        Button("导出句柄文件（只用这把密钥解密）…") { exportHandle() }
+                        Button("导出公钥文件…") { exportRecipient() }
                         Button("导出受口令保护的私钥…") { showExport = true }
                         Divider()
                         Button("删除密钥…", role: .destructive) { confirmDelete = true }
@@ -126,36 +141,19 @@ private struct AgeIdentityDetail: View {
                     CopyableKeyField(title: "SHA-256 指纹", value: identity.fingerprintSHA256, font: .ksMono)
                     Text(verbatim: identity.recipient).font(.ksMono).foregroundStyle(Color.ksMuted)
                         .lineLimit(1).truncationMode(.middle)
-                    Text("把公钥发给加密方，用 age -r 加密，不需要安装 KeySentry。")
+                    Text("把公钥发给加密方，对方不需要安装 KeySentry。公钥很长，建议先导出为文件，再用下面的命令加密：")
                         .font(.ksDetail).foregroundStyle(Color.ksMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    CopyableKeyField(title: "加密命令", value: "age -R 公钥文件.txt -o 加密文件.age 原文件", font: .ksMono)
                 }
 
                 Divider()
 
-                WorkspaceSection(title: "解密审批策略") {
-                    Picker("审批频率", selection: Binding(get: { identity.approvalPolicy }, set: { policy in
-                        appState.performWorkspaceTask { await appState.editAgeIdentity(identity.id) { $0.approvalPolicy = policy } }
-                    })) {
-                        ForEach([ApprovalPolicy.alwaysAsk, .approveForMinutes(5), .approveForMinutes(30), .autoWhileUnlocked], id: \.self) {
-                            Text($0.displayName).tag($0)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .fixedSize()
-                    Text("免确认只对代码签名可验证的 age-plugin-keysentry 生效。插件为 ad-hoc 签名（自行构建的默认方式）时，每次解密都会弹窗确认。")
-                        .font(.ksDetail).foregroundStyle(Color.ksMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                recentUseSection
 
                 Divider()
 
-                WorkspaceSection(title: "在终端解密") {
-                    Text("不需要选择私钥文件：KeySentry 会自动找出能解密的密钥，并弹窗请你审批。age 需要能在 PATH 中找到 KeySentry 自带的插件：")
-                        .font(.ksDetail).foregroundStyle(Color.ksMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                    CopyableKeyField(title: "添加插件路径", value: "export PATH=\"\(Self.pluginDirectory):$PATH\"", font: .ksMono)
-                    CopyableKeyField(title: "解密命令", value: "age -d -j keysentry -o 输出文件 加密文件.age", font: .ksMono)
-                }
+                integrationSection
             }
             .font(.ksBody)
             .padding(18)
@@ -169,7 +167,54 @@ private struct AgeIdentityDetail: View {
                 appState.performWorkspaceTask { await appState.deleteAgeIdentity(identity.id) }
             }
         } message: {
-            Text("用这把密钥加密的文件，如果没有其他备份或已导出的私钥，将永久无法解密。已导出的句柄文件也会失效。")
+            Text((isBackedUp ? "" : "这把密钥尚未包含在任何备份中。")
+                + "用这把密钥加密的文件，如果没有其他备份或已导出的私钥，将永久无法解密。已导出的句柄文件也会失效。")
+        }
+    }
+
+    private var recentUseSection: some View {
+        WorkspaceSection(title: "最近使用") {
+            let entries = recentUses
+            if entries.isEmpty {
+                Text("还没有 App 请求用这把密钥解密。").font(.ksDetail).foregroundStyle(Color.ksMuted)
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(entries) { entry in
+                        Button {
+                            appState.focusedSigningLogEntryID = entry.id
+                            appState.selectedSection = .logs
+                        } label: { AgeRecentUseRow(entry: entry) }
+                            .buttonStyle(WorkspaceSelectionStyle(selected: false))
+                            .accessibilityHint("在签名记录中查看")
+                    }
+                }
+            }
+        }
+    }
+
+    private var integrationSection: some View {
+        WorkspaceSection(title: "接入其他 App") {
+            Text("适用于调用 age 命令行的 App。App 启动 age 时，需要把下面的插件目录加入 age 子进程的 PATH；图形界面 App 不会读取 ~/.zshrc。每次解密都需要你在弹窗中手动批准。")
+                .font(.ksDetail).foregroundStyle(Color.ksMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            CopyableKeyField(title: "插件目录", value: Self.pluginDirectory, font: .ksMono)
+            CopyableKeyField(title: "age 参数（自动匹配密钥）", value: "-d -j keysentry", font: .ksMono)
+            HStack(spacing: 12) {
+                Text("如果 App 只能选择私钥文件，或只想使用这把密钥，请改用句柄文件（age -d -i）。它不含私钥。")
+                    .font(.ksDetail).foregroundStyle(Color.ksMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("导出句柄文件…") { exportHandle() }.buttonStyle(WorkspaceButtonStyle())
+            }
+            DisclosureGroup("在终端中使用") {
+                VStack(alignment: .leading, spacing: 11) {
+                    Text("第一条命令只对当前终端窗口有效；写入 ~/.zshrc 后可长期生效。")
+                        .font(.ksDetail).foregroundStyle(Color.ksMuted)
+                    CopyableKeyField(title: "添加插件路径", value: "export PATH=\"\(Self.pluginDirectory):$PATH\"", font: .ksMono)
+                    CopyableKeyField(title: "解密命令", value: "age -d -j keysentry -o 输出文件 加密文件.age", font: .ksMono)
+                }
+                .padding(.top, 8)
+            }
         }
     }
 
@@ -177,11 +222,41 @@ private struct AgeIdentityDetail: View {
         if WorkspaceClipboard.copy(text) { appState.statusBanner = "已复制\(what)" }
     }
 
+    private func exportRecipient() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(identity.fileNameStem)-public.txt"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        appState.exportAgeRecipient(identity, to: url)
+    }
+
     private func exportHandle() {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "keysentry-\(identity.fileNameStem).txt"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         appState.exportAgeHandle(identity, to: url)
+    }
+}
+
+private struct AgeRecentUseRow: View {
+    let entry: SigningAuditEntry
+
+    var body: some View {
+        let detail = entry.parsedDetail
+        HStack(spacing: 8) {
+            SigningSourceIcon(name: detail.sourceDisplayName)
+            Text(verbatim: detail.sourceDisplayName).font(.ksLabel).foregroundStyle(Color.ksInk)
+                .lineLimit(1).truncationMode(.middle)
+            if let files = detail.operationDetail {
+                Text(verbatim: files).font(.ksDetail).foregroundStyle(Color.ksMuted).fixedSize()
+            }
+            Spacer(minLength: 8)
+            WorkspacePill(title: entry.decision.shortLabel, color: entry.decision.statusColor).fixedSize()
+            Text(WorkspaceFormat.relative(entry.timestamp)).font(.ksDetail).foregroundStyle(Color.ksMuted).fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -460,9 +535,21 @@ struct AgeDecryptApprovalModal: View {
 
     private var caller: AgentCallerInfo { request.caller }
 
+    /// The app name is the folder name of an unverified `.app`, so keep it from filling the heading or breaking lines.
+    private var heading: String {
+        guard let source = caller.sourceApplication else { return "未识别的程序请求解密文件" }
+        let name = source.components(separatedBy: .newlines).joined(separator: " ")
+        return "\(name.count > 24 ? name.prefix(24) + "…" : name) 请求解密文件"
+    }
+
+    /// Any program can launch the plugin, so its signature must not read as proof of who is asking.
+    private var signatureLabel: String {
+        caller.processName == "age-plugin-keysentry" ? "插件代码签名" : "已验证代码签名"
+    }
+
     var body: some View {
         ApprovalPopoverContainer(
-            title: "解密 age 文件",
+            title: heading,
             icon: AuditEventKind.ageDecrypt.icon,
             detail: "批准后，调用方可以解密并读取文件内容",
             expiresAt: request.expiresAt,
@@ -470,14 +557,24 @@ struct AgeDecryptApprovalModal: View {
             onDeny: { onResolve(.deny) }
         ) {
             VStack(alignment: .leading, spacing: 10) {
-                field("来源应用", caller.sourceApplication ?? "未识别", note: "来自进程链，未经验证")
-                // The plugin protocol carries no file names; age's own command line is the only hint.
-                field("发起命令", caller.commandLine.isEmpty ? "无法读取" : caller.commandLine, limit: 4)
+                ApprovalValue(label: "来源应用") {
+                    HStack(alignment: .top, spacing: 8) {
+                        SigningSourceIcon(name: caller.sourceApplication ?? caller.processName, size: 28)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: caller.sourceApplication ?? "未识别").font(.ksLabel).foregroundStyle(Color.ksInk)
+                                .lineLimit(2).truncationMode(.middle)
+                            Text("来自进程链，未经验证").font(.ksDetail).foregroundStyle(Color.ksWarning)
+                        }
+                    }
+                }
+                ApprovalValue(label: "解密密钥") { Text(verbatim: request.identityName).font(.ksLabel).lineLimit(2) }
                 field("文件数", "\(request.fileCount) 个")
+                // The plugin protocol carries no file names; age's own command line is the only hint.
+                field("发起命令", caller.commandLine.isEmpty ? "无法读取" : caller.commandLine)
                 if let identity = caller.verifiedIdentity {
-                    field("已验证代码签名", identity.label)
+                    field(signatureLabel, identity.label)
                 } else {
-                    Label("调用方身份未验证 · 仅可批准本次", systemImage: "exclamationmark.shield")
+                    Label("调用方身份未验证", systemImage: "exclamationmark.shield")
                         .font(.ksDetail.weight(.medium))
                         .foregroundStyle(Color.ksWarning)
                 }
@@ -485,16 +582,15 @@ struct AgeDecryptApprovalModal: View {
                     Text("另有 \(appState.queuedApprovalCount - 1) 个请求等待审批")
                         .font(.ksDetail).foregroundStyle(Color.ksMuted)
                 }
-                Divider()
-                ApprovalValue(label: "解密密钥") { Text(verbatim: request.identityName).font(.ksLabel).lineLimit(2) }
             }
             .padding(13)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.ksCanvas, in: RoundedRectangle(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.ksLine).allowsHitTesting(false) }
 
-            ApprovalDetails(height: 110) {
+            ApprovalDetails(height: 156) {
                 VStack(alignment: .leading, spacing: 10) {
+                    if !caller.commandLine.isEmpty { field("完整命令", caller.commandLine, limit: nil) }
                     field("发起进程链", caller.chainDescription, limit: nil)
                     field("密钥的 SHA-256 指纹", request.identityFingerprint, limit: nil)
                 }
@@ -502,10 +598,6 @@ struct AgeDecryptApprovalModal: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         } approveActions: {
-            if case let .approveForMinutes(minutes) = request.policy {
-                Button("放行 \(minutes) 分钟") { onResolve(.approveForMinutes(minutes)) }
-                    .buttonStyle(WorkspaceButtonStyle())
-            }
             // A Return key intended for Terminal must never approve a decryption.
             Button("批准本次") { onResolve(.approveOnce) }
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
