@@ -1,6 +1,6 @@
 # 设计草案：age 后量子身份代理（age-plugin-keysentry）
 
-> **状态**：KeySentry 侧（P0–P4）已实现；P5（AgeGUI 适配，在 age-gui 仓库）尚未开始。
+> **状态**：P0–P5 已实现，待人工验收。P5（AgeGUI 适配）在 age-gui 仓库的 `feat/keysentry-plugin` 分支。
 > - 解封：`Packages/KeySentryKit/Sources/KeySentryCore/AgePQ.swift`；ML-KEM 来自 `Sources/CMLKEM/`（mlkem-native v2.1.0）。
 > - 编码、插件协议与 IPC 消息：`Sources/KeySentryAgeWire/`；插件入口：`Sources/AgePluginKeySentry/`。
 > - 数据模型：`AgeIdentityModels.swift`；保险库字段与备份合并见 `VaultPayloadModels.swift`、`CryptoVault.swift`。
