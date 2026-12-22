@@ -109,7 +109,7 @@ private struct AgeIdentityDetail: View {
                     Button { copy(identity.recipient, "「\(identity.name)」的公钥") } label: {
                         Label("复制公钥", systemImage: "document.on.document")
                     }
-                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                     WorkspaceMenu("更多", icon: "ellipsis") {
                         Button("重命名…") { showRename = true }
                         Button("导出句柄文件（只用这把密钥解密）…") { exportHandle() }
