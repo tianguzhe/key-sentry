@@ -493,14 +493,14 @@ struct AgeDecryptApprovalModal: View {
             .background(Color.ksCanvas, in: RoundedRectangle(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.ksLine).allowsHitTesting(false) }
 
-            DisclosureGroup("请求详情") {
+            ApprovalDetails(height: 110) {
                 VStack(alignment: .leading, spacing: 10) {
                     field("发起进程链", caller.chainDescription, limit: nil)
                     field("密钥的 SHA-256 指纹", request.identityFingerprint, limit: nil)
                 }
                 .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .font(.ksDetail)
         } approveActions: {
             if case let .approveForMinutes(minutes) = request.policy {
                 Button("放行 \(minutes) 分钟") { onResolve(.approveForMinutes(minutes)) }

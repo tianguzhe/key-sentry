@@ -152,13 +152,7 @@ struct SigningApprovalModal: View {
         ) {
             requestSummary
 
-            DisclosureGroup("请求详情") {
-                ScrollView {
-                    technicalDetails
-                }
-                .frame(height: 156)
-            }
-            .font(.ksDetail)
+            ApprovalDetails(height: 156) { technicalDetails }
         } approveActions: {
             if case let .approveForMinutes(minutes) = request.policy {
                 Button("放行 \(minutes) 分钟") { onResolve(.approveForMinutes(minutes)) }
@@ -281,6 +275,31 @@ struct SigningApprovalModal: View {
                 }
             }
         }
+    }
+}
+
+/// "请求详情" section of an approval prompt. Replaces `DisclosureGroup`, whose built-in animation changes the panel's
+/// height on every frame; on macOS 27 that made AppKit abort in constraint updates. This resizes the panel once, and
+/// the fixed height keeps long selectable text out of the panel's own sizing.
+struct ApprovalDetails<Content: View>: View {
+    let height: CGFloat
+    @ViewBuilder let content: Content
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { expanded.toggle() } label: {
+                Label("请求详情", systemImage: expanded ? "chevron.down" : "chevron.right")
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            if expanded {
+                ScrollView { content }.frame(height: height)
+            }
+        }
+        .font(.ksDetail)
+        .transaction { $0.animation = nil }
     }
 }
 

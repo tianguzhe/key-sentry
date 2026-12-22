@@ -433,9 +433,17 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
 
         let placement = computePlacement(panelWidth: 430)
 
-        let hosting = NSHostingController(rootView: body(placement.arrowCenterX))
-        // Size the panel from the SwiftUI content: the forwarded-agent warning and host-key rows make its height vary.
-        hosting.sizingOptions = [.preferredContentSize]
+        // The panel follows the content's height (forwarded-agent warning, host-key rows, "请求详情"), but SwiftUI must
+        // not resize the window itself: built against the macOS 27 SDK it animates the window from inside the layout
+        // pass, and expanding "请求详情" then recursed until the stack overflowed. Measure here and resize in
+        // `contentSizeChanged` instead. The outer frame absorbs the moment when window and content differ.
+        let hosting = NSHostingController(rootView: body(placement.arrowCenterX)
+            .fixedSize()
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { [weak self] size in
+                self?.contentSizeChanged(size, for: content)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top))
+        hosting.sizingOptions = []
         let newPanel = ApprovalPopoverPanel(
             contentRect: .zero,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -454,9 +462,8 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         newPanel.isMovableByWindowBackground = true
         newPanel.delegate = self
 
-        // Force initial layout so fittingSize reflects SwiftUI preferred size before positioning.
-        newPanel.layoutIfNeeded()
-        let initialSize = hosting.view.fittingSize
+        // The flexible outer frame fills any height it is offered, so offer the minimum to get the content's own height.
+        let initialSize = hosting.sizeThatFits(in: NSSize(width: 430, height: 1))
         if initialSize.width > 0, initialSize.height > 0 {
             newPanel.setContentSize(initialSize)
         }
@@ -499,15 +506,16 @@ final class SigningApprovalPanelController: NSObject, NSWindowDelegate {
         panel = nil
     }
 
-    func windowDidResize(_: Notification) {
-        // Keep the top edge pinned below the menu bar when "请求详情" expands/collapses.
-        guard let panel, let topY = pinnedTopY else { return }
-        var frame = panel.frame
-        let visible = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
-        let minY = (visible?.minY ?? 0) + 12
-        let desiredOriginY = max(minY, topY - frame.height)
-        if abs(frame.origin.y - desiredOriginY) > 0.5 {
-            frame.origin.y = desiredOriginY
+    /// Resizes the panel with its top edge pinned below the menu bar. Deferred because it is reported during layout,
+    /// where changing the window's frame would re-enter layout.
+    private func contentSizeChanged(_ size: CGSize, for content: Content) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, current == content, let panel, let topY = pinnedTopY,
+                  size.height > 0, abs(panel.frame.height - size.height) > 0.5 else { return }
+            let minY = (panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame)?.minY ?? 0
+            var frame = panel.frame
+            frame.size.height = size.height
+            frame.origin.y = max(minY + 12, topY - size.height)
             panel.setFrame(frame, display: true)
         }
     }
