@@ -106,8 +106,10 @@ public actor AgeAgentCoordinator {
     /// for the user, so lock state and identity are checked again afterwards.
     public func handle(_ request: AgeDecryptRequest, caller: AgentCallerInfo) async -> AgeDecryptResponse {
         var handles: [(index: Int, id: UUID)] = []
+        // `age -j keysentry` names no identity, so every one in the vault is tried, as an SSH agent offers all keys.
+        let usesAllIdentities = request.identities.contains(AgeKeyEncoding.defaultPluginHandle)
         var errors: [AgeDecryptResponse.Failure] = []
-        for (index, text) in request.identities.enumerated() {
+        for (index, text) in request.identities.enumerated() where text != AgeKeyEncoding.defaultPluginHandle {
             if let id = try? AgeKeyEncoding.decodePluginHandle(text) {
                 handles.append((index, id))
             } else {
@@ -121,7 +123,8 @@ public actor AgeAgentCoordinator {
             guard await unlockHandler?(caller) == true, isUnlocked else { return .failure("KeySentry 保险库已锁定") }
         }
 
-        var selected: [ManagedAgeIdentity] = []
+        if usesAllIdentities, identities.isEmpty { return .failure("KeySentry 保险库中还没有 age 密钥") }
+        var selected: [ManagedAgeIdentity] = usesAllIdentities ? identities : []
         for (index, id) in handles {
             guard let identity = identities.first(where: { $0.id == id }) else {
                 errors.append(.identity(index: index, message: "KeySentry 保险库中没有此句柄对应的 age 密钥"))

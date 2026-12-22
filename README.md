@@ -53,13 +53,14 @@
 需要 age 1.3 或更高版本，且 KeySentry 正在运行。
 
 1. 在「密钥与证书 › age 密钥」中生成密钥，把公钥发给加密方：`age -r age1pq1… -o file.age file`（加密不需要 KeySentry）。
-2. 点击「导出句柄文件…」。句柄文件不含私钥，只告诉 age 去找 KeySentry。
-3. 让 age 能找到插件，再用句柄文件解密：
+2. 让 age 能找到插件，然后直接解密。不需要选择私钥文件，KeySentry 会自动找出对应的密钥：
 
    ```bash
    export PATH="/Applications/KeySentry.app/Contents/Helpers:$PATH"
-   age -d -i keysentry-工作文档.txt -o file file.age
+   age -d -j keysentry -o file file.age
    ```
+
+   如果只想用某一把密钥，可在「更多」中导出它的句柄文件（不含私钥），改用 `age -d -i 句柄文件.txt`。
 
 > **升级提示**：存有 age 密钥的保险库和备份会以数据版本 2 写入，不支持 age 的旧版 KeySentry 会拒绝打开。请不要降级；如需降级，先导出并删除所有 age 密钥。
 

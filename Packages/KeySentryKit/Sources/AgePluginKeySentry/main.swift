@@ -8,7 +8,7 @@ import KeySentryAgeWire
 guard CommandLine.arguments.dropFirst() == ["--age-plugin=identity-v1"] else {
     FileHandle.standardError.write(Data("""
     age-plugin-keysentry 由 age 自动调用，无需手动运行。
-    用法：age -d -i <KeySentry 导出的句柄文件> <加密文件>
+    用法：age -d -j keysentry <加密文件>
     加密时直接使用 age1pq1… 公钥（age -r），不需要此插件。
 
     """.utf8))

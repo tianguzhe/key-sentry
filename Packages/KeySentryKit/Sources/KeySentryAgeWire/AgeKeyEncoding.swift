@@ -54,6 +54,9 @@ public enum AgeKeyEncoding {
         Bech32.encode(hrp: pluginHandleHRP, data: withUnsafeBytes(of: id.uuid) { Data($0) }).uppercased()
     }
 
+    /// The data-less identity `age -d -j keysentry` sends when the user names the plugin instead of a handle file.
+    public static let defaultPluginHandle = Bech32.encode(hrp: pluginHandleHRP, data: Data()).uppercased()
+
     public static func decodePluginHandle(_ text: String) throws -> UUID {
         guard let (hrp, data) = Bech32.decode(text) else { throw DecodeError.malformed }
         guard hrp == pluginHandleHRP else { throw DecodeError.unexpectedType(hrp: hrp) }

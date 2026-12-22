@@ -144,6 +144,28 @@ final class AgeAgentTests: XCTestCase {
         XCTAssertTrue(audits.isEmpty)
     }
 
+    func testDefaultHandleTriesEveryIdentityButPromptsOnlyForTheMatch() async throws {
+        let vector = try Vector()
+        let other = try ManagedAgeIdentity.generate(name: "其他")
+        let log = AgentLog()
+        let agent = await coordinator(log) { _ in .approveOnce }
+        // The exact text age 1.4 sends for `-j keysentry`.
+        let request = AgeDecryptRequest(identities: ["AGE-PLUGIN-KEYSENTRY-1V8JZE3"], files: [vector.file()])
+        await agent.updateIdentities([], unlocked: true)
+        let empty = await agent.handle(request, caller: caller())
+        XCTAssertEqual(internalError(empty), "KeySentry 保险库中还没有 age 密钥")
+
+        await agent.updateIdentities([other, vector.identity], unlocked: true)
+        let response = await agent.handle(request, caller: caller())
+        XCTAssertEqual(response.fileKeys.map(\.key), [vector.fileKey])
+        let names = await log.prompts.map(\.identityName)
+        XCTAssertEqual(names, ["工作文档"])
+
+        await agent.updateIdentities([other], unlocked: true)
+        let noMatch = await agent.handle(request, caller: caller())
+        XCTAssertEqual(noMatch, AgeDecryptResponse())
+    }
+
     func testMalformedStanzaBlocksItsFileOnly() async throws {
         let vector = try Vector()
         let log = AgentLog()
@@ -358,10 +380,10 @@ final class AgeAgentTests: XCTestCase {
         try Data(AgeIdentityFile.handleFileText(identity).utf8).write(to: handle)
         try cli.run(["-r", identity.recipient, "-o", encrypted.path, plain.path])
 
-        func decrypt() throws -> (status: Int32, log: String) {
+        func decrypt(_ identity: [String]? = nil) throws -> (status: Int32, log: String) {
             let process = Process()
             process.executableURL = cli.age
-            process.arguments = ["-d", "-i", handle.path, "-o", output.path, encrypted.path]
+            process.arguments = ["-d"] + (identity ?? ["-i", handle.path]) + ["-o", output.path, encrypted.path]
             // CFFIXED_USER_HOME redirects Foundation's home directory, so the user's real KeySentry is never contacted.
             process.environment = ["PATH": bin.path, "HOME": home.path, "CFFIXED_USER_HOME": home.path]
             let pipe = Pipe()
@@ -388,6 +410,12 @@ final class AgeAgentTests: XCTestCase {
         XCTAssertEqual(prompts.count, 1)
         XCTAssertEqual(caller.parentChain.dropFirst().first, "age")
         XCTAssertTrue(caller.commandLine.contains(encrypted.path), "the prompt can show which file is being opened")
+
+        // Without any identity file, like SSH.
+        try FileManager.default.removeItem(at: output)
+        let automatic = try decrypt(["-j", "keysentry"])
+        XCTAssertEqual(automatic.status, 0, automatic.log)
+        XCTAssertEqual(try Data(contentsOf: output), content)
 
         await server.coordinator.setHandlers(approval: { _ in .deny }, audit: nil, awaitUnlock: nil)
         let denied = try decrypt()

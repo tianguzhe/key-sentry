@@ -56,7 +56,7 @@ struct AgeIdentitiesWorkspaceView: View {
                             if let identity = identities.first(where: { $0.id == appState.selectedAgeIdentityID }) {
                                 AgeIdentityDetail(appState: appState, identity: identity).id(identity.id)
                             } else {
-                                WorkspaceEmptyState(title: "选择一把 age 密钥", detail: "查看公钥、导出句柄文件或调整审批策略。", icon: "lock.doc") {}
+                                WorkspaceEmptyState(title: "选择一把 age 密钥", detail: "查看公钥或调整审批策略。", icon: "lock.doc") {}
                             }
                         }
                         .frame(minWidth: 510, maxWidth: .infinity, maxHeight: .infinity)
@@ -106,10 +106,13 @@ private struct AgeIdentityDetail: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    Button { exportHandle() } label: { Label("导出句柄文件…", systemImage: "doc.badge.arrow.up") }
+                    Button { copy(identity.recipient, "「\(identity.name)」的公钥") } label: {
+                        Label("复制公钥", systemImage: "document.on.document")
+                    }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                     WorkspaceMenu("更多", icon: "ellipsis") {
                         Button("重命名…") { showRename = true }
+                        Button("导出句柄文件（只用这把密钥解密）…") { exportHandle() }
                         Button("导出受口令保护的私钥…") { showExport = true }
                         Divider()
                         Button("删除密钥…", role: .destructive) { confirmDelete = true }
@@ -121,14 +124,8 @@ private struct AgeIdentityDetail: View {
                 WorkspaceSection(title: "公钥") {
                     // The recipient is ~1960 characters, so show its fingerprint and copy the whole key.
                     CopyableKeyField(title: "SHA-256 指纹", value: identity.fingerprintSHA256, font: .ksMono)
-                    HStack {
-                        Text(verbatim: identity.recipient).font(.ksMono).foregroundStyle(Color.ksMuted)
-                            .lineLimit(1).truncationMode(.middle)
-                        Button { copy(identity.recipient, "「\(identity.name)」的公钥") } label: {
-                            Label("复制公钥", systemImage: "document.on.document")
-                        }
-                        .buttonStyle(WorkspaceButtonStyle())
-                    }
+                    Text(verbatim: identity.recipient).font(.ksMono).foregroundStyle(Color.ksMuted)
+                        .lineLimit(1).truncationMode(.middle)
                     Text("把公钥发给加密方，用 age -r 加密，不需要安装 KeySentry。")
                         .font(.ksDetail).foregroundStyle(Color.ksMuted)
                 }
@@ -153,11 +150,11 @@ private struct AgeIdentityDetail: View {
                 Divider()
 
                 WorkspaceSection(title: "在终端解密") {
-                    Text("导出句柄文件后，用它代替私钥文件。句柄文件不含私钥，解密时由 KeySentry 弹窗审批。age 需要能在 PATH 中找到 KeySentry 自带的插件：")
+                    Text("不需要选择私钥文件：KeySentry 会自动找出能解密的密钥，并弹窗请你审批。age 需要能在 PATH 中找到 KeySentry 自带的插件：")
                         .font(.ksDetail).foregroundStyle(Color.ksMuted)
                         .fixedSize(horizontal: false, vertical: true)
                     CopyableKeyField(title: "添加插件路径", value: "export PATH=\"\(Self.pluginDirectory):$PATH\"", font: .ksMono)
-                    CopyableKeyField(title: "解密命令", value: "age -d -i 句柄文件.txt -o 输出文件 加密文件.age", font: .ksMono)
+                    CopyableKeyField(title: "解密命令", value: "age -d -j keysentry -o 输出文件 加密文件.age", font: .ksMono)
                 }
             }
             .font(.ksBody)
