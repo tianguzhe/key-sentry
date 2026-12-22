@@ -263,7 +263,7 @@ struct KeySentryApp: App {
         switch menuBarState {
         case .unlocked: "KeySentry（已解锁）"
         case .locked: "KeySentry（已锁定）"
-        case .pendingApproval: "KeySentry（等待签名审批）"
+        case .pendingApproval: "KeySentry（等待审批）"
         case .warning: "KeySentry（存在高危风险）"
         }
     }
@@ -653,7 +653,7 @@ struct MenuBarContentView: View {
                 }
             }
 
-            if appState.isUnlocked, case let unbacked = appState.unbackedKeysToRemind, !unbacked.isEmpty {
+            if appState.isUnlocked, case let unbacked = appState.unbackedKeyIDsToRemind, !unbacked.isEmpty {
                 Divider()
                 Button {
                     appState.selectedSection = .backup
@@ -688,7 +688,7 @@ struct MenuBarContentView: View {
         // cancelled when it closes. Locking clears the agent's cache, and the list is hidden while locked.
         .task(id: appState.isUnlocked) {
             while !Task.isCancelled {
-                signingGrants = appState.isUnlocked ? await appState.agentServer.coordinator.activeSigningGrants() : []
+                signingGrants = appState.isUnlocked ? await activeGrants() : []
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -801,10 +801,17 @@ struct MenuBarContentView: View {
 
     private func revokeSigningGrants(_ ids: Set<UUID>?) {
         Task {
-            let coordinator = appState.agentServer.coordinator
-            await coordinator.revokeSigningGrants(ids)
-            signingGrants = await coordinator.activeSigningGrants()
+            // Grant IDs are unique across both services, so each ignores the other's.
+            await appState.agentServer.coordinator.revokeSigningGrants(ids)
+            await appState.ageServer.coordinator.revokeGrants(ids)
+            signingGrants = await activeGrants()
         }
+    }
+
+    private func activeGrants() async -> [ActiveSigningGrant] {
+        let signing = await appState.agentServer.coordinator.activeSigningGrants()
+        let decryption = await appState.ageServer.coordinator.activeGrants()
+        return (signing + decryption).sorted { $0.expiresAt < $1.expiresAt }
     }
 
     @ViewBuilder
@@ -956,7 +963,7 @@ private struct MenuBarSigningRow: View {
     private static func tint(for kind: SigningAuditActionKind) -> Color {
         switch kind {
         case .gitPush, .gitSignature, .fileSignature, .otherSignature: .ksAccent
-        case .gitFetch, .gitTest, .git: .ksInfo
+        case .gitFetch, .gitTest, .git, .ageDecrypt: .ksInfo
         case .login, .remoteCommand, .transfer: .ksSuccess
         case .forwarded: .ksDanger
         case .unknown: .ksMuted
@@ -1030,7 +1037,7 @@ private struct MenuBarSigningGrantRow: View {
                     .accessibilityHidden(true)
                 Button("撤销", action: revoke)
                     .buttonStyle(WorkspaceTextActionStyle(color: .ksDanger))
-                    .help("撤销后，下次签名会重新询问")
+                    .help("撤销后，下次请求会重新询问")
                     .accessibilityLabel("撤销临时放行")
             }
         }

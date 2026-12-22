@@ -888,11 +888,4 @@ extension SigningDecision {
         if self == .approvedAuto { return .ksMochaRed }
         return wasAllowed ? .ksSuccess : .ksDanger
     }
-
-    var wasAllowed: Bool {
-        switch self {
-        case .approvedOnce, .approvedCached, .approvedAuto: true
-        case .deniedByUser, .timedOut, .clientDisconnected, .deniedPolicyChanged, .deniedLocked, .deniedSessionBinding, .failed: false
-        }
-    }
 }

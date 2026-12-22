@@ -43,6 +43,12 @@ public struct ManagedAgeIdentity: Codable, Sendable, Identifiable, Equatable {
     /// The non-secret `AGE-PLUGIN-KEYSENTRY-1…` string that `age -d -i` uses to route decryption to KeySentry.
     public var pluginHandle: String { AgeKeyEncoding.encodePluginHandle(id: id) }
 
+    /// `SHA256:…` of the public key, a short stand-in for the ~1960-character recipient in prompts and audit logs.
+    public var fingerprintSHA256: String {
+        // An unparseable cached recipient cannot come from `init`; hash its text rather than hide the record.
+        SSHFingerprint.sha256(of: (try? AgeKeyEncoding.decodePQRecipient(recipient)) ?? Data(recipient.utf8))
+    }
+
     /// Re-derives the recipient from the seed for records coming from untrusted input (backups), so a crafted
     /// record cannot display one recipient while decrypting for another.
     public func revalidated() throws -> ManagedAgeIdentity {

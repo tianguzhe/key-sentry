@@ -1,14 +1,13 @@
 # 设计草案：age 后量子身份代理（age-plugin-keysentry）
 
-> **状态**：P0、P1、P2 已完成。
+> **状态**：KeySentry 侧（P0–P4）已实现；P5（AgeGUI 适配，在 age-gui 仓库）尚未开始。
 > - 解封：`Packages/KeySentryKit/Sources/KeySentryCore/AgePQ.swift`；ML-KEM 来自 `Sources/CMLKEM/`（mlkem-native v2.1.0）。
-> - 编码与头部解析：`Sources/KeySentryAgeWire/`。
+> - 编码、插件协议与 IPC 消息：`Sources/KeySentryAgeWire/`；插件入口：`Sources/AgePluginKeySentry/`。
 > - 数据模型：`AgeIdentityModels.swift`；保险库字段与备份合并见 `VaultPayloadModels.swift`、`CryptoVault.swift`。
-> - 测试：`Tests/KeySentryKitTests/Age*Tests.swift`，含 CCTV 向量。
->
 > - 口令保护文件与私钥文件的导入导出：`AgeFile.swift`、`AgeIdentityFile.swift`、`Scrypt.swift`。
->
-> P3 及以后尚未实现。
+> - 服务与审批：`Sources/KeySentryAgent/AgeAgent*.swift`、`LocalSocketServer.swift`。
+> - 界面：`App/AgeIdentitiesViews.swift`、`App/AppState+Age.swift`。
+> - 测试：`Tests/KeySentryKitTests/Age*Tests.swift`，含 CCTV 向量与 `age` CLI 端到端测试。
 >
 > **目标**：把 age 后量子（ML-KEM-768 + X25519 混合）私钥加密存放在 KeySentry 保险库中，由 KeySentry 完成审批与解封，让 `age` CLI 与 AgeGUI 在解密时不再读取明文私钥文件。模型与现有 SSH Agent 一致：**调用方只提交请求，保险库进程完成审批与密码学操作，只返回结果**。
 >
@@ -208,7 +207,7 @@ public struct ManagedAgeIdentity: Codable, Sendable, Identifiable, Equatable {
 - 实现 `--age-plugin=identity-v1`，其他状态机直接拒绝启动。
 - 流程：
   1. 读取阶段 1 的全部 `add-identity` 与 `recipient-stanza`；
-  2. 只保留 `AGE-PLUGIN-KEYSENTRY-1` 身份和 `mlkem768x25519` stanza，其余按规范忽略；
+  2. 只保留 `mlkem768x25519` stanza，其余按规范忽略；没有这类 stanza 时直接结束，不联系 KeySentry；
   3. 一次性发给 KeySentry；
   4. 在阶段 2 输出 `file-key` 或 `error`，最后发送 `done`。
 - 同一次 age 调用（可能解多个文件）只建立一次连接，因此只审批一次。
@@ -226,7 +225,7 @@ public struct ManagedAgeIdentity: Codable, Sendable, Identifiable, Equatable {
   "version": 1,
   "identities": ["AGE-PLUGIN-KEYSENTRY-1…"],
   "files": [
-    { "index": 0, "stanzas": [ { "args": ["mlkem768x25519", "<base64 enc>"], "body": "<base64>" } ] }
+    { "index": 0, "stanzas": [ { "index": 0, "args": ["mlkem768x25519", "<base64 enc>"], "body": "<base64>" } ] }
   ]
 }
 ```
@@ -236,17 +235,18 @@ public struct ManagedAgeIdentity: Codable, Sendable, Identifiable, Equatable {
 ```json
 {
   "fileKeys": [ { "index": 0, "key": "<base64 16 字节>" } ],
-  "errors":   [ { "kind": "identity", "index": 0, "message": "KeySentry 中不存在该身份" } ]
+  "errors":   [ { "identity": { "index": 0, "message": "KeySentry 保险库中没有此句柄对应的 age 密钥" } } ]
 }
 ```
 
-- `errors.kind` 取值为 `identity` / `stanza` / `internal`，分别对应插件协议的三种 `error`。
-- 被拒绝或超时时返回 `internal`，消息分别为"已拒绝解密请求"和"审批超时"。
+- `errors` 每项的键为 `identity` / `stanza` / `internal`，分别对应插件协议的三种 `error`；`stanza` 带 `file` 与 `index`。
+- stanza 的 `index` 是它在 age 发来的该文件全部 stanza 中的序号。插件过滤掉其他类型后仍保留原序号，否则 `error stanza` 会指错位置。
+- 被拒绝、超时或锁定时返回 `internal`，消息说明原因。
 
 ### 6.3 服务端处理顺序
 
 1. `getpeereid` 校验同一 UID，与 `SSHAgentServer` 一致。用 `LOCAL_PEERPID` 取调用进程链。
-2. 解析句柄。不存在的身份逐条报 `identity` 错误。
+2. 解析句柄。无效或不存在的身份逐条报 `identity` 错误，并且不再用其余身份解封（插件规范要求）。是否存在要等解锁后才能判断。
 3. 保险库锁定时，走现有"按需解锁"流程弹出解锁框，解锁后继续。
 4. 在进程内对每个文件、每个 stanza、每个身份做试解封。
 5. **全部未命中**：直接返回空结果，不弹审批框，避免对无关文件打扰用户。
@@ -328,3 +328,8 @@ public struct ManagedAgeIdentity: Codable, Sendable, Identifiable, Equatable {
 - 2026-12-21：`VaultPayload` 版本号按内容决定（见 §4 降级保护）。
 - 2026-12-21：按选定密钥部分导出备份时，age 身份同样只导出被选中的 ID，避免顺带导出未选的私钥。
 - 2026-12-21：mlkem-native 不使用单编译单元 `mlkem_native.c`，改为逐个编译 `src/*.c`；配置全部通过 `Package.swift` 的宏传入，上游文件零修改；通过无宏的薄封装 `cmlkem.h` 供 Swift 调用。
+- 2026-12-21：KeySentry 未运行时插件不自动拉起，只报错提示。「安装命令行插件」暂不提供，界面与 README 给出 `PATH` 设置命令。
+- 2026-12-21：临时放行除身份与插件的代码签名外，还要求进程链和来源应用一致。对端永远是同一个插件，只看插件签名等于对所有程序放行；后两项未经验证，但只会收窄范围。
+- 2026-12-21：插件为 ad-hoc 签名时没有可验证的身份，因此免确认策略不生效，每次都弹窗。用 Developer ID 签名后才会生效。
+- 2026-12-21：同一请求命中多个身份时，按身份分别审批。
+- 2026-12-21：导入后删除原文件的前提是文件内容全部导入成功；含 X25519 等未导入内容时保留原文件。

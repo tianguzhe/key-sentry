@@ -25,6 +25,9 @@ struct ApprovalPromptModal: View {
             ) { outcome in
                 onResolve(ApprovalDecision(outcome))
             }
+        case let .ageDecrypt(decryptRequest):
+            AgeDecryptApprovalModal(request: decryptRequest, appState: appState, arrowCenterX: arrowCenterX,
+                                    onResolve: onResolve)
         }
     }
 }
@@ -281,7 +284,7 @@ struct SigningApprovalModal: View {
     }
 }
 
-private struct ApprovalValue<Value: View>: View {
+struct ApprovalValue<Value: View>: View {
     var label: String
     @ViewBuilder var value: Value
 
@@ -366,7 +369,7 @@ struct AgentUnlockPrompt: View {
 
     private var headerDetail: String {
         if let endedRequest { return "「\(endedRequest.source)」的请求已结束" }
-        return request.map { "「\($0.source)」正在请求 SSH 密钥" } ?? "输入主密码以使用保险库中的 SSH 密钥"
+        return request.map { "「\($0.source)」正在请求使用保险库中的密钥" } ?? "输入主密码以使用保险库中的密钥"
     }
 
     var body: some View {
@@ -455,7 +458,7 @@ struct AgentUnlockPrompt: View {
     }
 
     private func unlockWithTouchID() {
-        let reason = request.map { "解锁 KeySentry，供「\($0.source)」使用 SSH 密钥" } ?? "解锁 KeySentry 保险库"
+        let reason = request.map { "解锁 KeySentry，供「\($0.source)」使用保险库中的密钥" } ?? "解锁 KeySentry 保险库"
         Task { await appState.unlockVaultWithTouchID(reason: reason) }
     }
 

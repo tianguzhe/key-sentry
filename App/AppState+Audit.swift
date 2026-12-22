@@ -31,6 +31,10 @@ extension AppState {
         await enqueueApproval(.sshSigning(req)).signingOutcome
     }
 
+    func requestUserApproval(_ req: AgeDecryptApprovalRequest) async -> SigningApprovalOutcome {
+        await enqueueApproval(.ageDecrypt(req)).signingOutcome
+    }
+
     /// Answers the request currently on screen and shows the next queued one, if any.
     /// - Parameter requestID: the request the user actually answered; a stale click (e.g. on a panel that was
     ///   already replaced) is ignored instead of answering the next queued request.
@@ -117,7 +121,7 @@ extension AppState {
     func notifyApprovalTimedOut(_ entry: SigningAuditEntry) {
         let center = UNUserNotificationCenter.current()
         let content = UNMutableNotificationContent()
-        content.title = "已自动拒绝签名请求"
+        content.title = entry.eventKind == .ageDecrypt ? "已自动拒绝解密请求" : "已自动拒绝签名请求"
         let app = entry.sourceApplication ?? entry.callerProcess
         let target = entry.targetHost.map { " → \($0)" } ?? ""
         content.body = "\(app) 请求使用「\(entry.keyName)」\(target)，超时未审批，已自动拒绝。"

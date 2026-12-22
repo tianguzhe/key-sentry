@@ -19,6 +19,11 @@
 - **审批弹窗**：锚定在菜单栏图标下方，显示操作、目标、调用进程与代码签名验证结果；60 秒未处理自动拒绝并发送通知。支持 `session-bind@openssh.com`，经 Agent 转发的请求以红色警示且不走缓存。
 - **签名记录**：保存最近 300 次签名请求，可搜索、按结果筛选、导出 CSV / JSON；菜单栏显示最近 5 次。
 
+### age 文件解密（后量子）
+- **age 后量子密钥**：在「密钥与证书 › age 密钥」中生成或导入 `age1pq1…` 密钥（ML-KEM-768 + X25519）。私钥加密存放在保险库中，可导出为受口令保护的 age 私钥文件。不支持经典 X25519 密钥（`AGE-SECRET-KEY-1…`）。
+- **解密审批**：`age -d` 通过自带的 `age-plugin-keysentry` 向 KeySentry 请求解密，弹窗显示来源应用、age 命令与文件数，批准后只返回该文件的密钥，私钥不离开 KeySentry。保险库锁定时同样会弹出解锁框，每次解密都写入签名记录。
+- **免确认的限制**：临时放行只对代码签名可验证的插件生效。ad-hoc 签名的构建每次解密都会弹窗。
+
 ### 密钥、主机与 Git
 - **密钥管理**：生成 ECDSA P-384 / Ed25519 / RSA-4096；导入 OpenSSH、PKCS#1、SEC1、PKCS#8（含加密格式），支持拖入文件与从剪贴板粘贴；关联 OpenSSH CA 证书并提醒到期。
 - **SSH 主机**：受管主机列表（拖动排序、右键菜单），一键测试登录、远端 `sshd -T` 巡检、部署公钥、核对与管理 known_hosts 指纹。
@@ -43,16 +48,34 @@
 
 4. 照常使用 `ssh` / `git`，签名请求会出现在审批弹窗和签名记录中。连接异常时可在「SSH Agent 设置 › SSH Agent 自检」中排查。
 
+### 用 age 解密
+
+需要 age 1.3 或更高版本，且 KeySentry 正在运行。
+
+1. 在「密钥与证书 › age 密钥」中生成密钥，把公钥发给加密方：`age -r age1pq1… -o file.age file`（加密不需要 KeySentry）。
+2. 点击「导出句柄文件…」。句柄文件不含私钥，只告诉 age 去找 KeySentry。
+3. 让 age 能找到插件，再用句柄文件解密：
+
+   ```bash
+   export PATH="/Applications/KeySentry.app/Contents/Helpers:$PATH"
+   age -d -i keysentry-工作文档.txt -o file file.age
+   ```
+
+> **升级提示**：存有 age 密钥的保险库和备份会以数据版本 2 写入，不支持 age 的旧版 KeySentry 会拒绝打开。请不要降级；如需降级，先导出并删除所有 age 密钥。
+
+### SSH 配置的写入范围
+
 KeySentry 只写入 `~/.ssh/config.d/keysentry.conf`，不改动你的 `~/.ssh/config`。关闭「生成托管 SSH 配置」会删除该文件；若要完全还原，再从 `~/.ssh/config` 中删掉那行 `Include`。
 
 ## 文件位置
 
 | 路径 | 内容 |
 | --- | --- |
-| `~/.keysentry/vault.ks` | 加密保险库（私钥、主机、审批策略、签名记录） |
+| `~/.keysentry/vault.ks` | 加密保险库（SSH 与 age 私钥、主机、审批策略、签名记录） |
 | `~/.keysentry/vault.ks.touchid` | Touch ID 解锁用的封装密钥（仅开启时存在，离开本机安全隔区无法使用） |
 | `~/.keysentry/vault.ks.audit-journal` | 尚未写入保险库的签名记录（加密） |
 | `~/.keysentry/agent.sock` | SSH Agent socket（权限 `0600`） |
+| `~/.keysentry/age.sock` | age 解密服务 socket（权限 `0600`） |
 | `~/.keysentry/pub/` | 公钥文件，供托管配置引用 |
 | `~/.ssh/config.d/keysentry.conf` | 托管 SSH 配置（`IdentityAgent` + 公钥 + `IdentitiesOnly yes`） |
 
@@ -78,6 +101,8 @@ bash Scripts/build.sh
 # 跳过测试，直接构建并打包
 bash Scripts/build.sh --skip-tests
 ```
+
+构建脚本会一并编译 `age-plugin-keysentry`，并嵌入 `KeySentry.app/Contents/Helpers/`。
 
 产物 `dist/KeySentry-macOS-universal.zip` 内含同时支持 Apple Silicon（arm64）与 Intel（x86_64）的 `KeySentry.app`。
 

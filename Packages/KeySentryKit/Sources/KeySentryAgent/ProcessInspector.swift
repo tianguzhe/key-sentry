@@ -451,3 +451,29 @@ public enum ProcessInspector {
         return remainder
     }
 }
+
+extension ProcessInspector {
+    /// Describes the program behind an `age-plugin-keysentry` connection.
+    ///
+    /// The peer is always KeySentry's own plugin, which lives inside `KeySentry.app`. Tracing from it like any other
+    /// client would attribute every request to KeySentry itself, and the app declines unlock prompts from its own
+    /// tooling. The source app and command line therefore come from the parent (`age`). Only `verifiedIdentity`
+    /// describes the peer; the parent is display information that a local process could influence.
+    static func inspectAgePlugin(socketFD: Int32) -> AgentCallerInfo {
+        let plugin = LocalProcessInspector.inspect(socketFD: socketFD)
+        let parentPID = plugin.pid > 0 ? LocalProcessInspector.parentPID(of: plugin.pid) : 0
+        // An orphaned plugin is re-parented to launchd, which says nothing about who started it.
+        let parent = parentPID > 1 ? LocalProcessInspector.inspect(pid: parentPID) : nil
+        var caller = AgentCallerInfo(
+            pid: plugin.pid,
+            processName: plugin.processName,
+            executablePath: plugin.executablePath,
+            parentChain: [plugin.processName] + (parent?.parentChain ?? []),
+            commandLine: parent?.commandLine ?? "",
+            intentSummary: AuditEventKind.ageDecrypt.label
+        )
+        caller.sourceApplication = parent?.sourceApplication
+        caller.verifiedIdentity = plugin.verifiedIdentity
+        return caller
+    }
+}

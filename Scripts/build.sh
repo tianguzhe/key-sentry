@@ -42,14 +42,17 @@ xcodebuild \
 
 APP_PATH="$ROOT/.build/DerivedData/Build/Products/Release/KeySentry.app"
 EXECUTABLE="$APP_PATH/Contents/MacOS/KeySentry"
+PLUGIN="$APP_PATH/Contents/Helpers/age-plugin-keysentry"
 ZIP_PATH="$ROOT/dist/KeySentry-macOS-universal.zip"
 
 echo "[4/4] Verifying and packaging KeySentry.app..."
-ARCHITECTURES="$(xcrun lipo -archs "$EXECUTABLE")"
-case "$ARCHITECTURES" in
-  "arm64 x86_64"|"x86_64 arm64") echo "Verified architectures: $ARCHITECTURES" ;;
-  *) echo "Expected arm64 and x86_64, found: $ARCHITECTURES" >&2; exit 1 ;;
-esac
+for BINARY in "$EXECUTABLE" "$PLUGIN"; do
+  ARCHITECTURES="$(xcrun lipo -archs "$BINARY")"
+  case "$ARCHITECTURES" in
+    "arm64 x86_64"|"x86_64 arm64") echo "Verified architectures of $(basename "$BINARY"): $ARCHITECTURES" ;;
+    *) echo "Expected arm64 and x86_64 in $BINARY, found: $ARCHITECTURES" >&2; exit 1 ;;
+  esac
+done
 codesign --verify --deep --strict "$APP_PATH"
 
 mkdir -p "$(dirname "$ZIP_PATH")"

@@ -34,16 +34,19 @@ public enum ApprovalDecision: Sendable, Equatable {
 /// no-Return-to-approve panel chrome.
 public enum ApprovalRequest: Sendable, Identifiable {
     case sshSigning(SigningApprovalRequest)
+    case ageDecrypt(AgeDecryptApprovalRequest)
 
     public var id: UUID {
         switch self {
         case let .sshSigning(request): request.id
+        case let .ageDecrypt(request): request.id
         }
     }
 
     public var expiresAt: Date? {
         switch self {
         case let .sshSigning(request): request.expiresAt
+        case let .ageDecrypt(request): request.expiresAt
         }
     }
 
@@ -51,6 +54,7 @@ public enum ApprovalRequest: Sendable, Identifiable {
     public var menuBarSummary: String {
         switch self {
         case let .sshSigning(request): request.keyName
+        case let .ageDecrypt(request): "age 解密 · \(request.identityName)"
         }
     }
 
@@ -58,6 +62,7 @@ public enum ApprovalRequest: Sendable, Identifiable {
     public var callerPID: Int32? {
         switch self {
         case let .sshSigning(request): request.caller.pid > 0 ? request.caller.pid : nil
+        case let .ageDecrypt(request): request.caller.pid > 0 ? request.caller.pid : nil
         }
     }
 

@@ -665,15 +665,15 @@ struct BackupAndExportView: View {
 
     /// Private keys exist only in the vault, so say plainly what an export would add.
     @ViewBuilder private var backupStatus: some View {
-        let missing = appState.payload.keysMissingFromBackup
+        let missing = appState.payload.namesMissingFromBackup
         if let last = appState.payload.lastBackupAt {
             Label(missing.isEmpty
                 ? "上次导出：\(WorkspaceFormat.relative(last))，全部密钥都已包含在备份中。"
-                : "上次导出：\(WorkspaceFormat.relative(last))。之后新增的 \(missing.count) 把密钥尚未备份：\(missing.map(\.name).joined(separator: "、"))",
+                : "上次导出：\(WorkspaceFormat.relative(last))。之后新增的 \(missing.count) 把密钥尚未备份：\(missing.joined(separator: "、"))",
                 systemImage: missing.isEmpty ? "checkmark.circle" : "exclamationmark.circle")
                 .font(.ksDetail)
                 .foregroundStyle(missing.isEmpty ? Color.ksSuccess : Color.ksWarning)
-        } else if !appState.payload.keys.isEmpty {
+        } else if !missing.isEmpty {
             Label("这个保险库还没有导出过备份。", systemImage: "exclamationmark.circle")
                 .font(.ksDetail)
                 .foregroundStyle(Color.ksWarning)

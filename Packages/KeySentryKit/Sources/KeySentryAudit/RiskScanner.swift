@@ -436,7 +436,7 @@ public enum RiskScanner {
 
             // A gentle reminder (info, like key age): private keys exist only in the vault, so an unexported key
             // is lost with this Mac or the master password.
-            let missing = vaultPayload.keysMissingFromBackup
+            let missing = vaultPayload.namesMissingFromBackup
             if !missing.isEmpty {
                 let never = vaultPayload.lastBackupAt == nil
                 findings.append(RiskFinding(
@@ -445,7 +445,7 @@ public enum RiskScanner {
                     title: never ? "保险库从未导出备份" : "\(missing.count) 把密钥不在任何备份中",
                     detail: never
                         ? "私钥只保存在本机保险库中。更换电脑、硬盘损坏或忘记主密码时，没有备份的密钥将无法恢复。"
-                        : "上次导出备份后新增了：\(missing.map(\.name).joined(separator: "、"))。",
+                        : "上次导出备份后新增了：\(missing.joined(separator: "、"))。",
                     recommendation: "在「备份与导出」中导出一份加密备份，并保存在这台 Mac 以外的地方。",
                     action: .exportBackup
                 ))

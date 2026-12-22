@@ -54,6 +54,12 @@ public struct KeyFileSnapshot: Sendable, Equatable {
         } else if let current = metadata.fingerprintSHA256, current != fingerprint {
             throw Self.changed
         }
+        try removeUnchanged(at: url)
+    }
+
+    /// Securely deletes the file only if it is still the entry and the exact bytes this snapshot was taken from.
+    public func removeUnchanged(at url: URL) throws {
+        guard try Self.read(at: url, limit: size).snapshot == self else { throw Self.changed }
         // Claim the existing entry with an exclusive rename on the same volume. No plaintext copy is written.
         // A concurrent replacement at the original name can no longer be overwritten or unlinked by this operation.
         let claimed = url.deletingLastPathComponent().appendingPathComponent(".keysentry-remove-\(UUID().uuidString)")

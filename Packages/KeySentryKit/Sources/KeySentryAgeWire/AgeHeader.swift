@@ -22,6 +22,26 @@ public struct AgeStanza: Equatable, Sendable {
         }
         return text + body + "\n"
     }
+
+    /// Parses one stanza whose `-> …` line has already been read, pulling body lines from `nextLine`.
+    static func parse(startLine: ArraySlice<UInt8>, nextLine: () throws -> ArraySlice<UInt8>) throws -> AgeStanza {
+        guard startLine.starts(with: Array("-> ".utf8)) else { throw AgeHeaderError.malformed("无效的 stanza 起始行") }
+        let arguments = startLine.dropFirst(3).split(separator: 0x20, omittingEmptySubsequences: false)
+        guard !arguments.isEmpty, arguments.allSatisfy({ !$0.isEmpty && $0.allSatisfy { (0x21 ... 0x7E).contains($0) } })
+        else { throw AgeHeaderError.malformed("stanza 参数格式错误") }
+
+        var bodyText = ""
+        while true {
+            let bodyLine = try nextLine()
+            guard bodyLine.count <= 64 else { throw AgeHeaderError.malformed("stanza 正文行超过 64 列") }
+            bodyText += String(decoding: bodyLine, as: UTF8.self)
+            if bodyLine.count < 64 { break }
+        }
+        guard let body = AgeBase64.decodeCanonical(bodyText) else {
+            throw AgeHeaderError.malformed("stanza 正文不是规范 Base64")
+        }
+        return AgeStanza(arguments: arguments.map { String(decoding: $0, as: UTF8.self) }, body: body)
+    }
 }
 
 public enum AgeHeaderError: Error, Equatable, Sendable {
@@ -68,22 +88,7 @@ public struct AgeHeader: Equatable, Sendable {
                 return AgeHeader(stanzas: stanzas, macInput: Data(bytes[..<(lineStart + 3)]), mac: mac,
                                  payloadOffset: position)
             }
-            guard line.starts(with: Array("-> ".utf8)) else { throw AgeHeaderError.malformed("无效的 stanza 起始行") }
-            let arguments = line.dropFirst(3).split(separator: 0x20, omittingEmptySubsequences: false)
-            guard !arguments.isEmpty, arguments.allSatisfy({ !$0.isEmpty && $0.allSatisfy { (0x21 ... 0x7E).contains($0) } })
-            else { throw AgeHeaderError.malformed("stanza 参数格式错误") }
-
-            var bodyText = ""
-            while true {
-                let bodyLine = try nextLine()
-                guard bodyLine.count <= 64 else { throw AgeHeaderError.malformed("stanza 正文行超过 64 列") }
-                bodyText += String(decoding: bodyLine, as: UTF8.self)
-                if bodyLine.count < 64 { break }
-            }
-            guard let body = AgeBase64.decodeCanonical(bodyText) else {
-                throw AgeHeaderError.malformed("stanza 正文不是规范 Base64")
-            }
-            stanzas.append(AgeStanza(arguments: arguments.map { String(decoding: $0, as: UTF8.self) }, body: body))
+            try stanzas.append(AgeStanza.parse(startLine: line, nextLine: nextLine))
         }
     }
 }

@@ -120,7 +120,11 @@ struct MainWorkspaceView: View {
 
             Group {
                 switch appState.selectedSection {
-                case .keys: KeysWorkspaceView(appState: appState)
+                case .keys:
+                    switch appState.selectedKeysTab {
+                    case .ssh: KeysWorkspaceView(appState: appState)
+                    case .age: AgeIdentitiesWorkspaceView(appState: appState)
+                    }
                 case .hosts: HostsWorkspaceView(appState: appState)
                 case .migration: MigrationWizardView(appState: appState)
                 case .audit: RiskAuditView(appState: appState)

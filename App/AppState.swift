@@ -127,6 +127,20 @@ struct LocalMigrationResult {
     }
 }
 
+public enum KeysSubTab: String, CaseIterable, Identifiable {
+    case ssh
+    case age
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .ssh: "SSH 密钥"
+        case .age: "age 密钥"
+        }
+    }
+}
+
 public enum HostsSubTab: String, CaseIterable, Identifiable {
     case hosts
     case gitRoutes
@@ -148,6 +162,8 @@ public final class AppState {
     nonisolated static let maxCompanionCertificateBytes = 256_000
     public let store = VaultStore()
     public let agentServer = SSHAgentServer()
+    /// Answers `age-plugin-keysentry`; started, stopped, locked and unlocked together with the SSH agent.
+    let ageServer = AgeAgentServer()
 
     public var isInitialized: Bool = false
     public var isUnlocked: Bool = false {
@@ -156,6 +172,8 @@ public final class AppState {
     }
 
     public var isAgentRunning: Bool = false
+    /// Why the age service is not listening; nil while it runs. Kept apart from the SSH agent, which works without it.
+    var ageServerError: String?
     var managedSSHConfigStatus = (available: false, included: false)
     public var isTakeoverEnabled: Bool { managedSSHConfigStatus.included }
     var hasManagedSSHConfig: Bool { managedSSHConfigStatus.available }
@@ -196,9 +214,15 @@ public final class AppState {
     var hostChecks: [UUID: [HostCheckKind: HostCheck]] = [:]
 
     public var selectedSection: SidebarSection = .keys
-    public var selectedKeyID: UUID?
+    public var selectedKeyID: UUID? {
+        // Links to an SSH key (log, certificate reminders, risk scan) must not land on the age tab.
+        didSet { if selectedKeyID != nil { selectedKeysTab = .ssh } }
+    }
+
     public var selectedHostID: UUID?
     public var selectedHostsTab: HostsSubTab = .hosts
+    public var selectedKeysTab: KeysSubTab = .ssh
+    public var selectedAgeIdentityID: UUID?
     /// One-shot request from the menu bar to reveal a signing record; the log view clears it once scrolled.
     public var focusedSigningLogEntryID: UUID?
 
@@ -240,10 +264,11 @@ public final class AppState {
         isInitialized && isTouchIDUnlockEnabled && masterPasswordVerifiedThisLaunch && BiometricAvailability.current == .available
     }
 
-    /// Keys that exist only in this vault, when the user has not snoozed the reminder for exactly these keys.
-    var unbackedKeysToRemind: [ManagedSSHKey] {
-        let missing = payload.keysMissingFromBackup
-        return Set(missing.map(\.id)).isSubset(of: snoozedBackupReminderKeyIDs) ? [] : missing
+    /// SSH keys and age identities that exist only in this vault, when the user has not snoozed the reminder for
+    /// exactly these.
+    var unbackedKeyIDsToRemind: Set<UUID> {
+        let missing = Set(payload.keysMissingFromBackup.map(\.id) + payload.ageIdentitiesMissingFromBackup.map(\.id))
+        return missing.isSubset(of: snoozedBackupReminderKeyIDs) ? [] : missing
     }
 
     var workspaceError: String?
@@ -399,6 +424,19 @@ public final class AppState {
                 await self?.presentUnlockRequest(request)
             }
         )
+        await ageServer.coordinator.setHandlers(
+            approval: { [weak self] req in
+                guard let self else { return .deny }
+                return await requestUserApproval(req)
+            },
+            audit: { [weak self] entry in
+                await self?.recordAudit(entry)
+            },
+            // Shares the SSH agent's prompt, its timeout and its quiet period after "暂不解锁".
+            awaitUnlock: { [coordinator = agentServer.coordinator] caller in
+                await coordinator.awaitUnlock(for: caller, bindings: [])
+            }
+        )
         do {
             try agentServer.start()
             isAgentRunning = agentServer.isRunning
@@ -406,7 +444,18 @@ public final class AppState {
             let message = "本地 SSH Agent 启动失败：\(error.localizedDescription)"
             if isUnlocked { errorBanner = message } else { gateError = message }
         }
+        startAgeServer()
         await refreshScan()
+    }
+
+    /// A failure is shown on the age page only: people who never use age should not see an error for it.
+    func startAgeServer() {
+        do {
+            try ageServer.start()
+            ageServerError = nil
+        } catch {
+            ageServerError = error.localizedDescription
+        }
     }
 
     /// Stops and re-binds the agent socket. Recovers both a failed start (e.g. the path was briefly in use) and a
@@ -418,6 +467,8 @@ public final class AppState {
         guard !isShuttingDown else { return false }
         denyAllPendingApprovals()
         await agentServer.stopAndDrain()
+        await ageServer.stopAndDrain()
+        startAgeServer()
         do {
             try agentServer.start()
             isAgentRunning = agentServer.isRunning
@@ -693,6 +744,7 @@ public final class AppState {
         denyAllPendingApprovals()
         // Screen lock, display sleep and system sleep may arrive in succession after an idle lock.
         if isUnlocked {
+            await ageServer.coordinator.updateIdentities([], unlocked: false)
             await agentServer.coordinator.updateKeys(agentKeys, unlocked: false, gitRoutes: payload.gitRoutes)
         }
         let backgroundGitEnabled = await agentServer.coordinator.hasLockedGitKeys
@@ -717,6 +769,7 @@ public final class AppState {
         isUnlocked = false
         selectedKeyID = nil
         selectedHostID = nil
+        selectedAgeIdentityID = nil
         focusedSigningLogEntryID = nil
         isLocking = false
         await refreshScan()
@@ -727,12 +780,14 @@ public final class AppState {
         idleLock.cancel()
         denyAllPendingApprovals()
         await agentServer.stopAndDrain()
+        await ageServer.stopAndDrain()
         isAgentRunning = false
         if await flushPendingAuditNow(persistVaultMetadata: true) { return true }
 
         // Keep the batch and restore normal operation if persistence fails. The user can retry quitting.
         isShuttingDown = false
         noteVaultActivity(force: true)
+        startAgeServer()
         do {
             try agentServer.start()
             isAgentRunning = true
@@ -753,6 +808,11 @@ public final class AppState {
     func syncAgentIdentities() async {
         // Late workspace tasks must not overwrite the locked agent with the cleared vault payload.
         guard acceptsWorkspaceResult else { return }
+        // age first: unlocking the SSH coordinator releases every client waiting for the unlock, age ones included,
+        // and they look up their identity right away.
+        await ageServer.coordinator.updateIdentities(payload.ageIdentities, unlocked: true)
+        // The vault may have been locked during that await; unlocking the SSH agent now would undo it.
+        guard acceptsWorkspaceResult else { return }
         await agentServer.coordinator.updateKeys(agentKeys, unlocked: true, gitRoutes: payload.gitRoutes,
                                                  hosts: payload.hosts, verifiedSSHIdentities: payload.verifiedSSHIdentities)
     }
@@ -760,7 +820,9 @@ public final class AppState {
     func presentBackupResult(_ report: BackupImportReport, action: String) {
         lastBackupReport = report
         let summary = "\(action)结果 · \(report.summary)"
-        if report.failedKeys.isEmpty, report.failedHosts.isEmpty, report.notes.isEmpty {
+        if report.failedKeys.isEmpty, report.failedHosts.isEmpty, report.failedAgeIdentities.isEmpty,
+           report.notes.isEmpty
+        {
             statusBanner = summary
         } else {
             errorBanner = summary + "。请在备份页核对明细。"

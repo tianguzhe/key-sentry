@@ -21,6 +21,7 @@ public enum AuditEventKind: String, Codable, Sendable, Equatable, CaseIterable {
     case secretBroker
     case sshCertificate
     case remotePasskey
+    case ageDecrypt
 
     public var label: String {
         switch self {
@@ -28,6 +29,7 @@ public enum AuditEventKind: String, Codable, Sendable, Equatable, CaseIterable {
         case .secretBroker: "凭据代发"
         case .sshCertificate: "SSH 证书"
         case .remotePasskey: "远程 Passkey"
+        case .ageDecrypt: "age 解密"
         }
     }
 
@@ -37,6 +39,7 @@ public enum AuditEventKind: String, Codable, Sendable, Equatable, CaseIterable {
         case .secretBroker: "network.badge.shield.half.filled"
         case .sshCertificate: "checkmark.seal"
         case .remotePasskey: "person.badge.key"
+        case .ageDecrypt: "lock.open"
         }
     }
 }
@@ -69,6 +72,13 @@ public enum SigningDecision: String, Codable, Sendable {
     /// Refused by session-bind checks (forwarding-bound session or session-ID mismatch); never prompted.
     case deniedSessionBinding
     case failed
+
+    public var wasAllowed: Bool {
+        switch self {
+        case .approvedOnce, .approvedCached, .approvedAuto: true
+        case .deniedByUser, .timedOut, .clientDisconnected, .deniedPolicyChanged, .deniedLocked, .deniedSessionBinding, .failed: false
+        }
+    }
 
     public var label: String {
         switch self {
@@ -114,6 +124,7 @@ public enum SigningAuditActionKind: String, Codable, Sendable, Equatable {
     case fileSignature
     case otherSignature
     case forwarded
+    case ageDecrypt
     case unknown
 
     public var shortTitle: String {
@@ -129,6 +140,7 @@ public enum SigningAuditActionKind: String, Codable, Sendable, Equatable {
         case .fileSignature: SigningPurpose.fileSignature.label
         case .otherSignature: SigningPurpose.other.label
         case .forwarded: "Agent 转发"
+        case .ageDecrypt: AuditEventKind.ageDecrypt.label
         case .unknown: "SSH 签名"
         }
     }
@@ -146,6 +158,7 @@ public enum SigningAuditActionKind: String, Codable, Sendable, Equatable {
         case .fileSignature: "doc.badge.checkmark"
         case .otherSignature: "key"
         case .forwarded: "exclamationmark.shield"
+        case .ageDecrypt: AuditEventKind.ageDecrypt.icon
         case .unknown: "key"
         }
     }

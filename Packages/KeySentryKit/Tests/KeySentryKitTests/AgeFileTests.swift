@@ -12,7 +12,7 @@ final class AgeFileTests: XCTestCase {
     func testCCTVVectors() throws {
         let dir = try XCTUnwrap(Bundle.module.url(forResource: "age-cctv", withExtension: nil, subdirectory: "Fixtures"))
         let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
-            .filter { $0 != "README.md" && !$0.hasPrefix("hybrid") && !$0.hasPrefix("armor_") }.sorted()
+            .filter { $0 != "README.md" && !$0.hasPrefix(".") && !$0.hasPrefix("hybrid") && !$0.hasPrefix("armor_") }.sorted()
         XCTAssertEqual(names.count, 78)
 
         var tally: [String: Int] = [:]

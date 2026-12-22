@@ -42,6 +42,28 @@ public enum SigningApprovalOutcome: Sendable {
     case approveForMinutes(Int)
     case deny
     case timedOut
+
+    /// Runs `prompt`, cancelling it and answering `.timedOut` once `timeout` has passed.
+    static func awaiting(timeout: Duration, prompt: @escaping @Sendable () async -> Self) async -> Self {
+        await withTaskGroup(of: Self.self) { group in
+            group.addTask { await prompt() }
+            group.addTask {
+                do {
+                    try await ContinuousClock().sleep(for: timeout)
+                    return .timedOut
+                } catch {
+                    return .deny
+                }
+            }
+            let first = await group.next() ?? .deny
+            group.cancelAll()
+            return first
+        }
+    }
+}
+
+extension Duration {
+    var timeInterval: TimeInterval { Double(components.seconds) + Double(components.attoseconds) / 1e18 }
 }
 
 /// A remembered "放行 N 分钟" approval, as shown to the user. `expiresAt` is converted from the agent's monotonic
@@ -664,24 +686,9 @@ public actor SSHAgentCoordinator {
             keyFingerprint: key.fingerprintSHA256,
             caller: caller,
             policy: cacheKey == nil ? .alwaysAsk : key.approvalPolicy,
-            expiresAt: Date().addingTimeInterval(Double(approvalTimeout.components.seconds)
-                + Double(approvalTimeout.components.attoseconds) / 1e18)
+            expiresAt: Date().addingTimeInterval(approvalTimeout.timeInterval)
         )
-        let timeout = approvalTimeout
-        let outcome = await withTaskGroup(of: SigningApprovalOutcome.self) { group in
-            group.addTask { await approvalHandler(request) }
-            group.addTask {
-                do {
-                    try await ContinuousClock().sleep(for: timeout)
-                    return .timedOut
-                } catch {
-                    return .deny
-                }
-            }
-            let first = await group.next() ?? .deny
-            group.cancelAll()
-            return first
-        }
+        let outcome = await SigningApprovalOutcome.awaiting(timeout: approvalTimeout) { await approvalHandler(request) }
         guard !Task.isCancelled, approvalRevisions[key.id] == revision else {
             return ApprovalResolution(decision: .deniedPolicyChanged, ownsPrompt: ownsPrompt)
         }

@@ -50,6 +50,11 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         ageIdentities.filter { !backedUpKeyIDs.contains($0.id) }
     }
 
+    /// Names of every SSH key and age identity that no exported backup contains.
+    public var namesMissingFromBackup: [String] {
+        keysMissingFromBackup.map(\.name) + ageIdentitiesMissingFromBackup.map(\.name)
+    }
+
     /// The version written to disk: 2 only when the payload holds data older builds cannot represent.
     var requiredVersion: Int { ageIdentities.isEmpty ? 1 : 2 }
 

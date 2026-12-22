@@ -41,13 +41,15 @@ let package = Package(
             ]
         ),
         .target(name: "KeySentryAgeWire"),
+        // Built here only for the end-to-end tests; the app embeds the XcodeGen tool target of the same sources.
+        .executableTarget(name: "AgePluginKeySentry", dependencies: ["KeySentryAgeWire"]),
         .target(
             name: "KeySentryCore",
             dependencies: ["CArgon2", "CBcryptPBKDF", "CMLKEM", "KeySentryAgeWire"]
         ),
         .target(
             name: "KeySentryAgent",
-            dependencies: ["KeySentryCore"]
+            dependencies: ["KeySentryCore", "KeySentryAgeWire"]
         ),
         .target(
             name: "KeySentryAudit",
@@ -55,7 +57,8 @@ let package = Package(
         ),
         .testTarget(
             name: "KeySentryKitTests",
-            dependencies: ["KeySentryCore", "KeySentryAgent", "KeySentryAudit", "KeySentryAgeWire", "CArgon2"],
+            dependencies: ["KeySentryCore", "KeySentryAgent", "KeySentryAudit", "KeySentryAgeWire", "CArgon2",
+                           "AgePluginKeySentry"],
             resources: [.copy("Fixtures")]
         ),
     ],

@@ -10,7 +10,9 @@
 		0038DB017E42499C9D57D46C /* AppState+Keys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D2345C59A6D85AFD9A02E2D /* AppState+Keys.swift */; };
 		0DC9174E6E340356F94954D8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */; };
 		16FC5BD73301D67935883E09 /* AppState+Risk.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B5360500CD1388ADE4DC315 /* AppState+Risk.swift */; };
+		288C72BF7BC3CA57AF49CDB0 /* KeySentryAgeWire in Frameworks */ = {isa = PBXBuildFile; productRef = 91555EB896CB39F4432FE430 /* KeySentryAgeWire */; };
 		2A0CA73CA22497725A7EB110 /* AppState+Hosts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 721E92E0CAD82E2BD7E6D1EA /* AppState+Hosts.swift */; };
+		30E0E35447710607265354E4 /* age-plugin-keysentry in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 53117FB1F4E5F181F84A498B /* age-plugin-keysentry */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */; };
 		3BE194CD3E08C0565D0B5D2B /* AppState+Migration.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9DA2E3A8FDE898A91D0F990 /* AppState+Migration.swift */; };
 		3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0322732D36F496B457CEDB1 /* AppState.swift */; };
@@ -22,11 +24,13 @@
 		6A04CC9F8F6474A56D5E4717 /* AppState+VaultIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = B237B4BD345736EF9D62883A /* AppState+VaultIO.swift */; };
 		708C6EEB71F8A19D7F23CC7D /* KeySentryCore in Frameworks */ = {isa = PBXBuildFile; productRef = 549F90CB2676E5AE1E39858C /* KeySentryCore */; };
 		7DF1FB7E82644FF0EA77BB08 /* SigningApprovalViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F47CC407C00B93940FBF38 /* SigningApprovalViews.swift */; };
+		8A7E21326B4A3B343B2DB25D /* AppState+Age.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BF49C986D80E60585127BF3 /* AppState+Age.swift */; };
 		8B64F82A940E7A53D785FE3F /* KeySentryAudit in Frameworks */ = {isa = PBXBuildFile; productRef = 475A5630FE4E6541F9952832 /* KeySentryAudit */; };
 		8BE824C6CE5A84DB19B77313 /* KeyServicesAndRotationViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4666A656C12B0F7BDC8FD8AF /* KeyServicesAndRotationViews.swift */; };
 		90A4CA959F2FE4A20D883B6D /* AppState+Rotation.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED6461228B887ED7E6FFB40A /* AppState+Rotation.swift */; };
 		90C6818F2AED4640FB0BB927 /* ConnectivityTestViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F1C6EB41E75ED19EC1B0509 /* ConnectivityTestViews.swift */; };
 		97D1F6169D269559EDE596B7 /* KeySentryAgent in Frameworks */ = {isa = PBXBuildFile; productRef = 13233C9C9AF669E6A2BC7BCD /* KeySentryAgent */; };
+		9E22E3CE3D939195675DE017 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = C446181165448037F3655F7F /* main.swift */; };
 		9F639FEBE04A4080CF16783D /* HostFingerprintCheckViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5A27C297C18E89804E6C8C1 /* HostFingerprintCheckViews.swift */; };
 		A4D117E1B86F8BFE587525F2 /* AppState+Audit.swift in Sources */ = {isa = PBXBuildFile; fileRef = C55966EB829BE27B03733768 /* AppState+Audit.swift */; };
 		A592B03BE5B52A304A238E64 /* AppState+Remote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F66E23442EAA42CB18F0547 /* AppState+Remote.swift */; };
@@ -36,9 +40,34 @@
 		C52527A585707EC268401B83 /* AppState+Unlock.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3A1DDB7E829D7A6CB2BC51C /* AppState+Unlock.swift */; };
 		CD84873B3AA102095A3E511D /* AgentDiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD5BBD92D8E604A29C9042D6 /* AgentDiagnosticsView.swift */; };
 		CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BA5514AD759D267933C8FC7 /* VaultGateView.swift */; };
+		D0F0F9EF81853577187D3197 /* AgeIdentitiesViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F2E2F246F289BE6B28D94CC /* AgeIdentitiesViews.swift */; };
 		D4E55B41731000B06DE59075 /* WorkspaceDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = 600B049C314D7AF526948A4E /* WorkspaceDesign.swift */; };
 		DDDBEC55A80824C180ADD7B4 /* HostsWorkspaceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D55A0F01CF8B223EBD5A8A82 /* HostsWorkspaceViews.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		4551AAFB25799B862D533523 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3E98814A50CFE9A2854C4640 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2AB539E708FFDB88EE88F3B6;
+			remoteInfo = "age-plugin-keysentry";
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		9545DF5C6399FE4FCE1216D2 /* Embed Dependencies */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Helpers;
+			dstSubfolderSpec = 1;
+			files = (
+				30E0E35447710607265354E4 /* age-plugin-keysentry in Embed Dependencies */,
+			);
+			name = "Embed Dependencies";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		186A8C2838675E41FF2F67BF /* ApprovalRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalRequest.swift; sourceTree = "<group>"; };
@@ -51,7 +80,10 @@
 		3B5360500CD1388ADE4DC315 /* AppState+Risk.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Risk.swift"; sourceTree = "<group>"; };
 		4666A656C12B0F7BDC8FD8AF /* KeyServicesAndRotationViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyServicesAndRotationViews.swift; sourceTree = "<group>"; };
 		4F1C6EB41E75ED19EC1B0509 /* ConnectivityTestViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectivityTestViews.swift; sourceTree = "<group>"; };
+		53117FB1F4E5F181F84A498B /* age-plugin-keysentry */ = {isa = PBXFileReference; includeInIndex = 0; path = "age-plugin-keysentry"; sourceTree = BUILT_PRODUCTS_DIR; };
 		5BA5514AD759D267933C8FC7 /* VaultGateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultGateView.swift; sourceTree = "<group>"; };
+		5BF49C986D80E60585127BF3 /* AppState+Age.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Age.swift"; sourceTree = "<group>"; };
+		5F2E2F246F289BE6B28D94CC /* AgeIdentitiesViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgeIdentitiesViews.swift; sourceTree = "<group>"; };
 		600B049C314D7AF526948A4E /* WorkspaceDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceDesign.swift; sourceTree = "<group>"; };
 		721E92E0CAD82E2BD7E6D1EA /* AppState+Hosts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Hosts.swift"; sourceTree = "<group>"; };
 		7787242C8E367C1C99C23FA9 /* GitRoutesViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitRoutesViews.swift; sourceTree = "<group>"; };
@@ -64,6 +96,7 @@
 		B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeySentryApp.swift; sourceTree = "<group>"; };
 		C0322732D36F496B457CEDB1 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		C3A1DDB7E829D7A6CB2BC51C /* AppState+Unlock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Unlock.swift"; sourceTree = "<group>"; };
+		C446181165448037F3655F7F /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		C55966EB829BE27B03733768 /* AppState+Audit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Audit.swift"; sourceTree = "<group>"; };
 		CD036994D7803422D46D2F13 /* KeySentry.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KeySentry.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		D55A0F01CF8B223EBD5A8A82 /* HostsWorkspaceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostsWorkspaceViews.swift; sourceTree = "<group>"; };
@@ -84,9 +117,25 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		65EE8C8999D18359CEE1A66B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				288C72BF7BC3CA57AF49CDB0 /* KeySentryAgeWire in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		0027B6980BFC2FB21D5B483B /* KeySentryKit */ = {
+			isa = PBXGroup;
+			children = (
+				FFF2C1B68771FA49F4A71262 /* Sources */,
+			);
+			path = KeySentryKit;
+			sourceTree = "<group>";
+		};
 		493F06739CC8A1FC0EBA8BA9 = {
 			isa = PBXGroup;
 			children = (
@@ -100,6 +149,7 @@
 			isa = PBXGroup;
 			children = (
 				28D0287FC0E0FC9C2ADF1057 /* KeySentryKit */,
+				0027B6980BFC2FB21D5B483B /* KeySentryKit */,
 			);
 			path = Packages;
 			sourceTree = "<group>";
@@ -107,9 +157,11 @@
 		5EF88E59D79BF02CBEA6ABB6 /* App */ = {
 			isa = PBXGroup;
 			children = (
+				5F2E2F246F289BE6B28D94CC /* AgeIdentitiesViews.swift */,
 				DD5BBD92D8E604A29C9042D6 /* AgentDiagnosticsView.swift */,
 				186A8C2838675E41FF2F67BF /* ApprovalRequest.swift */,
 				C0322732D36F496B457CEDB1 /* AppState.swift */,
+				5BF49C986D80E60585127BF3 /* AppState+Age.swift */,
 				C55966EB829BE27B03733768 /* AppState+Audit.swift */,
 				721E92E0CAD82E2BD7E6D1EA /* AppState+Hosts.swift */,
 				1D2345C59A6D85AFD9A02E2D /* AppState+Keys.swift */,
@@ -142,14 +194,50 @@
 		8C6EDD4EC5ADB3BA0DC19425 /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				53117FB1F4E5F181F84A498B /* age-plugin-keysentry */,
 				CD036994D7803422D46D2F13 /* KeySentry.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
 		};
+		A9824729A9967B42DAF11F92 /* AgePluginKeySentry */ = {
+			isa = PBXGroup;
+			children = (
+				C446181165448037F3655F7F /* main.swift */,
+			);
+			path = AgePluginKeySentry;
+			sourceTree = "<group>";
+		};
+		FFF2C1B68771FA49F4A71262 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				A9824729A9967B42DAF11F92 /* AgePluginKeySentry */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		2AB539E708FFDB88EE88F3B6 /* age-plugin-keysentry */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2FF7EEA244128AF7D64FDA30 /* Build configuration list for PBXNativeTarget "age-plugin-keysentry" */;
+			buildPhases = (
+				7A7AA7A82E4662D138563D16 /* Sources */,
+				65EE8C8999D18359CEE1A66B /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "age-plugin-keysentry";
+			packageProductDependencies = (
+				91555EB896CB39F4432FE430 /* KeySentryAgeWire */,
+			);
+			productName = "age-plugin-keysentry";
+			productReference = 53117FB1F4E5F181F84A498B /* age-plugin-keysentry */;
+			productType = "com.apple.product-type.tool";
+		};
 		B30B0275226481897D53D681 /* KeySentry */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 2B096FE03A89848DF157C54C /* Build configuration list for PBXNativeTarget "KeySentry" */;
@@ -157,10 +245,12 @@
 				7871BA78765C65D472558E20 /* Sources */,
 				675295634F580A51B24B903C /* Resources */,
 				26100EBA9F8F0CFD40937DFB /* Frameworks */,
+				9545DF5C6399FE4FCE1216D2 /* Embed Dependencies */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				06CAF94D7DD4FEB48CC528FB /* PBXTargetDependency */,
 			);
 			name = KeySentry;
 			packageProductDependencies = (
@@ -181,6 +271,9 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
+					2AB539E708FFDB88EE88F3B6 = {
+						ProvisioningStyle = Manual;
+					};
 					B30B0275226481897D53D681 = {
 						ProvisioningStyle = Manual;
 					};
@@ -204,6 +297,7 @@
 			projectRoot = "";
 			targets = (
 				B30B0275226481897D53D681 /* KeySentry */,
+				2AB539E708FFDB88EE88F3B6 /* age-plugin-keysentry */,
 			);
 		};
 /* End PBXProject section */
@@ -224,7 +318,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				D0F0F9EF81853577187D3197 /* AgeIdentitiesViews.swift in Sources */,
 				CD84873B3AA102095A3E511D /* AgentDiagnosticsView.swift in Sources */,
+				8A7E21326B4A3B343B2DB25D /* AppState+Age.swift in Sources */,
 				A4D117E1B86F8BFE587525F2 /* AppState+Audit.swift in Sources */,
 				2A0CA73CA22497725A7EB110 /* AppState+Hosts.swift in Sources */,
 				0038DB017E42499C9D57D46C /* AppState+Keys.swift in Sources */,
@@ -254,9 +350,40 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		7A7AA7A82E4662D138563D16 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9E22E3CE3D939195675DE017 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
+/* Begin PBXTargetDependency section */
+		06CAF94D7DD4FEB48CC528FB /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 2AB539E708FFDB88EE88F3B6 /* age-plugin-keysentry */;
+			targetProxy = 4551AAFB25799B862D533523 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
 /* Begin XCBuildConfiguration section */
+		00A2389FFE4E26820921EF4E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "app.keysentry.mac.age-plugin";
+				PRODUCT_NAME = "age-plugin-keysentry";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
 		242DE1C0AAB0AACA35769396 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -336,6 +463,21 @@
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		57C6ACA45E1972E48203869D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "app.keysentry.mac.age-plugin";
+				PRODUCT_NAME = "age-plugin-keysentry";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
 			};
 			name = Release;
 		};
@@ -440,6 +582,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		2FF7EEA244128AF7D64FDA30 /* Build configuration list for PBXNativeTarget "age-plugin-keysentry" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00A2389FFE4E26820921EF4E /* Debug */,
+				57C6ACA45E1972E48203869D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		A0C3065F4B4A954128F28749 /* Build configuration list for PBXProject "KeySentry" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
@@ -470,6 +621,10 @@
 		549F90CB2676E5AE1E39858C /* KeySentryCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = KeySentryCore;
+		};
+		91555EB896CB39F4432FE430 /* KeySentryAgeWire */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeySentryAgeWire;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
