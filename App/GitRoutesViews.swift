@@ -81,12 +81,8 @@ struct GitRoutesWorkspacePane: View {
                     Label("待同步", systemImage: "exclamationmark.circle").foregroundStyle(Color.ksWarning)
                 } else if appState.isTakeoverEnabled {
                     Label("SSH 已接管", systemImage: "checkmark.circle").foregroundStyle(Color.ksSuccess)
-                } else if appState.hasManagedSSHConfig {
-                    Button("复制 Include") { appState.copyManagedSSHInclude() }
-                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                 } else {
-                    Button("生成托管配置") { Task { await appState.toggleTakeover(true) } }
-                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                    ConnectSSHButton(appState: appState)
                 }
             }
             .font(.ksDetail)

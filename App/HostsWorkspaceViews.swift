@@ -250,12 +250,25 @@ struct HostDetailInspector: View {
                 Divider()
 
                 WorkspaceSection(title: "连接参数") {
-                    VStack(alignment: .leading, spacing: 6) {
+                    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 6) {
                         let boundKey = appState.payload.keys.first { $0.id == host.keyID }
-                        LabeledContent("绑定密钥") {
-                            Text(boundKey.map { "\($0.name) (\($0.algorithm.displayName))" } ?? "未指定（将由 Agent 自动尝试）")
+                        GridRow {
+                            Text("绑定密钥")
+                            if let boundKey {
+                                Button("\(boundKey.name) (\(boundKey.algorithm.displayName))") {
+                                    appState.selectedKeyID = boundKey.id
+                                    appState.selectedSection = .keys
+                                }
+                                .buttonStyle(WorkspaceTextActionStyle(color: .ksAccent))
+                                .help("查看此密钥")
+                                // Cancels the button's own inset so the name lines up with the values below.
+                                .padding(.horizontal, -6)
+                            } else {
+                                Text("未指定（将由 Agent 自动尝试）")
+                            }
                         }
-                        LabeledContent("SSH 命令") {
+                        GridRow {
+                            Text("SSH 命令")
                             HStack {
                                 Text("ssh \(host.alias)").font(.ksMono)
                                 Button("复制") {
@@ -266,12 +279,14 @@ struct HostDetailInspector: View {
                                 .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                             }
                         }
-                        LabeledContent("保活心跳") {
+                        GridRow {
+                            Text("保活心跳")
                             Text("ServerAliveInterval \(host.serverAliveInterval)s × \(host.serverAliveCountMax)")
                                 .font(.ksDetail)
                         }
                         if !host.extraOptions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            LabeledContent("附加 SSH 选项") {
+                            GridRow {
+                                Text("附加 SSH 选项")
                                 Text(host.extraOptions.trimmingCharacters(in: .whitespacesAndNewlines))
                                     .font(.ksMono)
                                     .foregroundStyle(Color.ksMuted)
@@ -279,6 +294,16 @@ struct HostDetailInspector: View {
                             }
                         }
                     }
+                }
+
+                Divider()
+
+                WorkspaceSection(title: "最近签名") {
+                    let runs = appState.recentSignings(for: host)
+                    if runs.isEmpty {
+                        Text("还没有用于此主机的签名记录。").font(.ksDetail).foregroundStyle(Color.ksMuted)
+                    }
+                    ForEach(runs) { recentSigningRow($0) }
                 }
 
                 if !isGit, let report = appState.remoteAuditReports[host.id] {
@@ -350,6 +375,34 @@ struct HostDetailInspector: View {
         } message: {
             Text(Self.deletionMessage)
         }
+    }
+
+    private func recentSigningRow(_ run: SigningAuditRun) -> some View {
+        let detail = run.latest.parsedDetail
+        return Button {
+            appState.focusedSigningLogEntryID = run.latest.id
+            appState.selectedSection = .logs
+        } label: {
+            HStack(spacing: 10) {
+                SigningSourceIcon(name: detail.sourceDisplayName)
+                Text(detail.actionKind.shortTitle).font(.ksLabel).foregroundStyle(Color.ksInk).fixedSize()
+                Text(verbatim: detail.repository ?? detail.sourceDisplayName)
+                    .foregroundStyle(Color.ksMuted).lineLimit(1).truncationMode(.middle)
+                if run.entries.count > 1 {
+                    Text("\(run.entries.count) 次").foregroundStyle(Color.ksMuted).fixedSize()
+                }
+                Spacer(minLength: 8)
+                Label(run.latest.decision.shortLabel, systemImage: run.latest.decision.statusIcon)
+                    .foregroundStyle(run.latest.decision.statusColor).fixedSize()
+                Text(WorkspaceFormat.relative(run.latest.timestamp)).foregroundStyle(Color.ksMuted).fixedSize()
+            }
+            .font(.ksDetail)
+            .padding(.horizontal, 8)
+            .frame(minHeight: 32)
+        }
+        .buttonStyle(WorkspaceSelectionStyle(selected: false))
+        .padding(.horizontal, -8)
+        .help("在签名记录中查看")
     }
 }
 

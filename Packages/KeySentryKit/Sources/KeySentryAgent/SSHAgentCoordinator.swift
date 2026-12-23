@@ -77,6 +77,19 @@ public struct ActiveSigningGrant: Sendable, Identifiable, Equatable {
     public let expiresAt: Date
 }
 
+/// An app whose unlock prompt the user dismissed: its requests fail as locked, without asking, until `resumesAt`.
+public struct PausedUnlockSource: Sendable, Identifiable, Equatable {
+    public let source: String
+    public let resumesAt: Date
+    public var id: String { source }
+}
+
+/// A key that signs Git transport without asking, also while the vault is locked. Public metadata only.
+public struct BackgroundGitKey: Sendable, Identifiable, Equatable {
+    public let id: UUID
+    public let name: String
+}
+
 public enum SSHAgentError: Error, LocalizedError, Sendable {
     case socketPathTooLong
     case socketCreateFailed(Int32)
@@ -159,8 +172,10 @@ public actor SSHAgentCoordinator {
     /// Show/withdraw notifications are chained so the UI can never receive a withdrawal before its prompt.
     private var unlockNotification: Task<Void, Never>?
 
+    public static let defaultUnlockDeclineQuietPeriod = Duration.seconds(300)
+
     public init(approvalTimeout: Duration = .seconds(60), unlockWaitTimeout: Duration = .seconds(60),
-                unlockDeclineQuietPeriod: Duration = .seconds(300))
+                unlockDeclineQuietPeriod: Duration = SSHAgentCoordinator.defaultUnlockDeclineQuietPeriod)
     {
         self.approvalTimeout = approvalTimeout
         self.unlockWaitTimeout = unlockWaitTimeout
@@ -222,6 +237,41 @@ public actor SSHAgentCoordinator {
         guard let request = pendingUnlock, request.id == requestID else { return }
         quietUnlockSources[request.source] = .now + unlockDeclineQuietPeriod
         resolveAllUnlockWaiters(unlocked: false)
+    }
+
+    /// Apps currently not prompted because the user declined, soonest to resume first.
+    public func pausedUnlockSources() -> [PausedUnlockSource] {
+        let now = ContinuousClock.now
+        let wallNow = Date()
+        return quietUnlockSources.filter { $0.value > now }
+            .map { PausedUnlockSource(source: $0.key, resumesAt: wallNow.addingTimeInterval(now.duration(to: $0.value).timeInterval)) }
+            .sorted { $0.resumesAt < $1.resumesAt }
+    }
+
+    /// Lets the source raise the unlock prompt again on its next request.
+    public func resumeUnlockPrompts(for source: String) {
+        quietUnlockSources.removeValue(forKey: source)
+    }
+
+    /// Keys that sign Git transport unattended, in either vault state.
+    public func backgroundGitKeys() -> [BackgroundGitKey] {
+        keys.filter(\.allowsBackgroundGit).map { BackgroundGitKey(id: $0.id, name: $0.name) }
+    }
+
+    /// Ends unattended Git signing for every key. Works while locked, where it also drops the private keys the agent
+    /// had kept in memory. A new revision makes a request already in progress fail instead of using the old grant.
+    public func revokeBackgroundGit() {
+        let revoked = Set(keys.filter(\.allowsBackgroundGit).map(\.id))
+        guard !revoked.isEmpty else { return }
+        if isUnlocked {
+            keys = keys.map(BackgroundGitSession().applying)
+            for id in revoked { approvalRevisions[id] = UUID() }
+            approvalCache = approvalCache.filter { !revoked.contains($0.key.keyID) }
+        } else {
+            keys = []
+            gitRoutes = []
+            approvalRevisions = [:]
+        }
     }
 
     private func finishUnlockWait(_ waiterID: UUID, unlocked: Bool) {

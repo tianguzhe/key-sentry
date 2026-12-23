@@ -140,9 +140,15 @@ struct SigningApprovalModal: View {
         }
     }
 
+    /// Leads with who is asking. A forwarded request comes from a remote host, so naming a local app would mislead.
+    private var approvalTitle: String {
+        guard !caller.isForwarded, let source = caller.displaySource else { return heading.title }
+        return "\(source) · \(heading.title)"
+    }
+
     var body: some View {
         ApprovalPopoverContainer(
-            title: heading.title,
+            title: approvalTitle,
             icon: heading.icon,
             detail: heading.detail,
             warningMessage: caller.isForwarded ? "只有在预期从远端服务器继续跳转时，才批准此请求。" : nil,
@@ -167,6 +173,7 @@ struct SigningApprovalModal: View {
 
     private var requestSummary: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if !caller.isForwarded { ApprovalSourceValue(caller: caller) }
             summaryField("签名用途", value: caller.signingPurpose.label)
             summaryField(caller.isForwarded ? "本机转发进程" : "调用进程", value: caller.processName)
             if let identity = caller.verifiedIdentity {
@@ -249,9 +256,6 @@ struct SigningApprovalModal: View {
                 summaryField("操作详情", value: caller.targetDetail, limit: nil)
             }
             summaryField("发起进程链", value: caller.chainDescription, limit: nil)
-            if let source = caller.sourceApplication {
-                summaryField("来源应用线索", value: source, note: "来自进程链", limit: nil)
-            }
             if !caller.commandLine.isEmpty {
                 summaryField("完整命令", value: caller.commandLine, limit: nil)
             }
@@ -300,6 +304,33 @@ struct ApprovalDetails<Content: View>: View {
         }
         .font(.ksDetail)
         .transaction { $0.animation = nil }
+    }
+}
+
+extension AgentCallerInfo {
+    /// The source app's name for a heading. It is the folder name of an unverified `.app`, so keep it from filling the
+    /// heading or breaking lines.
+    var displaySource: String? {
+        guard let sourceApplication else { return nil }
+        let name = sourceApplication.components(separatedBy: .newlines).joined(separator: " ")
+        return name.count > 24 ? name.prefix(24) + "…" : name
+    }
+}
+
+struct ApprovalSourceValue: View {
+    let caller: AgentCallerInfo
+
+    var body: some View {
+        ApprovalValue(label: "来源应用") {
+            HStack(alignment: .top, spacing: 8) {
+                SigningSourceIcon(name: caller.sourceApplication ?? caller.processName, size: 28)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: caller.sourceApplication ?? "未识别").font(.ksLabel).foregroundStyle(Color.ksInk)
+                        .lineLimit(2).truncationMode(.middle)
+                    Text("来自进程链，未经验证").font(.ksDetail).foregroundStyle(Color.ksWarning)
+                }
+            }
+        }
     }
 }
 
@@ -380,6 +411,8 @@ struct AgentUnlockPrompt: View {
     @State private var password = ""
     @FocusState private var passwordFocused: Bool
 
+    private static let quietMinutes = SSHAgentCoordinator.defaultUnlockDeclineQuietPeriod.components.seconds / 60
+
     /// Read live: the panel is reused when the waiting client goes away, so `request` alone would go stale.
     private var endedRequest: AgentUnlockRequest? {
         if case let .ended(request) = appState.unlockPrompt { return request }
@@ -413,9 +446,10 @@ struct AgentUnlockPrompt: View {
                     .foregroundStyle(Color.ksWarning)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let request {
-                Text("解锁后请求会自动继续，无需重新执行命令。")
+                Text("解锁后请求会自动继续。选择「暂不解锁」后，\(Self.quietMinutes) 分钟内来自此应用的请求会直接失败，不再询问；可在菜单栏恢复。")
                     .font(.ksDetail)
                     .foregroundStyle(Color.ksMuted)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(verbatim: request.callerChain)
                     .font(.ksMono)
                     .foregroundStyle(Color.ksMuted)

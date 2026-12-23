@@ -201,6 +201,19 @@ public extension AppState {
         scheduleScan()
     }
 
+    /// Ends unattended Git signing for every key, in either vault state.
+    func revokeBackgroundGit() async {
+        // Clear the session first: a lock or key sync that runs during the await must not hand the grant back.
+        backgroundGit = BackgroundGitSession()
+        await agentServer.coordinator.revokeBackgroundGit()
+        if isUnlocked {
+            scheduleScan()
+        } else {
+            // The lock message on screen may still say that Git keys stay usable.
+            gateStatus = "已关闭自动放行 Git，锁定期间不再使用任何密钥"
+        }
+    }
+
     @discardableResult
     internal func editKey(_ id: UUID, changes: @escaping @Sendable (inout ManagedSSHKey) -> Void) async -> Bool {
         clearBanners()

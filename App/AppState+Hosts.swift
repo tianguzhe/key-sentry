@@ -116,6 +116,18 @@ public extension AppState {
         }
     }
 
+    /// Latest signing requests addressed to `host`, by its alias or by its exact account, address and port.
+    func recentSignings(for host: ManagedHost) -> [SigningAuditRun] {
+        let matching = auditEntries.lazy.filter { entry in
+            guard entry.eventKind == .sshSigning, let raw = entry.resolvedTargetHost,
+                  let target = SigningAuditEntry.parseLoginTarget(raw) else { return false }
+            let name = target.host.lowercased()
+            return name == host.alias.lowercased()
+                || (name == host.hostName.lowercased() && (target.port ?? 22) == host.port && target.user.map { $0 == host.user } ?? true)
+        }
+        return SigningAuditRun.runs(from: matching, limit: 5)
+    }
+
     internal func repairLegacyRotationAccounts() async {
         guard payload.rotationPlans.contains(where: { $0.accountsReconciled != true }) else { return }
         let snapshot = auditEntries

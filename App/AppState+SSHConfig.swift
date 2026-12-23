@@ -49,7 +49,7 @@ extension AppState {
                 return .failed(VaultError.locked.localizedDescription)
             }
             if requested, revision != takeoverRevision, !hasManagedSSHConfig {
-                return .savedPendingSync("托管 SSH 配置已停用，请在 Agent 设置中重新生成。")
+                return .savedPendingSync("托管 SSH 配置已停用，请在设置中重新接入。")
             }
             let mayCreate = requested && revision == takeoverRevision
             guard mayCreate || hasManagedSSHConfig || configSyncError != nil else { return .saved }
@@ -99,47 +99,55 @@ extension AppState {
         }
     }
 
-    public func toggleTakeover(_ enable: Bool, allowWildcardActivation: Bool = false) async {
-        guard acceptsWorkspaceResult else { return }
-        let session = vaultSessionGeneration
-        await serializeManagedConfigOperation { [self] in
-            guard isCurrent(session) else { return }
-            clearBanners()
-            do {
-                if enable {
-                    if !hasManagedSSHConfig, !allowWildcardActivation, try await Self.performManagedConfigIO({
-                        try SSHConfigManager.hasWildcardManagedInclude()
-                    }) {
-                        guard isCurrent(session) else { return }
-                        confirmWildcardActivation = true
-                        return
-                    }
-                    guard isCurrent(session) else { return }
-                    let status = try await writeManagedSSHConfig(allowWildcardActivation: allowWildcardActivation)
-                    applyManagedConfigStatus(status)
-                    configSyncError = nil
-                    guard isCurrent(session) else { return }
-                    statusBanner = "已生成托管 SSH 配置。请在 Agent 设置里复制 Include，粘贴到 ~/.ssh/config 的第一行。"
-                } else {
-                    let routeHosts = Set(payload.gitRoutes.map(\.normalizedHost))
-                    let status = try await Self.performManagedConfigIO {
-                        try SSHConfigManager.disableTakeover()
-                        return Self.loadManagedConfigStatus(routeHosts: routeHosts)
-                    }
-                    applyManagedConfigStatus(status)
-                    takeoverRevision &+= 1
-                    configSyncError = nil
-                    // Require explicit opt-in to the fallback when the snippet is generated again.
-                    isGlobalAgentEnabled = false
-                    UserDefaults.standard.set(false, forKey: Self.globalAgentDefaultsKey)
-                    guard isCurrent(session) else { return }
-                    statusBanner = "已移除 KeySentry 托管配置。可以在 SSH 配置中自行清理对应的 Include。"
-                }
-            } catch {
-                guard isCurrent(session) else { return }
-                errorBanner = error.localizedDescription
-            }
+    /// What connecting (or disconnecting) ssh would change in the user's own config, for review. Nothing is written.
+    func planSSHInclude(removing: Bool) async throws -> SSHIncludeChange? {
+        try await Self.performManagedConfigIO {
+            try removing ? SSHConfigManager.planIncludeRemoval() : SSHConfigManager.planIncludeInstall()
         }
+    }
+
+    /// Generates the managed snippet and applies the edit of `~/.ssh/config` the user just reviewed.
+    /// - Parameter change: nil when the Include is already there or will be added by hand.
+    /// - Returns: the backup of the previous config, if one was edited.
+    func connectSSH(_ change: SSHIncludeChange?) async throws -> URL? {
+        try await editSSHConnection { [self] in
+            // The review names both files, so an existing wildcard Include may start loading the snippet right away.
+            try await applyManagedConfigStatus(writeManagedSSHConfig(allowWildcardActivation: true))
+            configSyncError = nil
+            let backup = try await Self.performManagedConfigIO { try change.flatMap { try SSHConfigManager.applyIncludeChange($0) } }
+            refreshAgentConflicts()
+            return backup
+        }
+    }
+
+    /// Removes the Include first: if that fails, ssh keeps working with the snippet still in place.
+    func disconnectSSH(_ change: SSHIncludeChange?) async throws -> URL? {
+        try await editSSHConnection { [self] in
+            let backup = try await Self.performManagedConfigIO {
+                let backup = try change.flatMap { try SSHConfigManager.applyIncludeChange($0) }
+                try SSHConfigManager.disableTakeover()
+                return backup
+            }
+            takeoverRevision &+= 1
+            configSyncError = nil
+            // Require explicit opt-in to the fallback when the snippet is generated again.
+            isGlobalAgentEnabled = false
+            UserDefaults.standard.set(false, forKey: Self.globalAgentDefaultsKey)
+            return backup
+        }
+    }
+
+    private func editSSHConnection(_ work: @escaping @MainActor () async throws -> URL?) async throws -> URL? {
+        let session = vaultSessionGeneration
+        return try await serializeManagedConfigOperation { [self] () async -> Result<URL?, any Error> in
+            guard isCurrent(session) else { return .failure(VaultError.locked) }
+            clearBanners()
+            let result: Result<URL?, any Error>
+            do { result = try await .success(work()) } catch { result = .failure(error) }
+            // Part of the work may have been done even when it failed.
+            refreshManagedSSHConfigStatus()
+            return result
+        }.get()
     }
 
     typealias ManagedConfigStatus = (available: Bool, included: Bool, gitRouteConflicts: [String: [AgentConflict]])
@@ -204,17 +212,6 @@ extension AppState {
     func refreshManagedSSHConfigStatus() {
         let routeHosts = Set(payload.gitRoutes.map(\.normalizedHost))
         applyManagedConfigStatus(Self.loadManagedConfigStatus(routeHosts: routeHosts))
-    }
-
-    func copyManagedSSHInclude() {
-        refreshManagedSSHConfigStatus()
-        guard hasManagedSSHConfig else {
-            errorBanner = "尚无可载入的 KeySentry 托管配置。"
-            return
-        }
-        noteVaultActivity()
-        WorkspaceClipboard.copy(SSHConfigManager.managedIncludeDirective())
-        statusBanner = "已复制 Include。请粘贴到 ~/.ssh/config 的第一行（任何 Host 段之前），否则只对其上方的 Host 生效。"
     }
 
     /// Changes the global fallback. While locked only the preference is saved: the payload is empty

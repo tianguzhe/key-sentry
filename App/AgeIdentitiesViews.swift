@@ -535,11 +535,8 @@ struct AgeDecryptApprovalModal: View {
 
     private var caller: AgentCallerInfo { request.caller }
 
-    /// The app name is the folder name of an unverified `.app`, so keep it from filling the heading or breaking lines.
     private var heading: String {
-        guard let source = caller.sourceApplication else { return "未识别的程序请求解密文件" }
-        let name = source.components(separatedBy: .newlines).joined(separator: " ")
-        return "\(name.count > 24 ? name.prefix(24) + "…" : name) 请求解密文件"
+        "\(caller.displaySource ?? "未识别的程序") 请求解密文件"
     }
 
     /// Any program can launch the plugin, so its signature must not read as proof of who is asking.
@@ -557,16 +554,7 @@ struct AgeDecryptApprovalModal: View {
             onDeny: { onResolve(.deny) }
         ) {
             VStack(alignment: .leading, spacing: 10) {
-                ApprovalValue(label: "来源应用") {
-                    HStack(alignment: .top, spacing: 8) {
-                        SigningSourceIcon(name: caller.sourceApplication ?? caller.processName, size: 28)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: caller.sourceApplication ?? "未识别").font(.ksLabel).foregroundStyle(Color.ksInk)
-                                .lineLimit(2).truncationMode(.middle)
-                            Text("来自进程链，未经验证").font(.ksDetail).foregroundStyle(Color.ksWarning)
-                        }
-                    }
-                }
+                ApprovalSourceValue(caller: caller)
                 ApprovalValue(label: "解密密钥") { Text(verbatim: request.identityName).font(.ksLabel).lineLimit(2) }
                 field("文件数", "\(request.fileCount) 个")
                 // The plugin protocol carries no file names; age's own command line is the only hint.

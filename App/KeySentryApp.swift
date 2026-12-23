@@ -113,7 +113,7 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func closeMainWindowsToBackground() {
-        for window in NSApp.windows where isMainWindow(window) {
+        for window in NSApp.windows where isAppWindow(window) {
             if window.isVisible {
                 window.close()
             }
@@ -124,8 +124,8 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func syncDockVisibility() {
-        let hasVisibleMain = NSApp.windows.contains { isMainWindow($0) && $0.isVisible }
-        if hasVisibleMain {
+        let hasVisibleWindow = NSApp.windows.contains { isAppWindow($0) && $0.isVisible }
+        if hasVisibleWindow {
             if NSApp.activationPolicy() != .regular {
                 NSApp.setActivationPolicy(.regular)
                 applyBrandIcon()
@@ -140,8 +140,14 @@ final class KeySentryAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
-    private func isMainWindow(_ window: NSWindow) -> Bool {
+    /// The main window or the Settings window: either one keeps the app in the Dock.
+    private func isAppWindow(_ window: NSWindow) -> Bool {
         !(window is NSPanel) && window.styleMask.contains(.titled)
+    }
+
+    /// SwiftUI keeps a closed Settings window in `NSApp.windows`, so it must not be brought back with the main window.
+    private func isMainWindow(_ window: NSWindow) -> Bool {
+        isAppWindow(window) && window.identifier?.rawValue.contains("Settings") != true
     }
 
     private func applyBrandIcon() {
@@ -202,7 +208,7 @@ struct KeySentryApp: App {
         }
         .defaultSize(width: 1200, height: 760)
         .windowResizability(.contentMinSize)
-        // The dark cabinet bar (MainWorkspaceView / VaultGateView) acts as the title bar.
+        // The navigation bar (MainWorkspaceView) or brand panel (VaultGateView) acts as the title bar.
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .appTermination) {
@@ -211,6 +217,10 @@ struct KeySentryApp: App {
                 }
                 .keyboardShortcut("q", modifiers: .command)
             }
+        }
+
+        Settings {
+            SettingsView(appState: appState)
         }
 
         MenuBarExtra {
@@ -584,6 +594,8 @@ struct RootContainerView: View {
             }
         }
         .font(.ksBody)
+        // Native switches and checkboxes would otherwise follow the user's system accent color.
+        .tint(Color.ksAction)
     }
 }
 
@@ -594,6 +606,8 @@ struct MenuBarContentView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var signingGrants: [ActiveSigningGrant] = []
+    @State private var backgroundGitKeys: [BackgroundGitKey] = []
+    @State private var pausedSources: [PausedUnlockSource] = []
 
     private func dismissMenuBarPopover() {
         dismiss()
@@ -650,6 +664,16 @@ struct MenuBarContentView: View {
                 }
             }
 
+            if !backgroundGitKeys.isEmpty {
+                Divider()
+                backgroundGitNotice
+            }
+
+            if !appState.isUnlocked, !pausedSources.isEmpty {
+                Divider()
+                pausedSourceList
+            }
+
             if appState.isUnlocked, !signingGrants.isEmpty {
                 Divider()
                 signingGrantList
@@ -696,8 +720,74 @@ struct MenuBarContentView: View {
         // cancelled when it closes. Locking clears the agent's cache, and the list is hidden while locked.
         .task(id: appState.isUnlocked) {
             while !Task.isCancelled {
-                signingGrants = appState.isUnlocked ? await appState.agentServer.coordinator.activeSigningGrants() : []
+                await refreshAgentSession()
                 try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func refreshAgentSession() async {
+        let coordinator = appState.agentServer.coordinator
+        signingGrants = appState.isUnlocked ? await coordinator.activeSigningGrants() : []
+        backgroundGitKeys = await coordinator.backgroundGitKeys()
+        pausedSources = await coordinator.pausedUnlockSources()
+    }
+
+    /// Shown in both vault states: these keys keep signing after a lock, which nothing else on screen would reveal.
+    private var backgroundGitNotice: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "bolt.circle")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.ksWarning)
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(backgroundGitKeys.count) 把密钥自动放行 Git")
+                    .font(.ksBody.weight(.semibold))
+                    .foregroundStyle(Color.ksInk)
+                Text(verbatim: "\(appState.isUnlocked ? "锁定后仍有效" : "锁定期间仍有效")：\(backgroundGitKeys.map(\.name).joined(separator: "、"))")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("全部关闭") {
+                Task {
+                    await appState.revokeBackgroundGit()
+                    await refreshAgentSession()
+                }
+            }
+            .buttonStyle(WorkspaceTextActionStyle(color: .ksDanger))
+            .help("之后推送和拉取需重新确认，锁定期间不再使用任何密钥")
+        }
+    }
+
+    private var pausedSourceList: some View {
+        ForEach(pausedSources) { paused in
+            HStack(spacing: 9) {
+                Image(systemName: "bell.slash")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.ksMuted)
+                    .frame(width: 28, height: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: "已暂停询问「\(paused.source)」")
+                        .font(.ksBody.weight(.semibold))
+                        .foregroundStyle(Color.ksInk)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("期间它的请求会直接失败 · \(Text(timerInterval: Date.now ... max(Date.now, paused.resumesAt), countsDown: true).monospacedDigit())")
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button("恢复询问") {
+                    Task {
+                        await appState.agentServer.coordinator.resumeUnlockPrompts(for: paused.source)
+                        await refreshAgentSession()
+                    }
+                }
+                .buttonStyle(WorkspaceTextActionStyle(color: .ksAccent))
             }
         }
     }
@@ -747,22 +837,22 @@ struct MenuBarContentView: View {
 
     /// The latest signing requests, so "who just used my key" is answered without opening the main window.
     private var recentSigningList: some View {
-        let entries = appState.auditEntries.prefix(Self.recentSigningLimit)
+        let runs = SigningAuditRun.runs(from: appState.auditEntries, limit: Self.recentSigningLimit)
         return VStack(alignment: .leading, spacing: 3) {
             MenuBarSectionHeader(title: "最近签名", icon: "clock.arrow.circlepath") {
-                if !entries.isEmpty {
+                if !runs.isEmpty {
                     Button("全部记录") { openSigningLog() }
                         .buttonStyle(WorkspaceTextActionStyle(color: .ksAccent))
                 }
             }
-            if entries.isEmpty {
+            if runs.isEmpty {
                 Text("还没有签名请求。")
                     .font(.ksDetail)
                     .foregroundStyle(Color.ksMuted)
             } else {
-                ForEach(entries) { entry in
-                    Button { openSigningLog(focusing: entry.id) } label: {
-                        MenuBarSigningRow(entry: entry, showsDivider: entry.id != entries.last?.id)
+                ForEach(runs) { run in
+                    Button { openSigningLog(focusing: run.latest.id) } label: {
+                        MenuBarSigningRow(entry: run.latest, repeatCount: run.entries.count, showsDivider: run.id != runs.last?.id)
                             .padding(.horizontal, Self.rowHighlightOutset)
                     }
                     .buttonStyle(WorkspaceSelectionStyle(selected: false))
@@ -867,6 +957,7 @@ struct MenuBarContentView: View {
 /// line, while the timestamp occupies a fixed trailing column so rows scan consistently.
 private struct MenuBarSigningRow: View {
     let entry: SigningAuditEntry
+    let repeatCount: Int
     let showsDivider: Bool
 
     var body: some View {
@@ -893,6 +984,9 @@ private struct MenuBarSigningRow: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
+                    if repeatCount > 1 {
+                        Text("\(repeatCount) 次").font(.ksDetail.monospacedDigit()).foregroundStyle(Color.ksMuted).fixedSize()
+                    }
                     Spacer(minLength: 4)
                     Text(timestamp)
                         .font(.ksDetail.monospacedDigit())
@@ -917,7 +1011,6 @@ private struct MenuBarSigningRow: View {
                         .foregroundStyle(Color.ksMuted)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .layoutPriority(-1)
                     Spacer(minLength: 4)
                     if detail.isForwarded {
                         flag("转发")
@@ -940,7 +1033,7 @@ private struct MenuBarSigningRow: View {
         .contentShape(Rectangle())
         .help(detail.processChain.joined(separator: " ← "))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(detail.actionKind.shortTitle) \(detail.primaryTarget ?? "")，来源 \(detail.sourceDisplayName)，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(timestamp)")
+        .accessibilityLabel("\(detail.actionKind.shortTitle) \(detail.primaryTarget ?? "")，来源 \(detail.sourceDisplayName)，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(repeatCount > 1 ? "\(repeatCount) 次，" : "")\(timestamp)")
     }
 
     /// Clock time alone is ambiguous across days; older entries say how long ago instead.
@@ -1040,6 +1133,8 @@ private struct MenuBarSigningGrantRow: View {
                     .help("撤销后，下次请求会重新询问")
                     .accessibilityLabel("撤销临时放行")
             }
+            // The text column has layout priority, so a long target would otherwise squeeze the button to "…".
+            .fixedSize()
         }
         .padding(.vertical, 9)
         .overlay(alignment: .bottom) {

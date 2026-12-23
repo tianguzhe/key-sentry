@@ -10,6 +10,7 @@
 		0038DB017E42499C9D57D46C /* AppState+Keys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D2345C59A6D85AFD9A02E2D /* AppState+Keys.swift */; };
 		0DC9174E6E340356F94954D8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */; };
 		16FC5BD73301D67935883E09 /* AppState+Risk.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B5360500CD1388ADE4DC315 /* AppState+Risk.swift */; };
+		1ACD6CD706FB4A2702539299 /* ConnectSSHViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAEFB07813BBBE8C9A24E1EC /* ConnectSSHViews.swift */; };
 		288C72BF7BC3CA57AF49CDB0 /* KeySentryAgeWire in Frameworks */ = {isa = PBXBuildFile; productRef = 91555EB896CB39F4432FE430 /* KeySentryAgeWire */; };
 		2A0CA73CA22497725A7EB110 /* AppState+Hosts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 721E92E0CAD82E2BD7E6D1EA /* AppState+Hosts.swift */; };
 		30E0E35447710607265354E4 /* age-plugin-keysentry in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 53117FB1F4E5F181F84A498B /* age-plugin-keysentry */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -21,6 +22,7 @@
 		52EFB3DD5B72CF2AC2C443E9 /* KeysWorkspaceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EA4B4EF2353E531F669E797 /* KeysWorkspaceViews.swift */; };
 		537D4D01AEC59728F48A613B /* OrderedHostList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DBB7117B31948DC507BA491 /* OrderedHostList.swift */; };
 		64AE5BF2F73C27F8E0F53BEE /* SigningAuditLogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7EE37C5C2E1505D48400096 /* SigningAuditLogView.swift */; };
+		67ED6AB6F06ED74F56B3C5F3 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B26D99B5C3B9ECA1010ADF4F /* SettingsView.swift */; };
 		6A04CC9F8F6474A56D5E4717 /* AppState+VaultIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = B237B4BD345736EF9D62883A /* AppState+VaultIO.swift */; };
 		708C6EEB71F8A19D7F23CC7D /* KeySentryCore in Frameworks */ = {isa = PBXBuildFile; productRef = 549F90CB2676E5AE1E39858C /* KeySentryCore */; };
 		7DF1FB7E82644FF0EA77BB08 /* SigningApprovalViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F47CC407C00B93940FBF38 /* SigningApprovalViews.swift */; };
@@ -93,7 +95,9 @@
 		A7EE37C5C2E1505D48400096 /* SigningAuditLogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningAuditLogView.swift; sourceTree = "<group>"; };
 		AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MigrationAndAuditViews.swift; sourceTree = "<group>"; };
 		B237B4BD345736EF9D62883A /* AppState+VaultIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+VaultIO.swift"; sourceTree = "<group>"; };
+		B26D99B5C3B9ECA1010ADF4F /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		B2ACD7248437B0113A1F2CC9 /* KeySentryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeySentryApp.swift; sourceTree = "<group>"; };
+		BAEFB07813BBBE8C9A24E1EC /* ConnectSSHViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectSSHViews.swift; sourceTree = "<group>"; };
 		C0322732D36F496B457CEDB1 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		C3A1DDB7E829D7A6CB2BC51C /* AppState+Unlock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Unlock.swift"; sourceTree = "<group>"; };
 		C446181165448037F3655F7F /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
@@ -174,6 +178,7 @@
 				B237B4BD345736EF9D62883A /* AppState+VaultIO.swift */,
 				2BD2EECF03A33CE48F4BBD19 /* Assets.xcassets */,
 				4F1C6EB41E75ED19EC1B0509 /* ConnectivityTestViews.swift */,
+				BAEFB07813BBBE8C9A24E1EC /* ConnectSSHViews.swift */,
 				7787242C8E367C1C99C23FA9 /* GitRoutesViews.swift */,
 				A5A27C297C18E89804E6C8C1 /* HostFingerprintCheckViews.swift */,
 				D55A0F01CF8B223EBD5A8A82 /* HostsWorkspaceViews.swift */,
@@ -183,6 +188,7 @@
 				39CF5B0B7EBB54BE83485F21 /* MainWorkspaceView.swift */,
 				AF8AA992716218BCD751C625 /* MigrationAndAuditViews.swift */,
 				9DBB7117B31948DC507BA491 /* OrderedHostList.swift */,
+				B26D99B5C3B9ECA1010ADF4F /* SettingsView.swift */,
 				D5F47CC407C00B93940FBF38 /* SigningApprovalViews.swift */,
 				A7EE37C5C2E1505D48400096 /* SigningAuditLogView.swift */,
 				5BA5514AD759D267933C8FC7 /* VaultGateView.swift */,
@@ -333,6 +339,7 @@
 				6A04CC9F8F6474A56D5E4717 /* AppState+VaultIO.swift in Sources */,
 				3C532B4937F493FEC0FDBEFC /* AppState.swift in Sources */,
 				ACE66F246D11A6609E1B44B6 /* ApprovalRequest.swift in Sources */,
+				1ACD6CD706FB4A2702539299 /* ConnectSSHViews.swift in Sources */,
 				90C6818F2AED4640FB0BB927 /* ConnectivityTestViews.swift in Sources */,
 				A676047BE947FE1743D526F4 /* GitRoutesViews.swift in Sources */,
 				9F639FEBE04A4080CF16783D /* HostFingerprintCheckViews.swift in Sources */,
@@ -343,6 +350,7 @@
 				4A816F0F5023ABD5F6CA2916 /* MainWorkspaceView.swift in Sources */,
 				3A9130C934F8762361DF9496 /* MigrationAndAuditViews.swift in Sources */,
 				537D4D01AEC59728F48A613B /* OrderedHostList.swift in Sources */,
+				67ED6AB6F06ED74F56B3C5F3 /* SettingsView.swift in Sources */,
 				7DF1FB7E82644FF0EA77BB08 /* SigningApprovalViews.swift in Sources */,
 				64AE5BF2F73C27F8E0F53BEE /* SigningAuditLogView.swift in Sources */,
 				CEBABDD15A3A143950E5131F /* VaultGateView.swift in Sources */,

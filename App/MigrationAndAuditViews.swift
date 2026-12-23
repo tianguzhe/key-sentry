@@ -118,7 +118,8 @@ struct MigrationWizardView: View {
                         HStack {
                             Image(systemName: appState.isTakeoverEnabled ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                                 .foregroundStyle(appState.isTakeoverEnabled ? Color.ksAccent : .ksWarning)
-                            Text(appState.isTakeoverEnabled ? "SSH 自动接管已启用" : "SSH 尚未载入托管配置，可在 Agent 设置里生成配置并复制 Include")
+                            Text(appState.isTakeoverEnabled ? "SSH 自动接管已启用" : "SSH 尚未接入，ssh 和 git 还不会使用保险库中的密钥")
+                            if !appState.isTakeoverEnabled { ConnectSSHButton(appState: appState) }
                         }
                         HStack(spacing: 10) {
                             Button("导出加密备份") {
@@ -161,7 +162,7 @@ struct MigrationWizardView: View {
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.ksWarning.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                        .background(Color.ksWarningFill, in: RoundedRectangle(cornerRadius: 9))
 
                         if !readyToShredKeys.isEmpty {
                             Button(role: .destructive) {

@@ -53,7 +53,7 @@ xcodegen generate && xcodebuild -project KeySentry.xcodeproj -scheme KeySentry -
   - `OpenSSHKeyCodec.swift` + `PrivateKeyFormats.swift`：进程内完成密钥生成、多格式导入（OpenSSH / PKCS#1 / SEC1 / PKCS#8，含加密格式）与 bcrypt 加密导出。**设计约束：不调用 `ssh-keygen`、不写任何明文临时文件**；`chacha20-poly1305@openssh.com` 加密私钥刻意不支持。
   - `SSHWire.swift`：SSH 线协议读写与指纹；`SSHSignatureVerifier`：校验 `session-bind` 中的主机签名。
   - 基础设施：`AtomicFileWriter`（写完整文件后原子替换并同步目录，落盘都走它）、`ExclusiveFileLease`（防止多个实例同时写保险库）、`KeyFileSnapshot`（迁移后删除原文件前，核对文件未被替换）、`ProcessRunner`（带超时、并发抽取管道的外部命令执行，仅用于 `ssh` 等只读工具）。
-  - `VaultIdleLock`（空闲锁定计时）、`PasswordStrength`（密码强度提示，只提示不阻止）、`SigningAuditExport`（签名记录 CSV / JSON 导出）。
+  - `VaultIdleLock`（空闲锁定计时）、`PasswordStrength`（密码强度提示，只提示不阻止）、`SigningAuditExport`（签名记录 CSV / JSON 导出）、`SigningAuditRun`（界面上合并相邻的相同自动放行记录；拒绝、转发、手动批准永不合并，不影响存储与哈希链）。
 - **KeySentryAgeWire**（只依赖 Foundation，与插件共用）：Bech32、age 头部与 stanza、密钥与句柄编码；`AgeAgentProtocol`（`~/.keysentry/age.sock` 的帧格式与 JSON 消息）、`AgeAgentClient`、`AgePluginIdentitySession`（age 插件协议 `identity-v1` 状态机）。
 - **AgePluginKeySentry**：`age-plugin-keysentry` 的入口。App 内嵌的二进制由 `project.yml` 中的 tool target 用同一份源码构建；SwiftPM target 仅供端到端测试使用。
 - **KeySentryAgent**
@@ -61,10 +61,12 @@ xcodegen generate && xcodebuild -project KeySentry.xcodeproj -scheme KeySentry -
   - `AgeAgentServer` + `AgeAgentCoordinator`（actor）：处理 age 解密请求。顺序固定为：校验句柄 → 按需解锁 → 试解封 → 仅在有命中时审批 → 返回 file key。任一句柄无效就不再尝试其他身份（插件规范要求）。插件位于 `KeySentry.app` 内，因此来源应用从其父进程开始追溯（`ProcessInspector.inspectAgePlugin`），否则会被当成 KeySentry 自己的请求而拒绝解锁。
   - `SSHAgentServer`：Unix socket 上的 ssh-agent 协议实现；`SSHAgentCoordinator`（actor）持有解锁后的密钥，决定每次签名是否放行。审批缓存按 *密钥 + 调用程序可执行文件路径 + 调用方身份 + 目标主机* 生效，可列出与撤销（`activeSigningGrants` / `revokeSigningGrants`）；支持 `session-bind@openssh.com`（`SessionBinding`），经转发的 agent 请求一律弹窗、不走缓存。actor 在等待审批期间可重入，审批返回后会重新校验锁定状态与密钥。
   - 锁定时按需解锁（类似 1Password）：本机客户端请求密钥列表会被挂起并弹出解锁框（`awaitUnlock`），解锁后原请求继续；等待最长 60 秒，客户端断开即结束；多个等待者共用一个弹窗；用户点「暂不解锁」后同一来源应用 5 分钟内不再弹框；经转发的请求永不触发解锁框（防止远端索取主密码）。
+  - 菜单栏的会话控制：`backgroundGitKeys` / `revokeBackgroundGit`（锁定时也可用，并清除内存中保留的私钥）与 `pausedUnlockSources` / `resumeUnlockPrompts`。
   - `ProcessInspector`：通过 `LOCAL_PEERPID` 追溯调用进程链（如 `ssh ← git ← zsh ← login ← Ghostty`），并从 argv 推断请求类型与目标。固定记录 4 层父进程，请求类型判断只用这 4 层；未找到 `.app` 时继续向上最多 12 层，以识别来源应用。
 - **KeySentryAudit**
   - `RiskScanner`：扫描 `~/.ssh` 的弱算法、宽权限、无口令私钥、证书过期等。
-  - `SSHConfigManager`：非侵入式接管——只写 `~/.ssh/config.d/keysentry.conf`（公钥 + `IdentitiesOnly yes` + `IdentityAgent`），可还原；检测与其它 agent 的冲突及位置不当的 `Include`。
+  - `SSHConfigManager`：托管配置只写 `~/.ssh/config.d/keysentry.conf`（公钥 + `IdentitiesOnly yes` + `IdentityAgent`），可还原；检测与其它 agent 的冲突及位置不当的 `Include`。
+  - `SSHIncludeInstaller.swift`：唯一会改动用户 `~/.ssh/config` 的代码，只增删 KeySentry 自己的 `Include` 块。必须先生成 `SSHIncludeChange` 供用户预览，再由 `applyIncludeChange` 执行：文件在预览后变化则拒绝，先备份再原子替换，写入符号链接指向的真实文件，未生效则回滚。界面入口统一用 `ConnectSSHButton`。
   - `RemoteSSHTools`：远端 `sshd -T` 巡检、连通性测试；`KnownHostsFile`：known_hosts 解析与指纹管理。
 
 ### App 层
@@ -79,6 +81,8 @@ xcodegen generate && xcodebuild -project KeySentry.xcodeproj -scheme KeySentry -
   - 签名审计先立即插入 `payload.auditLog`（UI 即时可见），再合并写盘；未写入保险库的条目保存在加密的 audit journal 中，下次解锁时恢复。
   - 状态提示用 `statusBanner` / `errorBanner`；导出类操作用 `showStatus(_:revealing:)` 附带「在 Finder 中显示」。
 - `KeySentryApp.swift`：App 入口与 `KeySentryAppDelegate`（菜单栏常驻，关窗 / ⌘Q 只隐藏不退出；处理 Finder 打开的 `.keysentry` 文件）、菜单栏内容 `MenuBarContentView`、`SigningApprovalPanelController`（锚定状态栏的审批 / 解锁弹窗，内容视图在 `SigningApprovalViews.swift`）。
+- `SettingsView`：标准设置窗口（⌘,）。
+- 配色分工：墨蓝（`ksAccent` / `ksAction` / `ksSelection`）只用于可交互与选中，金色（`ksBrass` + `ksCabinet`）只用于品牌图标，状态色只表达状态。
 - 其余视图按功能分文件组织（`KeysWorkspaceViews`、`AgeIdentitiesViews`、`HostsWorkspaceViews`、`GitRoutesViews`、`KeyServicesAndRotationViews`、`SigningAuditLogView`、`MigrationAndAuditViews`、`VaultGateView`、`AgentDiagnosticsView`、`HostFingerprintCheckViews` 等）。主机列表 `OrderedHostList` 是包装 `NSTableView` 的 `NSViewRepresentable`（拖动排序、右键菜单、⌫ 删除）。
 - 通用 UI 组件、颜色（`Color.ks*`）、字体（`Font.ks*`）与尺寸常量在 `WorkspaceDesign.swift`（`Workspace*` 前缀），新视图应复用它们；签名来源图标统一用 `SigningSourceIcon`。
 

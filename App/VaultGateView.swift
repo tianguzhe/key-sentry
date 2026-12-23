@@ -15,7 +15,7 @@ struct VaultGateView: View {
             brandPanel
             formColumn
         }
-        // Same full-bleed layout as the workspace: the cabinet panel runs under the hidden title bar.
+        // Same full-bleed layout as the workspace: the brand panel runs under the hidden title bar.
         .ignoresSafeArea(edges: .top)
         .onAppear { passwordFocused = true }
         .onChange(of: appState.pendingBackupFile, initial: true) { _, url in
@@ -36,7 +36,7 @@ struct VaultGateView: View {
         }
     }
 
-    /// Dark key-cabinet panel with the brand key, whose bitting is derived from a fixed seed so it never changes.
+    /// Dark graphite panel with the brand key, whose bitting is derived from a fixed seed so it never changes.
     private var brandPanel: some View {
         VStack(alignment: .leading, spacing: 22) {
             Spacer()
@@ -44,7 +44,7 @@ struct VaultGateView: View {
                 .frame(width: 236, height: 84)
             VStack(alignment: .leading, spacing: 10) {
                 Text("KeySentry")
-                    .font(.system(size: 40, weight: .semibold, design: .serif))
+                    .font(.system(size: 36, weight: .semibold))
                     .foregroundStyle(Color.ksInk)
                     .accessibilityAddTraits(.isHeader)
                 Text("SSH 私钥加密锁在这台 Mac 上。\n每一次签名，都要经过你的同意。")
@@ -60,6 +60,10 @@ struct VaultGateView: View {
         .frame(width: 440)
         .frame(maxHeight: .infinity, alignment: .leading)
         .background(Color.ksCabinet)
+        // In dark mode the form beside it is nearly the same shade.
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(Color.ksLine).frame(width: 1).allowsHitTesting(false)
+        }
         .environment(\.colorScheme, .dark)
     }
 

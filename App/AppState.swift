@@ -181,7 +181,6 @@ public final class AppState {
     @ObservationIgnored var managedConfigOperation: Task<Void, Never>?
     var takeoverRevision: UInt64 = 0
     var managedConfigStatusRevision: UInt64 = 0
-    var confirmWildcardActivation = false
     /// ssh config directives that suspend a Git route, keyed by host; a host listed here has its routing paused.
     var gitRouteConflicts: [String: [AgentConflict]] = [:]
     /// Opt-in fallback IdentityAgent. Persisted; off by default.
@@ -569,7 +568,7 @@ public final class AppState {
         // new salt, which invalidates the Touch ID wrap; a failed upgrade leaves the vault usable and retries next time.
         isTouchIDUnlockEnabled = await store.isBiometricUnlockEnabled
         if hadTouchID, !isTouchIDUnlockEnabled {
-            statusBanner = "保险库已升级为新的加密格式，Touch ID 解锁随之失效，可在 SSH Agent 设置中重新开启。"
+            statusBanner = "保险库已升级为新的加密格式，Touch ID 解锁随之失效，可在设置中重新开启。"
         }
         if let failure = await store.formatMigrationFailure {
             errorBanner = "保险库加密格式升级失败，下次用主密码解锁时会重试：\(failure)"
@@ -720,7 +719,7 @@ public final class AppState {
                 let hadTouchID = isTouchIDUnlockEnabled
                 isTouchIDUnlockEnabled = await store.isBiometricUnlockEnabled
                 statusBanner = hadTouchID && !isTouchIDUnlockEnabled
-                    ? "保险库主密码已更新并重新加密。Touch ID 解锁已随旧密码失效，可在 SSH Agent 设置中重新开启。"
+                    ? "保险库主密码已更新并重新加密。Touch ID 解锁已随旧密码失效，可在设置中重新开启。"
                     : "保险库主密码已更新并重新加密"
                 return true
             } catch {

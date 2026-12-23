@@ -4,45 +4,22 @@ import SwiftUI
 
 struct MainWorkspaceView: View {
     @Bindable var appState: AppState
-    @State private var confirmGlobalAgent = false
-    @State private var showAgentSettings = false
-    @State private var showAgentDiagnostics = false
-    @State private var showEnableTouchID = false
+    @Environment(\.openSettings) private var openSettings
     @State private var statusBannerHovered = false
-    /// The window's real scheme; the cabinet bar forces `.dark`, so popovers anchored in it restore this one.
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 0) {
-            cabinetBar
+            navigationBar
             workspace
             // The full log page already shows everything the strip would.
             if appState.selectedSection != .logs {
                 SigningActivityStrip(appState: appState)
             }
         }
-        // The cabinet bar replaces the hidden title bar, so the layout starts at the window's top edge.
+        // The navigation bar replaces the hidden title bar, so the layout starts at the window's top edge.
         .ignoresSafeArea(edges: .top)
         .onChange(of: appState.pendingBackupFile, initial: true) { _, url in
             if url != nil { appState.selectedSection = .backup }
-        }
-        .sheet(isPresented: $showAgentDiagnostics) {
-            AgentDiagnosticsView(appState: appState)
-        }
-        .sheet(isPresented: $showEnableTouchID) {
-            EnableTouchIDSheet(appState: appState)
-        }
-        .alert("启用全局接管？", isPresented: $confirmGlobalAgent) {
-            Button("取消", role: .cancel) {}
-            Button("启用全局接管", role: .destructive) { Task { await appState.setGlobalAgent(true) } }
-        } message: {
-            Text(globalAgentWarning)
-        }
-        .alert("生成并启用托管 SSH 配置？", isPresented: $appState.confirmWildcardActivation) {
-            Button("取消", role: .cancel) {}
-            Button("生成配置") { Task { await appState.toggleTakeover(true, allowWildcardActivation: true) } }
-        } message: {
-            Text("现有 SSH 配置中的通配 Include 会立即载入 keysentry.conf。")
         }
     }
 
@@ -64,7 +41,7 @@ struct MainWorkspaceView: View {
                 .font(.ksBody)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(Color.ksWarning.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.ksWarningFill, in: RoundedRectangle(cornerRadius: 8))
                 .padding(.horizontal, WorkspaceMetrics.pageInset)
                 .padding(.top, 12)
             }
@@ -137,16 +114,13 @@ struct MainWorkspaceView: View {
         .background(Color.ksCanvas)
     }
 
-    /// Full-width dark "key cabinet" bar that doubles as the (hidden) title bar.
-    private var cabinetBar: some View {
+    /// Full-width bar that doubles as the (hidden) title bar.
+    private var navigationBar: some View {
         HStack(spacing: 18) {
             HStack(spacing: 7) {
-                Image(systemName: "key.horizontal.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.ksBrass)
-                    .accessibilityHidden(true)
+                WorkspaceIcon(icon: "key.horizontal.fill", size: 22)
                 Text("KeySentry")
-                    .font(.system(size: 17, weight: .semibold, design: .serif))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Color.ksInk)
                     .accessibilityAddTraits(.isHeader)
             }
@@ -166,7 +140,7 @@ struct MainWorkspaceView: View {
                             .padding(.horizontal, 10)
                             .frame(minHeight: 28)
                     }
-                    .buttonStyle(CabinetTabStyle(selected: selected))
+                    .buttonStyle(NavigationTabStyle(selected: selected))
                     .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
                     .help("\(section.title)（⌘\(index + 1)）")
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
@@ -177,7 +151,7 @@ struct MainWorkspaceView: View {
             Spacer(minLength: 8)
 
             Button {
-                showAgentSettings.toggle()
+                openSettings()
             } label: {
                 HStack(spacing: 7) {
                     Circle()
@@ -190,10 +164,8 @@ struct MainWorkspaceView: View {
                 }
             }
             .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
-            .accessibilityHint("打开 SSH Agent 设置")
-            .popover(isPresented: $showAgentSettings, arrowEdge: .bottom) {
-                agentSettings.environment(\.colorScheme, colorScheme)
-            }
+            .help("打开设置（⌘,）")
+            .accessibilityHint("打开设置")
 
             Button {
                 Task { await appState.lockVault(reason: "已手动锁定保险库") }
@@ -210,146 +182,15 @@ struct MainWorkspaceView: View {
         .padding(.trailing, 14)
         .frame(height: 40)
         .frame(maxWidth: .infinity)
-        .background(Color.ksCabinet)
-        // The cabinet stays dark in both appearances; adaptive tokens inside resolve to their dark values.
-        .environment(\.colorScheme, .dark)
-    }
-
-    private var agentSettings: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            WorkspaceSheetHeader(title: "SSH Agent 设置", icon: "bolt.horizontal",
-                                 detail: "管理 SSH 客户端如何连接 KeySentry。")
-
-            if !appState.isAgentRunning {
-                HStack {
-                    Label("SSH Agent 未在运行，ssh 无法使用保险库中的密钥。", systemImage: "exclamationmark.circle")
-                        .font(.ksDetail)
-                        .foregroundStyle(Color.ksDanger)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button("重启 Agent") { Task { await appState.restartAgent() } }
-                        .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                }
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("生成托管 SSH 配置", isOn: Binding(
-                    get: { appState.hasManagedSSHConfig },
-                    set: { enabled in
-                        Task {
-                            await appState.toggleTakeover(enabled)
-                            if appState.confirmWildcardActivation { showAgentSettings = false }
-                        }
-                    }
-                ))
-                Text("由你决定是否将托管配置加入 SSH 的 Include。")
-                    .font(.ksDetail)
-                    .foregroundStyle(Color.ksMuted)
-                if appState.hasManagedSSHConfig {
-                    Button("复制 Include") { appState.copyManagedSSHInclude() }
-                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("将 KeySentry 用作默认 Agent", isOn: Binding(
-                    get: { appState.isGlobalAgentEnabled },
-                    set: { enabled in
-                        if enabled {
-                            appState.refreshAgentConflicts()
-                            showAgentSettings = false
-                            confirmGlobalAgent = true
-                        } else {
-                            Task { await appState.setGlobalAgent(false) }
-                        }
-                    }
-                ))
-                .disabled(!appState.hasManagedSSHConfig)
-                Text("为没有指定 Agent 的 SSH 连接提供 KeySentry。")
-                    .font(.ksDetail)
-                    .foregroundStyle(Color.ksMuted)
-            }
-
-            Divider()
-
-            Picker("保险库空闲锁定", selection: Binding(
-                get: { appState.idleLockMinutes },
-                set: { appState.setIdleLockMinutes($0) }
-            )) {
-                ForEach(AppState.idleLockChoices, id: \.self) { minutes in
-                    Text(minutes == 0 ? "关闭" : "\(minutes) 分钟").tag(minutes)
-                }
-            }
-
-            touchIDSetting
-
-            Toggle(appState.launchAtLoginStatus == .requiresApproval ? "登录时启动（待系统批准）" : "登录时启动",
-                   isOn: Binding(
-                       get: { appState.launchAtLoginStatus == .enabled || appState.launchAtLoginStatus == .requiresApproval },
-                       set: { appState.setLaunchAtLogin($0) }
-                   ))
-            Button("SSH Agent 自检…", systemImage: "stethoscope") {
-                appState.refreshManagedSSHConfigStatus()
-                showAgentSettings = false
-                showAgentDiagnostics = true
-            }
-            .buttonStyle(WorkspaceButtonStyle())
-        }
-        .toggleStyle(.switch)
-        .font(.ksBody)
-        .padding(24)
-        .frame(width: 384)
         .background(Color.ksSurface)
-    }
-
-    @ViewBuilder private var touchIDSetting: some View {
-        let availability = BiometricAvailability.current
-        VStack(alignment: .leading, spacing: 4) {
-            Toggle("使用 Touch ID 解锁", isOn: Binding(
-                get: { appState.isTouchIDUnlockEnabled },
-                set: { enabled in
-                    if enabled {
-                        // Enabling needs the master password, which a popover cannot hold reliably.
-                        showAgentSettings = false
-                        showEnableTouchID = true
-                    } else {
-                        Task { await appState.disableTouchIDUnlock() }
-                    }
-                }
-            ))
-            // Turning it off must stay possible even when the sensor is unavailable.
-            .disabled(!appState.isTouchIDUnlockEnabled && availability != .available)
-            if case let .unavailable(reason) = availability, !appState.isTouchIDUnlockEnabled {
-                Text(reason)
-                    .font(.ksDetail)
-                    .foregroundStyle(Color.ksMuted)
-            } else {
-                Text("每次启动 KeySentry 后，首次解锁仍需输入主密码。")
-                    .font(.ksDetail)
-                    .foregroundStyle(Color.ksMuted)
-            }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.ksLine).frame(height: 1).allowsHitTesting(false)
         }
-    }
-
-    private var globalAgentWarning: String {
-        var message = """
-        托管配置已载入时，未指定 Agent 的 SSH 连接将使用 KeySentry。保险库锁定或 KeySentry 停止运行时，依赖保险库密钥的连接可能失败。
-        """
-        if !appState.agentConflicts.isEmpty {
-            message += "\n\n检测到其他 Agent 配置\n"
-            message += appState.agentConflicts.map { "• \($0.location) · \($0.detail)" }.joined(separator: "\n")
-        }
-        if appState.launchAtLoginStatus != .enabled {
-            message += "\n\n可在 SSH Agent 设置中开启「登录时启动」。"
-        }
-        return message
     }
 }
 
-/// Section tab in the cabinet bar: the selected section is a solid brass tag, like the tag on a cabinet key.
-private struct CabinetTabStyle: ButtonStyle {
+/// Section tab in the navigation bar.
+private struct NavigationTabStyle: ButtonStyle {
     var selected: Bool
     @Environment(\.isFocused) private var isFocused
     @State private var hovering = false
@@ -357,13 +198,12 @@ private struct CabinetTabStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 6)
         configuration.label
-            .foregroundStyle(selected ? Color.ksOnAction : Color.ksInk)
+            .foregroundStyle(selected ? Color.ksAccent : Color.ksInk)
             .contentShape(shape)
             .background(background(isPressed: configuration.isPressed), in: shape)
             .overlay {
                 if isFocused {
-                    shape.strokeBorder(selected ? Color.ksOnAction.opacity(0.7) : Color.ksAccent, lineWidth: 2)
-                        .padding(selected ? 2 : 0)
+                    shape.strokeBorder(Color.ksAccent, lineWidth: 2)
                         .allowsHitTesting(false)
                 }
             }
@@ -371,7 +211,7 @@ private struct CabinetTabStyle: ButtonStyle {
     }
 
     private func background(isPressed: Bool) -> Color {
-        if selected { return isPressed ? .ksActionHover : .ksAction }
+        if selected { return .ksSelection }
         return hovering || isPressed ? .ksInset : .clear
     }
 }
@@ -447,7 +287,7 @@ struct SigningActivityStrip: View {
     private static let expandedLimit = 5
 
     var body: some View {
-        let entries = appState.auditEntries
+        let runs = SigningAuditRun.runs(from: appState.auditEntries, limit: expanded ? Self.expandedLimit : 1)
         VStack(spacing: 0) {
             Rectangle().fill(Color.ksLine).frame(height: 1).accessibilityHidden(true)
             HStack(spacing: 12) {
@@ -455,11 +295,11 @@ struct SigningActivityStrip: View {
                     .font(.ksLabel)
                     .foregroundStyle(Color.ksMuted)
                     .fixedSize()
-                if let latest = entries.first {
+                if let latest = runs.first {
                     if !expanded {
-                        SigningActivityRow(entry: latest, compact: true)
+                        SigningActivityRow(run: latest, compact: true)
                     } else {
-                        Text("最近 \(min(entries.count, Self.expandedLimit)) 次")
+                        Text("最近 \(runs.count) 项")
                             .font(.ksDetail)
                             .foregroundStyle(Color.ksMuted)
                     }
@@ -470,7 +310,7 @@ struct SigningActivityStrip: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                if !entries.isEmpty {
+                if !runs.isEmpty {
                     Button {
                         withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { expanded.toggle() }
                     } label: {
@@ -484,10 +324,10 @@ struct SigningActivityStrip: View {
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .frame(height: 42)
 
-            if expanded, !entries.isEmpty {
+            if expanded, !runs.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(entries.prefix(Self.expandedLimit)) { entry in
-                        SigningActivityRow(entry: entry, compact: false)
+                    ForEach(runs) { run in
+                        SigningActivityRow(run: run, compact: false)
                             .padding(.horizontal, WorkspaceMetrics.pageInset)
                             .frame(minHeight: 34)
                     }
@@ -501,12 +341,13 @@ struct SigningActivityStrip: View {
 }
 
 private struct SigningActivityRow: View {
-    let entry: SigningAuditEntry
+    let run: SigningAuditRun
     var compact: Bool
+
+    private var entry: SigningAuditEntry { run.latest }
 
     var body: some View {
         let detail = entry.parsedDetail
-        let allowed = entry.decision.wasAllowed
         HStack(spacing: 12) {
             WorkspaceSigningSource(name: detail.sourceDisplayName)
 
@@ -524,6 +365,9 @@ private struct SigningActivityRow: View {
                         .truncationMode(.middle)
                         .help(target)
                 }
+                if run.entries.count > 1 {
+                    Text("\(run.entries.count) 次").font(.ksDetail.monospacedDigit()).foregroundStyle(Color.ksMuted).fixedSize()
+                }
             }
             .layoutPriority(1)
 
@@ -540,7 +384,7 @@ private struct SigningActivityRow: View {
                     .lineLimit(1)
             }
 
-            Label(entry.decision.shortLabel, systemImage: allowed ? "checkmark.circle.fill" : "xmark.octagon.fill")
+            Label(entry.decision.shortLabel, systemImage: entry.decision.statusIcon)
                 .font(.ksDetail.weight(.semibold))
                 .foregroundStyle(entry.decision.statusColor)
                 .fixedSize()

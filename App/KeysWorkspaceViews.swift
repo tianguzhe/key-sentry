@@ -71,12 +71,12 @@ struct KeysWorkspaceView: View {
                                     detail: "可以生成新的 SSH 密钥，也可以把本机 ~/.ssh 里的私钥迁进来。",
                                     icon: "key")
                 {
-                    Button {
-                        appState.selectedSection = .migration
-                    } label: {
-                        Label("迁移本机密钥", systemImage: "arrow.right")
+                    HStack(spacing: 8) {
+                        Button("迁移本机密钥") { appState.selectedSection = .migration }
+                            .buttonStyle(WorkspaceButtonStyle())
+                        Button("生成密钥") { showGenerateSheet = true }
+                            .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                     }
-                    .buttonStyle(WorkspaceButtonStyle())
                 }
             } else {
                 HStack(spacing: 0) {
@@ -134,7 +134,10 @@ struct KeysWorkspaceView: View {
                                 appState.selectedKeyID = selected ? nil : key.id
                                 gridFocused = true
                             } label: {
-                                KeyTagCard(key: key, detail: hosts[key.id] ?? keyListDetail(for: key), selected: selected)
+                                KeyTagCard(key: key, detail: hosts[key.id] ?? keyListDetail(for: key),
+                                           backgroundGit: appState.backgroundGit.contains(key),
+                                           // One column left beside the drawer: show a list instead of tall cards.
+                                           compact: appState.selectedKeyID != nil && gridColumns == 1)
                             }
                             .buttonStyle(KeyTagButtonStyle(selected: selected))
                             .accessibilityAddTraits(selected ? [.isSelected] : [])
@@ -271,12 +274,12 @@ struct UnbackedKeysBanner: View {
                     .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                     .help("新增未备份的密钥或重新打开 KeySentry 后会再次提醒")
                 Button("去备份") { appState.selectedSection = .backup }
-                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    .buttonStyle(WorkspaceButtonStyle())
             }
             .font(.ksBody)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(Color.ksWarning.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            .background(Color.ksWarningFill, in: RoundedRectangle(cornerRadius: 8))
             .padding(.horizontal, WorkspaceMetrics.pageInset)
             .padding(.bottom, 12)
         }
@@ -314,60 +317,64 @@ private struct KeyCategoryPicker: View {
 private struct KeyTagCard: View {
     let key: ManagedSSHKey
     let detail: String
-    let selected: Bool
+    let backgroundGit: Bool
+    let compact: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ZStack(alignment: .topTrailing) {
-                VStack(spacing: 5) {
-                    Image(systemName: key.category.symbolName)
-                        .font(.system(size: 30, weight: .medium))
-                        .frame(height: 34)
-                        .accessibilityHidden(true)
-                    Text(key.category.label)
-                        .font(.ksLabel)
-                }
-                .foregroundStyle(Color.ksBrass)
-                .frame(maxWidth: .infinity, minHeight: 84)
-                if key.effectiveRisk >= .warning {
-                    RiskBadge(severity: key.effectiveRisk)
-                        .padding(9)
-                }
-            }
-            .background(Color.ksCabinet)
-            // Band is always dark, so status colors inside must resolve to their dark-scheme values.
-            .environment(\.colorScheme, .dark)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
+            HStack(spacing: 10) {
+                WorkspaceIcon(icon: key.category.symbolName, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: key.name)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Color.ksInk)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    if key.certificate != nil {
-                        Image(systemName: "checkmark.seal")
-                            .foregroundStyle(Color.ksAccent)
-                            .help("已关联 OpenSSH 证书")
-                            .accessibilityLabel("已关联证书")
-                    }
+                    Text(key.category.label)
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
                 }
-                Text(verbatim: detail)
-                    .font(.ksDetail)
-                    .foregroundStyle(Color.ksMuted)
-                    .lineLimit(1)
-                Text(lastUsedText)
-                    .font(.ksDetail)
-                    .foregroundStyle(Color.ksMuted)
-                    .lineLimit(1)
+                .lineLimit(1)
+                Spacer(minLength: 0)
+                if backgroundGit {
+                    Image(systemName: "bolt.circle")
+                        .foregroundStyle(Color.ksWarning)
+                        .help("自动放行 Git，锁定后仍可使用")
+                        .accessibilityLabel("自动放行 Git，锁定后仍可使用")
+                }
+                if key.certificate != nil {
+                    Image(systemName: "checkmark.seal")
+                        .foregroundStyle(Color.ksAccent)
+                        .help("已关联 OpenSSH 证书")
+                        .accessibilityLabel("已关联证书")
+                }
+                if key.effectiveRisk >= .warning {
+                    RiskBadge(severity: key.effectiveRisk).fixedSize()
+                }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, compact ? 8 : 12)
+
+            if !compact { usage }
         }
         .background(Color.ksSurface)
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
+    }
+
+    private var usage: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle().fill(Color.ksLine).frame(height: 1).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: detail)
+                    .foregroundStyle(Color.ksInk)
+                Text(lastUsedText)
+                    .foregroundStyle(Color.ksMuted)
+            }
+            .font(.ksDetail)
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     private var lastUsedText: String {
@@ -560,28 +567,7 @@ struct KeyDetailInspector: View {
                         .pickerStyle(.menu)
                         .fixedSize(horizontal: true, vertical: false)
 
-                        Toggle(isOn: Binding(
-                            get: { appState.backgroundGit.contains(key) },
-                            set: { enabled in
-                                appState.performWorkspaceTask {
-                                    await appState.setBackgroundGit(enabled, for: key)
-                                }
-                            }
-                        )) {
-                            Text("自动放行 Git 推送和拉取（包括锁定期间）")
-                                .fontWeight(.semibold)
-                                .foregroundStyle(Color.ksMochaRed)
-                        }
-                        .toggleStyle(.checkbox)
-                        .tint(Color.ksMochaRed)
-                        .environment(\.colorScheme, .dark)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color.ksMochaBase, in: RoundedRectangle(cornerRadius: 7))
-                        Text("仅本次运行有效。锁定后私钥仍保留在 Agent 内存中，退出后需重新开启。开启时，审批频率会收紧至 5 分钟，已有更严格的设置保持不变。")
-                            .font(.ksDetail)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        backgroundGitSetting
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -654,6 +640,35 @@ struct KeyDetailInspector: View {
         }
     }
 
+    private var backgroundGitSetting: some View {
+        let enabled = appState.backgroundGit.contains(key)
+        return HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("自动放行 Git 推送和拉取（包括锁定期间）")
+                    .font(.ksLabel)
+                    .foregroundStyle(Color.ksInk)
+                Text("仅本次运行有效。锁定后私钥仍保留在 Agent 内存中，退出后需重新开启。开启时，审批频率会收紧至 5 分钟，已有更严格的设置保持不变。")
+                    .font(.ksDetail)
+                    .foregroundStyle(Color.ksMuted)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Toggle("自动放行 Git 推送和拉取（包括锁定期间）", isOn: Binding(
+                get: { enabled },
+                set: { enabled in
+                    appState.performWorkspaceTask {
+                        await appState.setBackgroundGit(enabled, for: key)
+                    }
+                }
+            ))
+            .toggleStyle(.switch)
+            .labelsHidden()
+        }
+        .padding(12)
+        // Amber while on: the key stays usable after the vault locks, which should not look like a normal state.
+        .background(enabled ? Color.ksWarningFill : Color.ksInset, in: RoundedRectangle(cornerRadius: 8))
+    }
+
     private var policyBinding: Binding<Int> {
         Binding(
             get: {
@@ -699,7 +714,7 @@ struct CopyableKeyField: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 2)
                 .padding(.bottom, 9)
-                .background(Color.ksNavigation, in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.ksInset, in: RoundedRectangle(cornerRadius: 8))
             } else {
                 HStack(alignment: .center, spacing: 12) {
                     fieldLabel

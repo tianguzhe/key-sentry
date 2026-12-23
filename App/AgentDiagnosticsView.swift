@@ -9,7 +9,6 @@ struct AgentDiagnosticsView: View {
     @State private var hostID: UUID?
     @State private var status: LocalStatus?
     @State private var refreshCount = 0
-    @State private var confirmTakeover = false
 
     private struct LocalStatus: Sendable {
         let socket: String
@@ -104,17 +103,6 @@ struct AgentDiagnosticsView: View {
             }
             if !Task.isCancelled { status = result }
         }
-        .confirmationDialog("生成托管 SSH 配置？", isPresented: $confirmTakeover, titleVisibility: .visible) {
-            Button("生成配置") {
-                Task {
-                    await appState.toggleTakeover(true, allowWildcardActivation: true)
-                    refreshCount += 1
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("现有通配 Include 若匹配 keysentry.conf，生成后 SSH 会立即载入。否则请复制 Include，粘贴到 ~/.ssh/config 的第一行。")
-        }
     }
 
     @ViewBuilder
@@ -129,15 +117,16 @@ struct AgentDiagnosticsView: View {
                 passed: config.includesManagedConfig)
             if config.managedFile != .foreign, !config.managedConfigExists || appState.configSyncError != nil {
                 if let error = appState.configSyncError { row("同步结果", detail: error, passed: false) }
-                let wasEnabled = appState.hasManagedSSHConfig || config.managedConfigExists
-                Button(wasEnabled ? "重试同步" : "生成托管配置…") {
-                    if appState.hasManagedSSHConfig { syncConfiguration() } else { confirmTakeover = true }
+                if appState.hasManagedSSHConfig {
+                    Button("重试同步", action: syncConfiguration)
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .disabled(!appState.isUnlocked)
+                } else {
+                    ConnectSSHButton(appState: appState) { refreshCount += 1 }
                 }
-                .buttonStyle(WorkspaceButtonStyle())
-                .disabled(!appState.isUnlocked)
             }
             if config.managedConfigExists, !config.includesManagedConfig {
-                // Already added but in the wrong place: copying it again would not help, so point at the line.
+                // Already added but in the wrong place: point at the line, and offer to add one that covers every host.
                 ForEach(status.misplacedIncludes) { include in
                     row("Include 位置 · \(include.location)", detail: include.detail, passed: false)
                     if let source = include.sourceURL {
@@ -146,9 +135,7 @@ struct AgentDiagnosticsView: View {
                             .accessibilityHint(include.location)
                     }
                 }
-                Button("复制 Include") { appState.copyManagedSSHInclude() }
-                    .buttonStyle(WorkspaceButtonStyle())
-                    .help("粘贴到 ~/.ssh/config 的第一行，任何 Host 段之前。")
+                ConnectSSHButton(appState: appState) { refreshCount += 1 }
             }
             if selectedHost != nil {
                 switch config.selection {

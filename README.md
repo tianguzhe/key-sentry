@@ -40,13 +40,15 @@
 
 1. 下载或自行构建 `KeySentry.app`（见下文），首次启动时创建主密码。**主密码无法找回**，创建后请尽快在「备份与导出」中导出一份备份。
 2. 在「零明文迁移」中迁入 `~/.ssh` 里已有的私钥，或在「密钥与证书」中生成新密钥。
-3. 打开顶部「SSH Agent 设置」，开启「生成托管 SSH 配置」，点击「复制 Include」，把复制的这一行粘贴到 `~/.ssh/config` 的**第一行**（任何 `Host` 段之前）：
+3. 点击顶部的 Agent 状态（或按 ⌘,）打开设置，点「接入 SSH…」。核对预览后点「备份并写入」，KeySentry 会备份 `~/.ssh/config`，并在开头添加这一行：
 
    ```sshconfig
    Include ~/.ssh/config.d/keysentry.conf
    ```
 
-4. 照常使用 `ssh` / `git`，签名请求会出现在审批弹窗和签名记录中。连接异常时可在「SSH Agent 设置 › SSH Agent 自检」中排查。
+   如果该文件由其他工具管理（如 Nix）而无法直接修改，请按提示手动添加到**第一行**（任何 `Host` 段之前）。
+
+4. 照常使用 `ssh` / `git`，签名请求会出现在审批弹窗和签名记录中。连接异常时可在「设置（⌘,）› SSH Agent 自检」中排查。
 
 ### 用 age 解密
 
@@ -68,7 +70,7 @@
 
 ### SSH 配置的写入范围
 
-KeySentry 只写入 `~/.ssh/config.d/keysentry.conf`，不改动你的 `~/.ssh/config`。关闭「生成托管 SSH 配置」会删除该文件；若要完全还原，再从 `~/.ssh/config` 中删掉那行 `Include`。
+KeySentry 的配置都写在 `~/.ssh/config.d/keysentry.conf`。对你自己的 `~/.ssh/config`，只会在你确认预览后于开头添加一行 `Include`，写入前先备份为 `~/.ssh/config.keysentry-backup-*`。在设置中点「停用…」会移除这一行并删除托管配置；手动添加的 `Include` 需自行删除。
 
 ## 文件位置
 

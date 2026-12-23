@@ -68,7 +68,7 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
 
 /// Generates KeySentry's configuration and public selectors. The user controls inclusion in their SSH config.
 public enum SSHConfigManager {
-    private static let maxConfigFileBytes = 1_048_576
+    static let maxConfigFileBytes = 1_048_576
     private static let managedHeader = "# Managed by KeySentry — 请勿手工修改本文件（卸载时直接删除即可）"
 
     public static func parseExistingHosts(from configURL: URL = KeySentryPaths.sshConfigURL) -> [ParsedSSHHostEntry] {
@@ -325,6 +325,19 @@ public enum SSHConfigManager {
     public static func hasWildcardManagedInclude(sshDirectory: URL = KeySentryPaths.sshDirectory) throws -> Bool {
         let records = try configRecords(from: sshDirectory.appendingPathComponent("config"), includeManaged: false)
         return hasWildcardManagedInclude(in: records, sshDirectory: sshDirectory)
+    }
+
+    /// Whether an Include of the managed snippet applies to every host. Unlike `managedConfigStatus`, this looks only
+    /// at the line itself, so it also recognizes one whose snippet has not been generated yet.
+    static func hasGlobalManagedInclude(sshDirectory: URL) throws -> Bool {
+        let managed = sshDirectory.appendingPathComponent("config.d/keysentry.conf").resolvingSymlinksInPath().path
+        let global = try configRecords(from: sshDirectory.appendingPathComponent("config"), includeManaged: false)
+            .filter { $0.keyword == "include" && $0.applies(to: "") }
+        return hasWildcardManagedInclude(in: global, sshDirectory: sshDirectory) || global.flatMap(\.values).contains { token in
+            let expanded = expandTilde(token)
+            let path = expanded.hasPrefix("/") ? expanded : sshDirectory.path + "/" + expanded
+            return URL(fileURLWithPath: path).resolvingSymlinksInPath().path == managed
+        }
     }
 
     private static func hasWildcardManagedInclude(in records: [ConfigRecord], sshDirectory: URL) -> Bool {
@@ -731,7 +744,7 @@ public enum SSHConfigManager {
         }
     }
 
-    private static func validateManagedDirectory(_ url: URL) throws {
+    static func validateManagedDirectory(_ url: URL) throws {
         var info = stat()
         guard lstat(url.path, &info) != 0 else {
             guard info.st_mode & S_IFMT == S_IFDIR else {

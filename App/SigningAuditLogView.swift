@@ -12,6 +12,7 @@ struct SigningAuditLogView: View {
     @State private var searchText = ""
     @State private var filter = OutcomeFilter.all
     @State private var expandedIDs: Set<UUID> = []
+    @State private var expandedRunIDs: Set<UUID> = []
     @State private var exportError: String?
     @State private var hostDraft: AuditHostDraft?
     @State private var hostDraftReference: String?
@@ -26,6 +27,8 @@ struct SigningAuditLogView: View {
     private enum OutcomeFilter: String, CaseIterable, Identifiable {
         case all = "全部"
         case allowed = "已放行"
+        /// Allowed without anyone confirming: the subset of `allowed` the user never saw a prompt for.
+        case automatic = "自动放行"
         case denied = "已拒绝"
 
         var id: Self { self }
@@ -34,6 +37,7 @@ struct SigningAuditLogView: View {
             switch self {
             case .all: "list.bullet"
             case .allowed: "checkmark.circle"
+            case .automatic: "bolt.circle"
             case .denied: "xmark.circle"
             }
         }
@@ -42,6 +46,7 @@ struct SigningAuditLogView: View {
             switch self {
             case .all: .ksAccent
             case .allowed: .ksSuccess
+            case .automatic: .ksInfo
             case .denied: .ksDanger
             }
         }
@@ -50,6 +55,7 @@ struct SigningAuditLogView: View {
             switch self {
             case .all: true
             case .allowed: decision.wasAllowed
+            case .automatic: decision == .approvedAuto
             case .denied: !decision.wasAllowed
             }
         }
@@ -89,10 +95,22 @@ struct SigningAuditLogView: View {
         }
     }
 
+    /// One line of the list: a single request, or a run of identical automatic ones.
+    private struct RowRun: Identifiable {
+        let id: UUID
+        let rows: [PreparedRow]
+        var latest: PreparedRow { rows[0] }
+        var timeRange: String {
+            let from = WorkspaceFormat.time(rows[rows.count - 1].entry.timestamp), to = WorkspaceFormat.time(latest.entry.timestamp)
+            return from == to ? to : "\(from)–\(to)"
+        }
+    }
+
     private struct DayGroup: Identifiable {
         let day: Date
         let title: String
-        let rows: [PreparedRow]
+        let count: Int
+        let runs: [RowRun]
         var id: Date { day }
     }
 
@@ -102,6 +120,7 @@ struct SigningAuditLogView: View {
         var todayCount = 0
         var matchedCount = 0
         var allowedCount = 0
+        var automaticCount = 0
         var deniedCount = 0
         var filteredEntries: [SigningAuditEntry] = []
         var filteredIDs: Set<UUID> = []
@@ -124,17 +143,15 @@ struct SigningAuditLogView: View {
             let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             let matches = query.isEmpty ? allRows : allRows.filter { $0.matches(query: query) }
             matchedCount = matches.count
-            var allowed = 0
-            for row in matches where row.entry.decision.wasAllowed {
-                allowed += 1
-            }
-            allowedCount = allowed
-            deniedCount = matchedCount - allowed
+            allowedCount = matches.count { $0.entry.decision.wasAllowed }
+            automaticCount = matches.count { $0.entry.decision == .approvedAuto }
+            deniedCount = matchedCount - allowedCount
 
             let visibleRows = filter == .all ? matches : matches.filter { filter.matches($0.entry.decision) }
             filteredEntries = visibleRows.map(\.entry)
             filteredIDs = Set(visibleRows.map(\.id))
 
+            let rowsByID = Dictionary(visibleRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             var order: [Date] = []
             var buckets: [Date: [PreparedRow]] = [:]
             for row in visibleRows {
@@ -148,7 +165,10 @@ struct SigningAuditLogView: View {
             let now = Date()
             groups = order.compactMap { day in
                 guard let items = buckets[day] else { return nil }
-                return DayGroup(day: day, title: SigningAuditLogView.daySectionTitle(for: day, now: now, calendar: calendar), rows: items)
+                let runs = SigningAuditRun.runs(from: items.map(\.entry), calendar: calendar)
+                    .map { run in RowRun(id: run.id, rows: run.entries.compactMap { rowsByID[$0.id] }) }
+                return DayGroup(day: day, title: SigningAuditLogView.daySectionTitle(for: day, now: now, calendar: calendar),
+                                count: items.count, runs: runs)
             }
         }
 
@@ -156,6 +176,7 @@ struct SigningAuditLogView: View {
             switch option {
             case .all: matchedCount
             case .allowed: allowedCount
+            case .automatic: automaticCount
             case .denied: deniedCount
             }
         }
@@ -187,13 +208,13 @@ struct SigningAuditLogView: View {
     var body: some View {
         let entries = derived.filteredEntries
         let groups = derived.groups
-        let visibleExpanded = expandedIDs.intersection(derived.filteredIDs)
+        let visibleExpanded = expandedIDs.union(expandedRunIDs).intersection(derived.filteredIDs)
         let ageIdentityIDs = Set(appState.payload.ageIdentities.map(\.id))
         let existingKeyIDs = ageIdentityIDs.union(appState.payload.keys.map(\.id))
 
         VStack(spacing: 0) {
             WorkspacePageHeader(title: "签名记录", subtitle: headerSubtitle) {
-                Menu {
+                WorkspaceMenu("导出与验证", icon: "checkmark.seal") {
                     Button("导出筛选结果（CSV）…") { export(entries, as: .csv) }
                         .disabled(entries.isEmpty)
                     Button("导出筛选结果（JSON）…") { export(entries, as: .json) }
@@ -205,13 +226,12 @@ struct SigningAuditLogView: View {
                     Button("复制验签公钥（PEM）") {
                         appState.performWorkspaceTask { await appState.copyAuditAttestationPublicKey() }
                     }
-                } label: {
-                    Label("导出与验证", systemImage: "checkmark.seal")
                 }
                 if !visibleExpanded.isEmpty {
                     Button {
                         withAnimation(.snappy(duration: 0.2)) {
                             expandedIDs.removeAll()
+                            expandedRunIDs.removeAll()
                         }
                     } label: {
                         Label("收起全部", systemImage: "rectangle.compress.vertical")
@@ -238,19 +258,12 @@ struct SigningAuditLogView: View {
                     let notRouted = empty && !appState.isTakeoverEnabled
                     WorkspaceEmptyState(title: empty ? "暂无签名记录" : "没有匹配的记录",
                                         detail: notRouted
-                                            ? "SSH 还没有使用 KeySentry，所以不会产生签名记录。生成托管配置，并把 Include 粘贴到 ~/.ssh/config 的第一行后，签名会显示在这里。"
+                                            ? "SSH 还没有使用 KeySentry，所以不会产生签名记录。接入后，签名会显示在这里。"
                                             : (empty ? "SSH 或 Git 通过 KeySentry Agent 签名后，结果会显示在这里。" : "可以清除搜索词或切换结果筛选。"),
                                         icon: "list.bullet.rectangle")
                     {
                         if notRouted {
-                            if appState.hasManagedSSHConfig {
-                                Button("复制 Include") { appState.copyManagedSSHInclude() }
-                                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                            } else {
-                                Button("生成托管配置") { Task { await appState.toggleTakeover(true) } }
-                                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                                    .disabled(!appState.isUnlocked)
-                            }
+                            ConnectSSHButton(appState: appState, kind: .primary)
                         }
                     }
                 } else {
@@ -259,60 +272,18 @@ struct SigningAuditLogView: View {
                             LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
                                 ForEach(groups) { group in
                                     Section {
-                                        ForEach(group.rows) { row in
-                                            let entry = row.entry
-                                            let isExpanded = expandedIDs.contains(entry.id)
-                                            let draft = isExpanded ? appState.payload.hostDraft(from: entry, defaultUser: NSUserName()) : nil
-                                            let keyExists = entry.keyID.map { existingKeyIDs.contains($0) } ?? false
-
-                                            AuditLogEntryRow(
-                                                row: row,
-                                                isExpanded: isExpanded,
-                                                canInspectKey: keyExists,
-                                                onToggle: {
-                                                    withAnimation(.snappy(duration: 0.2)) {
-                                                        if isExpanded {
-                                                            expandedIDs.remove(entry.id)
-                                                        } else {
-                                                            expandedIDs.insert(entry.id)
-                                                        }
-                                                    }
-                                                },
-                                                onInspectKey: {
-                                                    guard let keyID = entry.keyID else { return }
-                                                    if ageIdentityIDs.contains(keyID) {
-                                                        appState.selectedAgeIdentityID = keyID
-                                                        appState.selectedKeysTab = .age
-                                                    } else {
-                                                        appState.selectedKeyID = keyID
-                                                    }
-                                                    appState.selectedSection = .keys
-                                                },
-                                                onAddHost: draft.map { candidate in
-                                                    {
-                                                        appState.noteVaultActivity()
-                                                        let reference = entry.usesDefaultSSHConfig == true
-                                                            ? SSHConfigManager.approvalHost(for: candidate.originalHost, allowLiteralDestination: true) : nil
-                                                        let original = "原记录中的目标为 \(candidate.originalHost)。"
-                                                        hostDraftReference = original + (reference.map {
-                                                            "当前 SSH 配置参考 \($0.hostName)（端口 \($0.port)）。请核对后填写。"
-                                                        } ?? "请根据原连接核对并填写服务器地址和端口。")
-                                                        hostDraft = candidate
-                                                    }
-                                                },
-                                                onCopyAttestation: {
-                                                    appState.performWorkspaceTask { await appState.copyAuditAttestationReceipt(for: entry) }
-                                                }
-                                            )
-                                            .id(entry.id)
-
-                                            if entry.id != group.rows.last?.id {
-                                                Divider()
-                                                    .padding(.leading, 58)
+                                        ForEach(group.runs) { run in
+                                            if run.rows.count == 1 {
+                                                entryRow(run.latest, ageIdentityIDs: ageIdentityIDs, existingKeyIDs: existingKeyIDs)
+                                            } else {
+                                                runRows(run, ageIdentityIDs: ageIdentityIDs, existingKeyIDs: existingKeyIDs)
+                                            }
+                                            if run.id != group.runs.last?.id {
+                                                Divider().padding(.horizontal, 16)
                                             }
                                         }
                                     } header: {
-                                        dayHeader(title: group.title, count: group.rows.count)
+                                        dayHeader(title: group.title, count: group.count)
                                     }
                                 }
                             }
@@ -347,6 +318,9 @@ struct SigningAuditLogView: View {
                     derived.rebuildFiltered(searchText: "", filter: .all)
                 }
                 expandedIDs.insert(id)
+                if let run = derived.groups.lazy.flatMap(\.runs).first(where: { $0.rows.contains { $0.id == id } }), run.rows.count > 1 {
+                    expandedRunIDs.insert(run.id)
+                }
             }
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .workspaceSurface(cornerRadius: 10)
@@ -388,13 +362,78 @@ struct SigningAuditLogView: View {
                     .font(.ksDetail.monospacedDigit())
                     .foregroundStyle(Color.ksMuted.opacity(0.85))
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, 16)
             .padding(.vertical, 7)
             .background(Color.ksInset)
 
             Rectangle()
                 .fill(Color.ksLine.opacity(0.6))
                 .frame(height: 1)
+        }
+    }
+
+    private func entryRow(_ row: PreparedRow, ageIdentityIDs: Set<UUID>, existingKeyIDs: Set<UUID>) -> some View {
+        let entry = row.entry
+        let isExpanded = expandedIDs.contains(entry.id)
+        let draft = isExpanded ? appState.payload.hostDraft(from: entry, defaultUser: NSUserName()) : nil
+        let keyExists = entry.keyID.map { existingKeyIDs.contains($0) } ?? false
+
+        return AuditLogEntryRow(
+            row: row,
+            isExpanded: isExpanded,
+            canInspectKey: keyExists,
+            onToggle: {
+                withAnimation(.snappy(duration: 0.2)) {
+                    if isExpanded {
+                        expandedIDs.remove(entry.id)
+                    } else {
+                        expandedIDs.insert(entry.id)
+                    }
+                }
+            },
+            onInspectKey: {
+                guard let keyID = entry.keyID else { return }
+                if ageIdentityIDs.contains(keyID) {
+                    appState.selectedAgeIdentityID = keyID
+                    appState.selectedKeysTab = .age
+                } else {
+                    appState.selectedKeyID = keyID
+                }
+                appState.selectedSection = .keys
+            },
+            onAddHost: draft.map { candidate in
+                {
+                    appState.noteVaultActivity()
+                    let reference = entry.usesDefaultSSHConfig == true
+                        ? SSHConfigManager.approvalHost(for: candidate.originalHost, allowLiteralDestination: true) : nil
+                    let original = "原记录中的目标为 \(candidate.originalHost)。"
+                    hostDraftReference = original + (reference.map {
+                        "当前 SSH 配置参考 \($0.hostName)（端口 \($0.port)）。请核对后填写。"
+                    } ?? "请根据原连接核对并填写服务器地址和端口。")
+                    hostDraft = candidate
+                }
+            },
+            onCopyAttestation: {
+                appState.performWorkspaceTask { await appState.copyAuditAttestationReceipt(for: entry) }
+            }
+        )
+        .id(entry.id)
+    }
+
+    @ViewBuilder
+    private func runRows(_ run: RowRun, ageIdentityIDs: Set<UUID>, existingKeyIDs: Set<UUID>) -> some View {
+        let isExpanded = expandedRunIDs.contains(run.id)
+        AuditLogEntryRow(row: run.latest, isExpanded: isExpanded, canInspectKey: false, onToggle: {
+            withAnimation(.snappy(duration: 0.2)) {
+                if isExpanded { expandedRunIDs.remove(run.id) } else { expandedRunIDs.insert(run.id) }
+            }
+        }, onInspectKey: {}, onAddHost: nil, onCopyAttestation: {}, repeats: (run.rows.count, run.timeRange))
+        if isExpanded {
+            ForEach(run.rows) { row in
+                entryRow(row, ageIdentityIDs: ageIdentityIDs, existingKeyIDs: existingKeyIDs)
+                    .padding(.leading, 20)
+                    .background(Color.ksInset.opacity(0.45))
+            }
         }
     }
 
@@ -455,6 +494,8 @@ private struct AuditLogEntryRow: View {
     let onInspectKey: () -> Void
     let onAddHost: (() -> Void)?
     let onCopyAttestation: () -> Void
+    /// Set when the row stands for a run of identical requests; expanding it reveals the individual rows below.
+    var repeats: (count: Int, timeRange: String)?
 
     @State private var isHovered = false
     @State private var copiedField: String?
@@ -468,7 +509,7 @@ private struct AuditLogEntryRow: View {
 
     private var iconTint: Color {
         if !entry.decision.wasAllowed || detail.isForwarded { return .ksDanger }
-        return .ksAccent
+        return .ksMuted
     }
 
     private var badgeIcon: String {
@@ -512,6 +553,16 @@ private struct AuditLogEntryRow: View {
                                     .help(target)
                             }
 
+                            if let repeats {
+                                Text("\(repeats.count) 次")
+                                    .font(.ksDetail.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(Color.ksMuted)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.ksInset, in: Capsule())
+                                    .fixedSize()
+                            }
+
                             if detail.isForwarded {
                                 Text("Agent 转发")
                                     .font(.system(size: 10, weight: .semibold))
@@ -547,16 +598,17 @@ private struct AuditLogEntryRow: View {
                     HStack(spacing: 12) {
                         WorkspacePill(
                             title: entry.decision.shortLabel,
-                            icon: entry.decision.wasAllowed ? "checkmark.circle" : "xmark.circle",
+                            icon: entry.decision.statusIcon,
                             color: entry.decision.statusColor
                         )
                         .fixedSize()
 
-                        Text(shortTimeText)
+                        Text(repeats?.timeRange ?? shortTimeText)
                             .font(.ksDetail.monospacedDigit())
                             .foregroundStyle(Color.ksMuted)
-                            .frame(minWidth: 56, alignment: .trailing)
-                            .help(fullTimestampText)
+                            .fixedSize()
+                            .frame(minWidth: 80, alignment: .trailing)
+                            .help(repeats == nil ? fullTimestampText : "最近一次：\(fullTimestampText)")
 
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
@@ -573,10 +625,10 @@ private struct AuditLogEntryRow: View {
             .buttonStyle(.plain)
             .background(rowBackground)
             .onHover { isHovered = $0 }
-            .accessibilityLabel("来源 \(detail.sourceDisplayName)，\(actionTitle)，\(detail.primaryTarget ?? "")，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(fullTimestampText)")
+            .accessibilityLabel("来源 \(detail.sourceDisplayName)，\(actionTitle)，\(detail.primaryTarget ?? "")，密钥 \(entry.keyName)，\(entry.decision.shortLabel)，\(repeats.map { "共 \($0.count) 次，最近一次 " } ?? "")\(fullTimestampText)")
             .accessibilityHint(isExpanded ? "点击收起详细信息" : "点击展开详细信息")
 
-            if isExpanded {
+            if isExpanded, repeats == nil {
                 expandedDetailCard
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
@@ -779,8 +831,7 @@ private struct AuditLogEntryRow: View {
                 .strokeBorder(Color.ksLine)
                 .allowsHitTesting(false)
         }
-        .padding(.leading, 58)
-        .padding(.trailing, 16)
+        .padding(.horizontal, 16)
         .padding(.top, 2)
         .padding(.bottom, 12)
         .background(Color.ksSelection.opacity(0.10))
@@ -891,7 +942,13 @@ private struct AuditTagFlowLayout: Layout {
 
 extension SigningDecision {
     var statusColor: Color {
-        if self == .approvedAuto { return .ksMochaRed }
+        // Allowed without anyone confirming: neither the green of a human approval nor the red of a refusal.
+        if self == .approvedAuto { return .ksInfo }
         return wasAllowed ? .ksSuccess : .ksDanger
+    }
+
+    var statusIcon: String {
+        if self == .approvedAuto { return "bolt.circle" }
+        return wasAllowed ? "checkmark.circle" : "xmark.circle"
     }
 }

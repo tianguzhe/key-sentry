@@ -512,7 +512,7 @@ struct KeyRotationProgressCard: View {
             }
         }
         .padding(10)
-        .background(Color.ksWarning.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .background(Color.ksWarningFill, in: RoundedRectangle(cornerRadius: 8))
     }
 
     @ViewBuilder

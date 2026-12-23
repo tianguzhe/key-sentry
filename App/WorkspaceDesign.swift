@@ -3,34 +3,32 @@ import KeySentryAgent
 import KeySentryCore
 import SwiftUI
 
-/// "Key cabinet" palette: cool brushed-steel chrome, a dark blued-steel sidebar, and brass as the only brand hue.
-/// Brass is kept olive-yellow (hue ~41°) so it never reads as the orange warning (hue ~24°) or the red danger state;
-/// status colors (success/warning/danger/info) stay the only other chromatic colors in the UI.
+/// Graphite-and-gold palette taken from the app icon. Each hue has one job: neutral greys for surfaces, ink blue for
+/// anything interactive or selected, gold only for brand marks (`ksBrass` on `ksCabinet`), and the status colors only
+/// for status. Keep gold out of controls: it is too close to the amber warning to carry meaning.
 extension Color {
-    static let ksCanvas = adaptive(0xE8EBED, 0x111417)
-    static let ksSurface = adaptive(0xFAFBFB, 0x1A1E22)
-    /// Highlighted key-material fields (fingerprints, public keys): a faint brass-paper tint.
-    static let ksNavigation = adaptive(0xF6F1E4, 0x241F16)
-    static let ksInset = adaptive(0xEEF1F3, 0x23282D)
-    static let ksLine = adaptive(0xC9CFD4, 0x343A41, increasedContrast: (0x7A838C, 0x8A939C))
-    static let ksInk = adaptive(0x172029, 0xE6EAED, increasedContrast: (0x0B1117, 0xFFFFFF))
-    static let ksMuted = adaptive(0x4F5A64, 0xA3ADB6, increasedContrast: (0x37414A, 0xD2D9DF))
-    /// Brass for text, glyphs and focus rings (darkened in light mode to keep >= 5:1 on every surface).
-    static let ksAccent = adaptive(0x7A5A12, 0xE0BC6A, increasedContrast: (0x5C430B, 0xF0D290))
-    static let ksSelection = adaptive(0xF2E8D0, 0x3A3121, increasedContrast: (0xEBDDB8, 0x4A3E27))
-    /// Brass fill for primary actions; always paired with `ksOnAction` (dark ink), never white text.
-    static let ksAction = adaptive(0xC8962E, 0xD6A945)
-    static let ksActionHover = adaptive(0xB8862A, 0xE2B85A)
-    static let ksOnAction = Color(nsColor: NSColor(srgbRed: 23.0 / 255, green: 18.0 / 255, blue: 10.0 / 255, alpha: 1))
-    /// Sidebar / key-cabinet panel. The sidebar is rendered with a forced dark color scheme, so only the dark value
-    /// is visible there; the light value is used for small cabinet tiles (`WorkspaceIcon`) on light surfaces.
-    static let ksCabinet = adaptive(0x1B2731, 0x0C141B)
-    static let ksBrass = adaptive(0xD6A945, 0xD6A945)
-    static let ksWarning = adaptive(0xA84300, 0xFF9E5E)
-    static let ksMochaRed = adaptive(0xF38BA8, 0xF38BA8)
-    static let ksMochaBase = adaptive(0x1E1E2E, 0x1E1E2E)
-    static let ksDanger = adaptive(0xB1241C, 0xFF8F86)
-    static let ksInfo = adaptive(0x2A5A8E, 0x9DC3F2)
+    static let ksCanvas = adaptive(0xF3F4F6, 0x15181C)
+    static let ksSurface = adaptive(0xFFFFFF, 0x1D2126)
+    static let ksInset = adaptive(0xEEF0F3, 0x282D34)
+    static let ksLine = adaptive(0xDCE0E5, 0x363C45, increasedContrast: (0x7A838C, 0x8A939C))
+    static let ksInk = adaptive(0x1A1F26, 0xE8EBEF, increasedContrast: (0x0B1117, 0xFFFFFF))
+    static let ksMuted = adaptive(0x59636F, 0xA3ACB7, increasedContrast: (0x37414A, 0xD2D9DF))
+    /// Ink blue for links, selected text and focus rings.
+    static let ksAccent = adaptive(0x265C96, 0x8FBDEE, increasedContrast: (0x17416F, 0xBBD8F7))
+    static let ksSelection = adaptive(0xE4EDF7, 0x26384D, increasedContrast: (0xCFE0F2, 0x31496A))
+    /// Fill for primary actions and switches; always paired with `ksOnAction` (white).
+    static let ksAction = adaptive(0x2B629E, 0x3570AC)
+    static let ksActionHover = adaptive(0x234F80, 0x2C5F94)
+    static let ksOnAction = adaptive(0xFFFFFF, 0xFFFFFF)
+    /// Graphite backing for brand marks: icon tiles and the unlock screen's panel.
+    static let ksCabinet = adaptive(0x20242A, 0x111317)
+    static let ksBrass = adaptive(0xDDB255, 0xDDB255)
+    static let ksWarning = adaptive(0x8F5200, 0xF0B35A)
+    /// Opaque backing for warning notices: a translucent amber turns brown over the grey canvas.
+    static let ksWarningFill = adaptive(0xFEF4DF, 0x33291A)
+    static let ksDanger = adaptive(0xB3261E, 0xFF9189)
+    /// Teal, so informational labels stay distinct from the blue of interactive elements.
+    static let ksInfo = adaptive(0x1B6573, 0x7CC8D6)
     static let ksSuccess = adaptive(0x1C6A45, 0x7ED6A8)
 
     private static func adaptive(_ light: UInt32, _ dark: UInt32, increasedContrast: (UInt32, UInt32)? = nil) -> Color {
@@ -53,9 +51,8 @@ extension Color {
 }
 
 extension Font {
-    // Titles use New York (system serif) like an engraved plate; everything else stays SF for legibility.
-    static let ksTitle = Font.system(size: 27, weight: .semibold, design: .serif)
-    static let ksHeading = Font.system(size: 19, weight: .semibold, design: .serif)
+    static let ksTitle = Font.system(size: 22, weight: .semibold)
+    static let ksHeading = Font.system(size: 17, weight: .semibold)
     static let ksSectionTitle = Font.system(size: 14, weight: .semibold)
     static let ksBody = Font.system(size: 13)
     static let ksDetail = Font.system(size: 12)
@@ -116,7 +113,7 @@ extension View {
         return background {
             shape
                 .fill(Color.ksSurface)
-                .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
+                .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
         }
         .overlay { shape.strokeBorder(Color.ksLine).allowsHitTesting(false) }
     }
@@ -218,6 +215,8 @@ private struct WorkspaceInputFrame: ViewModifier {
 struct WorkspaceButtonStyle: ButtonStyle {
     enum Kind {
         case primary, secondary, quiet, destructive
+        /// The chosen option of a segmented control: tinted, so it never competes with the page's primary button.
+        case selected
     }
 
     var kind: Kind = .secondary
@@ -249,6 +248,7 @@ struct WorkspaceButtonStyle: ButtonStyle {
         case .primary: return .ksOnAction
         case .secondary, .quiet: return .ksInk
         case .destructive: return .ksDanger
+        case .selected: return .ksAccent
         }
     }
 
@@ -257,6 +257,7 @@ struct WorkspaceButtonStyle: ButtonStyle {
         switch kind {
         case .primary: return isHovered ? .ksActionHover : .ksAction
         case .quiet: return isHovered && isEnabled ? .ksInset : .clear
+        case .selected: return .ksSelection
         case .secondary, .destructive: return isHovered && isEnabled ? .ksInset : .ksSurface
         }
     }
@@ -266,7 +267,10 @@ struct WorkspaceButtonStyle: ButtonStyle {
     }
 
     private var border: Color {
-        kind == .primary || kind == .quiet ? .clear : .ksLine
+        switch kind {
+        case .primary, .quiet, .selected: .clear
+        case .secondary, .destructive: .ksLine
+        }
     }
 }
 
@@ -311,7 +315,7 @@ struct WorkspaceSegmentedControl<Value: Hashable>: View {
                 } label: {
                     Text(label(value)).lineLimit(1).fixedSize()
                 }
-                .buttonStyle(WorkspaceButtonStyle(kind: selection == value ? .primary : .quiet))
+                .buttonStyle(WorkspaceButtonStyle(kind: selection == value ? .selected : .quiet))
                 .focused($focused, equals: value)
                 .accessibilityAddTraits(selection == value ? [.isSelected] : [])
             }
@@ -443,7 +447,8 @@ struct WorkspacePill: View {
 struct WorkspaceSigningSource: View {
     let name: String
 
-    static let columnWidth: CGFloat = 156
+    private static let minColumnWidth: CGFloat = 156
+    private static let maxColumnWidth: CGFloat = 280
 
     var body: some View {
         HStack(spacing: 8) {
@@ -453,10 +458,11 @@ struct WorkspaceSigningSource: View {
                 .foregroundStyle(Color.ksInk)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Color.ksNavigation, in: RoundedRectangle(cornerRadius: 7))
-        .frame(width: Self.columnWidth, alignment: .leading)
+        // Sized from the container, not the name, so every row's column has the same width.
+        .containerRelativeFrame(.horizontal, alignment: .leading) { width, _ in
+            min(Self.maxColumnWidth, max(Self.minColumnWidth, width * 0.17))
+        }
+        .help(name)
         .accessibilityLabel("来源 \(name)")
     }
 }
@@ -530,7 +536,7 @@ enum SigningSourceIcons {
     }
 }
 
-/// A brass glyph on a small blued-steel "cabinet" tile, echoing the sidebar.
+/// A gold glyph on a small graphite tile, echoing the app icon.
 struct WorkspaceIcon: View {
     let icon: String
     var size: CGFloat = 34
