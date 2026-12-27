@@ -94,23 +94,20 @@ KeySentry 的配置都写在 `~/.ssh/config.d/keysentry.conf`。对你自己的 
 
 ## 构建
 
-需要 Xcode（Swift 6）与 [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）。
+需要 Xcode（Swift 6）与 [XcodeGen](https://github.com/yonaskolb/XcodeGen)；检查格式另需 SwiftFormat（`brew install xcodegen swiftformat`）。
 
 ```bash
-# 运行核心包单元测试（会调用真实的 ssh-add / ssh-keygen 交叉验证）
-swift test --package-path Packages/KeySentryKit
-
-# 测试 → 生成 Xcode 工程 → 构建双架构 Release → 校验并打包
-bash Scripts/build.sh
-
-# 跳过测试，直接构建并打包
-bash Scripts/build.sh --skip-tests
+make          # 列出所有命令
+make lint     # 检查 Swift 格式
+make test     # 核心包单元测试（会调用真实的 ssh-add / ssh-keygen 交叉验证）
+make package  # 生成 Xcode 工程 → 构建双架构 Release → 校验并打包，不含测试
+make clean    # 删除构建产物，包括 dist/ 中的发布包
 ```
 
 构建脚本会一并编译 `age-plugin-keysentry`，并嵌入 `KeySentry.app/Contents/Helpers/`。
 
-产物 `dist/KeySentry-macOS-universal.zip` 内含同时支持 Apple Silicon（arm64）与 Intel（x86_64）的 `KeySentry.app`。
+产物 `dist/KeySentry-<版本>-macOS-universal.zip`（附 `SHA256SUMS`）内含同时支持 Apple Silicon（arm64）与 Intel（x86_64）的 `KeySentry.app`。
 
-推送到 `main`、向 `main` 提交 Pull Request 或在 GitHub Actions 中手动运行时，工作流会执行测试与构建，并把 ZIP 上传到该次运行的 **Artifacts**。
+推送到 `main`、向 `main` 提交 Pull Request 或在 GitHub Actions 中手动运行时，工作流会执行格式检查、测试与构建，并把 ZIP 与校验和上传到该次运行的 **Artifacts**。
 
 参与开发前请阅读 [AGENTS.md](AGENTS.md)，其中包含架构说明、关键不变量与代码约定。

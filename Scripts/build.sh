@@ -24,6 +24,13 @@ else
   swift test --package-path Packages/KeySentryKit
 fi
 
+PACKAGE_DIR=""
+cleanup() {
+  if [[ -n "$PACKAGE_DIR" ]]; then rm -rf "$PACKAGE_DIR"; fi
+  bash "$ROOT/Scripts/unregister-built-apps.sh"
+}
+trap cleanup EXIT
+
 echo "[2/4] Generating Xcode project via XcodeGen..."
 xcodegen generate
 
@@ -43,7 +50,9 @@ xcodebuild \
 APP_PATH="$ROOT/.build/DerivedData/Build/Products/Release/KeySentry.app"
 EXECUTABLE="$APP_PATH/Contents/MacOS/KeySentry"
 PLUGIN="$APP_PATH/Contents/Helpers/age-plugin-keysentry"
-ZIP_PATH="$ROOT/dist/KeySentry-macOS-universal.zip"
+# Read from the built app, so the file name always matches the version that ships (set in project.yml).
+VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist")"
+ZIP_PATH="$ROOT/dist/KeySentry-$VERSION-macOS-universal.zip"
 
 echo "[4/4] Verifying and packaging KeySentry.app..."
 for BINARY in "$EXECUTABLE" "$PLUGIN"; do
@@ -57,7 +66,7 @@ codesign --verify --deep --strict "$APP_PATH"
 
 mkdir -p "$(dirname "$ZIP_PATH")"
 PACKAGE_DIR="$(mktemp -d "$ROOT/dist/.keysentry-package.XXXXXX")"
-trap 'rm -rf "$PACKAGE_DIR"' EXIT
 ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$PACKAGE_DIR/KeySentry.zip"
 mv -f "$PACKAGE_DIR/KeySentry.zip" "$ZIP_PATH"
+(cd "$ROOT/dist" && shasum -a 256 "$(basename "$ZIP_PATH")" > SHA256SUMS)
 echo "[✓] Packaged: $ZIP_PATH"

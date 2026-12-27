@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-26
@@ -21,11 +25,19 @@ jobs:
       - name: Install build tools
         run: brew install xcodegen swiftformat
       - name: Check Swift formatting
-        run: swiftformat . --lint
-      - name: Test, build, and package
-        run: bash Scripts/build.sh
+        run: make lint
+      - name: Test
+        run: make test
+      - name: Build and package
+        run: make package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          path: dist/KeySentry-macOS-universal.zip
+          path: dist/KeySentry-*-macOS-universal.zip
+          if-no-files-found: error
+          archive: false
+      # Unarchived uploads accept only one file each.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: dist/SHA256SUMS
           if-no-files-found: error
           archive: false

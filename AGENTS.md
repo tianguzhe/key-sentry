@@ -11,27 +11,27 @@ KeySentry：原生 macOS SSH 密钥与证书管家（Swift 6 / SwiftUI / macOS 1
 ```bash
 # 格式化（每次改完 Swift 代码后必跑，规则见 .swiftformat）
 swiftformat .
+# 只检查格式，不改文件
+make lint
 
 # 核心包全部单元测试（XCTest）
-swift test --package-path Packages/KeySentryKit
+make test
 
 # 运行单个测试类或用例
 swift test --package-path Packages/KeySentryKit --filter BiometricUnlockTests
 swift test --package-path Packages/KeySentryKit --filter KeySentryKitTests.testVaultCreateUnlockLockAndBundleMigration
 
-# 完整构建：测试 → xcodegen 生成工程 → xcodebuild 双架构 Release（ad-hoc 签名）→ 校验并打包
-bash Scripts/build.sh
-# 跳过单元测试直接构建
-bash Scripts/build.sh --skip-tests
-# 产物：.build/DerivedData/Build/Products/Release/KeySentry.app 与 dist/KeySentry-macOS-universal.zip
+# 打包（不含测试）：xcodegen 生成工程 → xcodebuild 双架构 Release（ad-hoc 签名）→ 校验并打包
+make package
+# 产物：.build/DerivedData/Build/Products/Release/KeySentry.app 与 dist/KeySentry-<版本>-macOS-universal.zip（附 SHA256SUMS）
 
 # 只验证 App 能否编译（Debug，较快）
-xcodegen generate && xcodebuild -project KeySentry.xcodeproj -scheme KeySentry -configuration Debug -derivedDataPath .build/DerivedData build
+make build
 ```
 
 ## 工作流程
 
-1. 改完 Swift 代码后执行 `swiftformat .`，再跑测试与构建；`swiftformat . --lint` 应报告 0 个文件需要格式化。
+1. 改完 Swift 代码后执行 `swiftformat .`，再跑测试与构建；`make lint` 应报告 0 个文件需要格式化。
 2. `KeySentry.xcodeproj` 与 `Config/Info.plist` 都由 XcodeGen 根据 `project.yml` 生成，不要手改；改 target、构建设置或 Info.plist 键（如 `.keysentry` 文件类型声明）请改 `project.yml` 后执行 `xcodegen generate`。
 3. 测试会调用真实的 `/usr/bin/ssh-add`、`/usr/bin/ssh-keygen`（及可选的 `openssl`，缺失时 `XCTSkip`）做交叉验证，需在 macOS 上运行。测试用临时目录隔离文件，Vault 用 `Argon2Parameters.fastForTests` 加速 KDF。
 4. 编译开启 `SWIFT_STRICT_CONCURRENCY: complete` 与 Swift 6 语言模式：新增类型需正确满足 `Sendable` / actor 隔离。
