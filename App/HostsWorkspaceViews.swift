@@ -70,13 +70,15 @@ struct HostsWorkspaceView: View {
                     )
                 } else if appState.payload.hosts.isEmpty {
                     WorkspaceEmptyState(title: "还没有受管主机",
-                                        detail: "添加常用服务器，或从本机 SSH 配置迁入已有主机；多账号 Git 仓库可直接切到「Git 路径路由」免别名自动选键。",
+                                        detail: "添加需要用 ssh 别名登录的服务器，或从本机 SSH 配置迁入；GitHub / GitLab 多账号请切换到「Git 路径路由」，按仓库路径自动选键。",
                                         icon: "server.rack")
                     {
                         HStack(spacing: 8) {
-                            Button("配置 Git 路径路由") { appState.selectedHostsTab = .gitRoutes }
+                            Button("添加主机") { showAddHost = true }
                                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                            Button("查看迁移向导") { appState.selectedSection = .migration }
+                            Button("配置 Git 路径路由") { appState.selectedHostsTab = .gitRoutes }
+                                .buttonStyle(WorkspaceButtonStyle())
+                            Button("从本机迁入") { appState.openSecurity(.migration) }
                                 .buttonStyle(WorkspaceButtonStyle())
                         }
                     }
@@ -135,20 +137,20 @@ struct HostsWorkspaceView: View {
     }
 
     private var pageTitle: String {
-        appState.selectedHostsTab == .hosts ? "SSH 主机" : appState.selectedHostsTab.title
+        "连接"
     }
 
     private var pageSubtitle: String {
         switch appState.selectedHostsTab {
         case .hosts: hostsSubtitle
-        case .gitRoutes: "按仓库路径为 Git 选择 SSH 密钥。"
+        case .gitRoutes: "按仓库路径为 GitHub / GitLab 多账号自动选键，无需修改仓库地址。"
         }
     }
 
     private var hostsSubtitle: String {
         let gitCount = appState.payload.hosts.count { GitHostCatalog.isGitService(host: $0.hostName, user: $0.user) }
         let routeCount = appState.payload.gitRoutes.count
-        return "\(appState.payload.hosts.count - gitCount) 台 SSH 主机 · \(gitCount) 个 Git 主机 · \(routeCount) 条 Git 路径路由"
+        return "用 ssh 别名连接服务器 · \(appState.payload.hosts.count - gitCount) 台服务器 · \(gitCount) 个 Git 主机 · \(routeCount) 条路径路由"
     }
 
     private var hostList: some View {
@@ -164,7 +166,7 @@ struct HostsWorkspaceView: View {
                         await appState.moveHost(id, relativeTo: anchor, after: after, visibleIDs: visibleIDs)
                     }
                 }, actions: HostRowActions(
-                    test: { host in appState.performWorkspaceTask { await appState.verifyHost(host) } },
+                    test: { host in appState.performWorkspaceTask { await appState.testHostConnection(host) } },
                     copyCommand: { host in
                         if WorkspaceClipboard.copy("ssh \(host.alias)") {
                             appState.statusBanner = "已复制「ssh \(host.alias)」"
@@ -201,12 +203,18 @@ struct HostDetailInspector: View {
                                              detail: "\(host.user)@\(host.hostName):\(host.port)")
                         WorkspacePill(title: isGit ? "Git 服务" : "SSH 主机", color: isGit ? .ksInfo : .ksAccent)
                     }
+                    let strategy = HostTestStrategy.recommended(isSSHConnected: appState.isTakeoverEnabled, hasBoundKey: host.keyID != nil)
+                    let primaryKind: HostCheckKind = switch strategy {
+                    case .configuredWithMigrationCheck: .publicKeyDiagnostic
+                    case .directKeyAuth: .key
+                    case .configuredLoginOnly: .login
+                    }
                     HStack(spacing: 8) {
-                        Button(host.keyID == nil ? "测试 SSH 登录" : "验证绑定密钥") {
-                            appState.performWorkspaceTask { await appState.verifyHost(host) }
+                        Button("测试连接") {
+                            appState.performWorkspaceTask { await appState.testHostConnection(host) }
                         }
                         .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-                        .disabled(appState.hostChecks[host.id]?[host.keyID == nil ? .login : .key]?.running == true)
+                        .disabled(appState.hostChecks[host.id]?[primaryKind]?.running == true)
 
                         if !isGit {
                             Button("巡检 sshd") {
@@ -217,8 +225,11 @@ struct HostDetailInspector: View {
                         }
 
                         WorkspaceMenu("更多", icon: "ellipsis") {
-                            if host.keyID != nil {
-                                Button("测试当前 SSH 配置") { appState.performWorkspaceTask { await appState.testConfiguredLogin(host) } }
+                            if strategy == .configuredWithMigrationCheck, host.keyID != nil {
+                                Button("仅用绑定密钥直连测试") { appState.performWorkspaceTask { await appState.verifyHost(host) } }
+                                    .disabled(appState.hostChecks[host.id]?[.key]?.running == true)
+                            } else if strategy == .directKeyAuth {
+                                Button("按当前 SSH 配置测试") { appState.performWorkspaceTask { await appState.testConfiguredLogin(host) } }
                                     .disabled(appState.hostChecks[host.id]?[.login]?.running == true)
                             }
                             Button("编辑主机…") { showEdit = true }
@@ -402,7 +413,7 @@ struct HostDetailInspector: View {
         }
         .buttonStyle(WorkspaceSelectionStyle(selected: false))
         .padding(.horizontal, -8)
-        .help("在签名记录中查看")
+        .help("在「活动」中查看")
     }
 }
 

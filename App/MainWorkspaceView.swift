@@ -5,7 +5,6 @@ import SwiftUI
 struct MainWorkspaceView: View {
     @Bindable var appState: AppState
     @Environment(\.openSettings) private var openSettings
-    @State private var statusBannerHovered = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -19,7 +18,7 @@ struct MainWorkspaceView: View {
         // The navigation bar replaces the hidden title bar, so the layout starts at the window's top edge.
         .ignoresSafeArea(edges: .top)
         .onChange(of: appState.pendingBackupFile, initial: true) { _, url in
-            if url != nil { appState.selectedSection = .backup }
+            if url != nil { appState.openSecurity(.backup) }
         }
     }
 
@@ -75,24 +74,9 @@ struct MainWorkspaceView: View {
                 .padding(.top, 12)
             }
             if let error = appState.errorBanner {
-                BannerBar(text: error, isError: true) { appState.errorBanner = nil }
+                BannerBar(text: error) { appState.errorBanner = nil }
                     .padding(.horizontal, WorkspaceMetrics.pageInset)
                     .padding(.top, 12)
-            } else if let status = appState.statusBanner {
-                BannerBar(text: status, isError: false, revealFile: appState.statusBannerFileURL) { appState.statusBanner = nil }
-                    .padding(.horizontal, WorkspaceMetrics.pageInset)
-                    .padding(.top, 12)
-                    .onHover { statusBannerHovered = $0 }
-                    // A banner removed under the pointer gets no exit event; reset so the next one still fades.
-                    .onDisappear { statusBannerHovered = false }
-                    // Success messages fade on their own; errors stay until dismissed. Hovering pauses the timer
-                    // because the text is selectable, and longer summaries stay up proportionally longer.
-                    .task(id: StatusBannerTimer(text: status, paused: statusBannerHovered)) {
-                        guard !statusBannerHovered else { return }
-                        let seconds = min(15, 4 + Double(status.count) / 10)
-                        guard await (try? Task.sleep(for: .seconds(seconds))) != nil else { return }
-                        if appState.statusBanner == status { appState.statusBanner = nil }
-                    }
             }
 
             Group {
@@ -103,15 +87,14 @@ struct MainWorkspaceView: View {
                     case .age: AgeIdentitiesWorkspaceView(appState: appState)
                     }
                 case .hosts: HostsWorkspaceView(appState: appState)
-                case .migration: MigrationWizardView(appState: appState)
-                case .audit: RiskAuditView(appState: appState)
                 case .logs: SigningAuditLogView(appState: appState)
-                case .backup: BackupAndExportView(appState: appState)
+                case .security: SecurityCenterView(appState: appState)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color.ksCanvas)
+        .statusToast(appState)
     }
 
     /// Full-width bar that doubles as the (hidden) title bar.
@@ -133,12 +116,19 @@ struct MainWorkspaceView: View {
                         appState.noteVaultActivity()
                         appState.selectedSection = section
                     } label: {
-                        // Text-only tabs: six icon+title tabs would not fit the 980 pt minimum window width.
-                        Text(section.title)
-                            .font(.ksBody.weight(selected ? .semibold : .regular))
-                            .lineLimit(1)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 28)
+                        HStack(spacing: 5) {
+                            Text(section.title)
+                                .font(.ksBody.weight(selected ? .semibold : .regular))
+                                .lineLimit(1)
+                            if section == .security, appState.securitySummary.needsAttention {
+                                Circle()
+                                    .fill(appState.scanReport.criticalCount > 0 ? Color.ksDanger : Color.ksWarning)
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityLabel("有待处理项")
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 28)
                     }
                     .buttonStyle(NavigationTabStyle(selected: selected))
                     .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
@@ -216,15 +206,94 @@ private struct NavigationTabStyle: ButtonStyle {
     }
 }
 
-private struct StatusBannerTimer: Equatable {
-    let text: String
-    let paused: Bool
+extension View {
+    /// Floats success messages over the bottom edge, so showing and hiding them never moves the content.
+    func statusToast(_ appState: AppState) -> some View { modifier(StatusToastModifier(appState: appState)) }
 }
 
+private struct StatusToastModifier: ViewModifier {
+    let appState: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var id = UUID()
+
+    private struct Timer: Equatable {
+        let revision: UInt64
+        let paused: Bool
+    }
+
+    func body(content: Content) -> some View {
+        // Errors stay in the layout until dismissed; a success message waits for them.
+        let status = appState.errorBanner == nil ? appState.statusBanner : nil
+        content.overlay(alignment: .bottom) {
+            ZStack {
+                if let status { toast(status).transition(.opacity) }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: status)
+        }
+    }
+
+    private func toast(_ status: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(Color.ksSuccess)
+                .accessibilityHidden(true)
+            Text(status)
+                .foregroundStyle(Color.ksInk)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let file = appState.statusBannerFileURL {
+                Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                    .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+            }
+            BannerCloseButton { appState.statusBanner = nil }
+        }
+        .font(.ksBody)
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .background(Color.ksSurface, in: RoundedRectangle(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.ksLine) }
+        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+        .onHover { hovering in
+            if hovering { appState.hoveredStatusToasts.insert(id) } else { appState.hoveredStatusToasts.remove(id) }
+        }
+        // A toast removed under the pointer gets no exit event; reset so the next one still fades.
+        .onDisappear { appState.hoveredStatusToasts.remove(id) }
+        // Hovering pauses the timer because the text is selectable; longer messages stay up proportionally longer.
+        .task(id: Timer(revision: appState.statusRevision, paused: !appState.hoveredStatusToasts.isEmpty)) {
+            let revision = appState.statusRevision
+            guard appState.hoveredStatusToasts.isEmpty else { return }
+            let seconds = min(15, 4 + Double(status.count) / 10)
+            guard await (try? Task.sleep(for: .seconds(seconds))) != nil else { return }
+            if appState.statusRevision == revision { appState.statusBanner = nil }
+        }
+        // Outside the background: caps long messages while short ones stay as narrow as their text.
+        .frame(maxWidth: 560)
+        .padding(.horizontal, WorkspaceMetrics.pageInset)
+        .padding(.bottom, 16)
+    }
+}
+
+private struct BannerCloseButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(WorkspaceSelectionStyle(selected: false))
+        .foregroundStyle(Color.ksMuted)
+        .accessibilityLabel("关闭提示")
+    }
+}
+
+/// In-layout message that stays until dismissed.
 struct BannerBar: View {
     let text: String
-    let isError: Bool
-    var revealFile: URL?
+    var isError = true
     let dismiss: () -> Void
 
     var body: some View {
@@ -238,18 +307,7 @@ struct BannerBar: View {
                 .lineSpacing(3)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if let revealFile {
-                Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([revealFile]) }
-                    .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
-            }
-            Button(action: dismiss) {
-                Image(systemName: "xmark")
-                    .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WorkspaceSelectionStyle(selected: false))
-            .foregroundStyle(Color.ksMuted)
-            .accessibilityLabel("关闭提示")
+            BannerCloseButton(action: dismiss)
         }
         .font(.ksBody)
         .padding(.horizontal, 10)
@@ -297,7 +355,13 @@ struct SigningActivityStrip: View {
                     .fixedSize()
                 if let latest = runs.first {
                     if !expanded {
-                        SigningActivityRow(run: latest, compact: true)
+                        Button { openLog(for: latest) } label: {
+                            SigningActivityRow(run: latest, compact: true)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(WorkspaceSelectionStyle(selected: false))
                     } else {
                         Text("最近 \(runs.count) 项")
                             .font(.ksDetail)
@@ -325,11 +389,16 @@ struct SigningActivityStrip: View {
             .frame(height: 42)
 
             if expanded, !runs.isEmpty {
-                VStack(spacing: 0) {
+                VStack(spacing: 2) {
                     ForEach(runs) { run in
-                        SigningActivityRow(run: run, compact: false)
-                            .padding(.horizontal, WorkspaceMetrics.pageInset)
-                            .frame(minHeight: 34)
+                        Button { openLog(for: run) } label: {
+                            SigningActivityRow(run: run, compact: false)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(WorkspaceSelectionStyle(selected: false))
+                        .padding(.horizontal, WorkspaceMetrics.pageInset - 8)
                     }
                 }
                 .padding(.bottom, 8)
@@ -337,6 +406,11 @@ struct SigningActivityStrip: View {
             }
         }
         .background(Color.ksSurface)
+    }
+
+    private func openLog(for run: SigningAuditRun) {
+        appState.focusedSigningLogEntryID = run.latest.id
+        appState.selectedSection = .logs
     }
 }
 

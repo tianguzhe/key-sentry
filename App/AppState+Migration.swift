@@ -161,7 +161,7 @@ extension AppState {
                     throw VaultError.ioFailed("缺少原文件校验信息，请重新扫描")
                 }
                 guard let verifiedConfiguration = verifiedMigrationConfiguration(for: item) else {
-                    throw VaultError.ioFailed("请先在 Agent 自检中验证此密钥的所有绑定主机。")
+                    throw VaultError.ioFailed("请先在「连接」中对每台绑定主机执行「测试连接」（或在设置 › 自检中验证）。")
                 }
                 try await store.removeMigratedFile(at: item.fileURL, snapshot: snapshot, fingerprint: fingerprint) {
                     guard try SSHConfigManager.migrationConfigurationFingerprint(preserving: item.fileURL) == verifiedConfiguration else {

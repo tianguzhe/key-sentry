@@ -39,7 +39,7 @@ struct GitRoutesWorkspacePane: View {
                                     icon: "arrow.triangle.branch")
                 {
                     if appState.payload.keys.isEmpty {
-                        Button("前往密钥与证书") { appState.selectedSection = .keys }
+                        Button("前往密钥") { appState.selectedSection = .keys }
                             .buttonStyle(WorkspaceButtonStyle())
                     } else {
                         Button("添加第一条规则") { onAddRoute("github.com") }
@@ -79,10 +79,13 @@ struct GitRoutesWorkspacePane: View {
                 Spacer()
                 if appState.configSyncError != nil {
                     Label("待同步", systemImage: "exclamationmark.circle").foregroundStyle(Color.ksWarning)
-                } else if appState.isTakeoverEnabled {
-                    Label("SSH 已接管", systemImage: "checkmark.circle").foregroundStyle(Color.ksSuccess)
                 } else {
-                    ConnectSSHButton(appState: appState)
+                    ZStack(alignment: .trailing) {
+                        if appState.isTakeoverEnabled {
+                            Label("SSH 已接入", systemImage: "checkmark.circle").foregroundStyle(Color.ksSuccess)
+                        }
+                        ConnectSSHButton(appState: appState, isNeeded: !appState.isTakeoverEnabled)
+                    }
                 }
             }
             .font(.ksDetail)
@@ -150,7 +153,26 @@ struct GitRoutesWorkspacePane: View {
 
     private func routeRow(_ route: GitIdentityRoute) -> some View {
         let matched = probeResult?.route?.id == route.id
-        return HStack(spacing: 12) {
+        return GitRouteRow(
+            appState: appState,
+            route: route,
+            matched: matched,
+            onEdit: { onEditRoute(route) },
+            onDelete: { deletingRoute = route }
+        )
+    }
+}
+
+private struct GitRouteRow: View {
+    @Bindable var appState: AppState
+    let route: GitIdentityRoute
+    let matched: Bool
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 12) {
             Image(systemName: route.isHostDefault ? "globe" : "arrow.triangle.branch")
                 .foregroundStyle(matched ? Color.ksAccent : Color.ksMuted)
                 .frame(width: 22)
@@ -163,7 +185,10 @@ struct GitRoutesWorkspacePane: View {
                     Text(route.notes).font(.ksDetail).foregroundStyle(Color.ksMuted).lineLimit(1).help(route.notes)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+            .contentShape(Rectangle())
+            // Not on the whole row, where it would compete with the key link's single click.
+            .onTapGesture(count: 2, perform: onEdit)
             Image(systemName: "arrow.right").font(.caption).foregroundStyle(Color.ksMuted).accessibilityHidden(true)
             HStack(spacing: 6) {
                 if let key = appState.payload.keys.first(where: { $0.id == route.keyID }) {
@@ -183,17 +208,38 @@ struct GitRoutesWorkspacePane: View {
                 }
             }
             .frame(width: 206, alignment: .leading)
-            Menu {
-                Button("编辑规则…") { onEditRoute(route) }
-                Button("删除规则…", role: .destructive) { deletingRoute = route }
-            } label: {
-                Image(systemName: "ellipsis.circle").frame(width: 24, height: 24)
+
+            HStack(spacing: 4) {
+                Button("编辑", action: onEdit)
+                    .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                    .opacity(hovering ? 1 : 0)
+                    .allowsHitTesting(hovering)
+                    .accessibilityHidden(!hovering)
+                Menu {
+                    Button("编辑规则…", action: onEdit)
+                    Divider()
+                    Button("删除规则…", role: .destructive, action: onDelete)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 28, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("\(route.displayPattern) 的操作")
             }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .accessibilityLabel("\(route.displayPattern) 的操作")
         }
-        .padding(.horizontal, 14).frame(minHeight: 46)
-        .background(matched ? Color.ksSelection : Color.clear)
+        .padding(.horizontal, 14)
+        .frame(minHeight: 46)
+        .background(matched ? Color.ksSelection : (hovering ? Color.ksInset.opacity(0.65) : Color.clear))
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .contextMenu {
+            Button("编辑规则…", action: onEdit)
+            Divider()
+            Button("删除规则…", role: .destructive, action: onDelete)
+        }
     }
 }
 

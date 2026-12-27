@@ -36,7 +36,7 @@ public enum VaultError: Error, LocalizedError, Sendable, Equatable {
         case .wrongBackupPassword: "备份密码错误，或备份文件已损坏。请输入导出这份备份时设置的密码，它不是保险库的登录密码。"
         case .notABackup(.missing): "找不到所选的备份文件，它可能已被移动或删除"
         case .notABackup(.vaultFile):
-            "所选文件是 KeySentry 保险库本身（vault.ks），不能直接恢复。请在原电脑的「备份与导出」中导出 .keysentry 备份后选择它"
+            "所选文件是 KeySentry 保险库本身（vault.ks），不能直接恢复。请在原电脑的「安全中心 › 备份与恢复」中导出 .keysentry 备份后选择它"
         case .notABackup(.foreignFile): "所选文件不是 KeySentry 迁移备份，请选择导出的 .keysentry 文件"
         case let .invalidEnvelope(msg): "保险库文件格式无效：\(msg)"
         case .invalidPasswordEncoding: "主密码包含无效字符（如替换字符 U+FFFD），请重新输入"

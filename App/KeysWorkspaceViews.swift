@@ -10,7 +10,9 @@ struct KeysWorkspaceView: View {
     @State private var searchText = ""
     @State private var showGenerateSheet = false
     @State private var showImportSheet = false
+    @State private var showConnectSSH = false
     @State private var editingKey: ManagedSSHKey?
+    @State private var testingKey: ManagedSSHKey?
     @State private var keyPendingDeletion: ManagedSSHKey?
     @FocusState private var gridFocused: Bool
     @State private var gridColumns = 1
@@ -42,9 +44,31 @@ struct KeysWorkspaceView: View {
         }
     }
 
+    private var connectSSHReminder: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "link")
+                .foregroundStyle(Color.ksWarning)
+                .accessibilityHidden(true)
+            Text("SSH 尚未接入，ssh 和 git 还不会使用保险库中的密钥。")
+                .foregroundStyle(Color.ksInk)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("稍后") { appState.connectSSHReminderSnoozed = true }
+                .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                .help("重新打开 KeySentry 后会再次提醒")
+            Button("接入 SSH…") { showConnectSSH = true }
+                .buttonStyle(WorkspaceButtonStyle())
+        }
+        .font(.ksBody)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.ksWarningFill, in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, WorkspaceMetrics.pageInset)
+        .padding(.bottom, 12)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: "密钥与证书", subtitle: "\(appState.payload.keys.count) 把密钥 · \(appState.payload.keys.count(where: { $0.certificate != nil })) 份关联证书") {
+            WorkspacePageHeader(title: "密钥", subtitle: "\(appState.payload.keys.count) 把密钥 · \(appState.payload.keys.count(where: { $0.certificate != nil })) 份关联证书") {
                 HStack(spacing: 8) {
                     KeysTabPicker(appState: appState)
                     if !appState.payload.keys.isEmpty {
@@ -64,18 +88,26 @@ struct KeysWorkspaceView: View {
                 }
             }
 
-            UnbackedKeysBanner(appState: appState)
+            // One reminder at a time, in setup order: a key first (empty state), then SSH, then a backup.
+            if !appState.payload.keys.isEmpty, !appState.isTakeoverEnabled, !appState.connectSSHReminderSnoozed {
+                connectSSHReminder
+            } else {
+                UnbackedKeysBanner(appState: appState)
+            }
 
             if appState.payload.keys.isEmpty {
+                let localKeyCount = appState.scanReport.localPrivateKeys.count { !$0.alreadyInVault }
                 WorkspaceEmptyState(title: "钥匙柜还是空的",
-                                    detail: "可以生成新的 SSH 密钥，也可以把本机 ~/.ssh 里的私钥迁进来。",
+                                    detail: localKeyCount > 0
+                                        ? "在 ~/.ssh 中发现 \(localKeyCount) 个私钥文件，可以迁入保险库，也可以生成新的 SSH 密钥。"
+                                        : "可以生成新的 SSH 密钥，也可以把本机 ~/.ssh 里的私钥迁进来。",
                                     icon: "key")
                 {
                     HStack(spacing: 8) {
-                        Button("迁移本机密钥") { appState.selectedSection = .migration }
-                            .buttonStyle(WorkspaceButtonStyle())
+                        Button("迁移本机密钥") { appState.openSecurity(.migration) }
+                            .buttonStyle(WorkspaceButtonStyle(kind: localKeyCount > 0 ? .primary : .secondary))
                         Button("生成密钥") { showGenerateSheet = true }
-                            .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                            .buttonStyle(WorkspaceButtonStyle(kind: localKeyCount > 0 ? .secondary : .primary))
                     }
                 }
             } else {
@@ -101,6 +133,12 @@ struct KeysWorkspaceView: View {
         }
         .sheet(item: $editingKey) { key in
             EditKeyMetadataSheet(appState: appState, key: key)
+        }
+        // Attached here, not to the reminder: connecting removes the reminder, which would close the sheet before
+        // it shows the backup file and any agent conflicts.
+        .sheet(isPresented: $showConnectSSH) { ConnectSSHSheet(appState: appState, disconnect: false) }
+        .sheet(item: $testingKey) { key in
+            ConnectivityTestSheet(appState: appState, initialKeyID: key.id)
         }
         .confirmationDialog(
             "确认删除密钥「\(keyPendingDeletion?.name ?? "")」？",
@@ -130,6 +168,7 @@ struct KeysWorkspaceView: View {
                     {
                         ForEach(filteredKeys) { key in
                             let selected = appState.selectedKeyID == key.id
+                            let compactCard = appState.selectedKeyID != nil && gridColumns == 1
                             Button {
                                 appState.selectedKeyID = selected ? nil : key.id
                                 gridFocused = true
@@ -137,14 +176,16 @@ struct KeysWorkspaceView: View {
                                 KeyTagCard(key: key, detail: hosts[key.id] ?? keyListDetail(for: key),
                                            backgroundGit: appState.backgroundGit.contains(key),
                                            // One column left beside the drawer: show a list instead of tall cards.
-                                           compact: appState.selectedKeyID != nil && gridColumns == 1)
+                                           compact: compactCard)
                             }
                             .buttonStyle(KeyTagButtonStyle(selected: selected))
+                            .modifier(QuickCopyOverlay(appState: appState, key: key, enabled: !compactCard))
                             .accessibilityAddTraits(selected ? [.isSelected] : [])
                             .accessibilityHint(selected ? "关闭详情" : "打开详情")
                             .contextMenu {
-                                Button("编辑密钥信息…") { editingKey = key }
                                 Button("复制公钥") { copyPublicKey(key, in: appState) }
+                                Button("连通测试…") { testingKey = key }
+                                Button("编辑密钥信息…") { editingKey = key }
                                 Divider()
                                 Button("删除", role: .destructive) { keyPendingDeletion = key }
                             }
@@ -273,7 +314,7 @@ struct UnbackedKeysBanner: View {
                 Button("稍后") { appState.snoozedBackupReminderKeyIDs.formUnion(unbacked) }
                     .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
                     .help("新增未备份的密钥或重新打开 KeySentry 后会再次提醒")
-                Button("去备份") { appState.selectedSection = .backup }
+                Button("去备份") { appState.openSecurity(.backup) }
                     .buttonStyle(WorkspaceButtonStyle())
             }
             .font(.ksBody)
@@ -383,6 +424,47 @@ private struct KeyTagCard: View {
     }
 }
 
+/// Copy button shown while a key card is hovered. The state lives per card so moving the pointer across the grid
+/// does not re-evaluate every card.
+private struct QuickCopyOverlay: ViewModifier {
+    let appState: AppState
+    let key: ManagedSSHKey
+    let enabled: Bool
+    @State private var hovering = false
+    @State private var copied = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .bottomTrailing) {
+                if enabled, hovering || copied {
+                    Button {
+                        copyPublicKey(key, in: appState)
+                        copied = true
+                    } label: {
+                        let shape = RoundedRectangle(cornerRadius: 6)
+                        Image(systemName: copied ? "checkmark" : "document.on.document")
+                            .font(.ksDetail.weight(.medium))
+                            .foregroundStyle(copied ? Color.ksSuccess : Color.ksInk)
+                            .frame(width: 26, height: 26)
+                            .background(Color.ksSurface, in: shape)
+                            .overlay { shape.strokeBorder(copied ? Color.ksSuccess.opacity(0.5) : Color.ksLine) }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(8)
+                    .help("复制公钥")
+                    .accessibilityLabel("复制「\(key.name)」的公钥")
+                }
+            }
+            .onHover { hovering = $0 }
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .seconds(1.5))
+                if !Task.isCancelled { copied = false }
+            }
+    }
+}
+
 private struct KeyTagButtonStyle: ButtonStyle {
     var selected: Bool
     @State private var hovering = false
@@ -423,6 +505,7 @@ struct KeyDetailInspector: View {
     @State private var showLinkRotationSheet = false
     @State private var confirmDelete = false
     @State private var showPublicKey = false
+    @State private var showBackgroundGitOption = false
 
     var body: some View {
         ScrollView {
@@ -473,6 +556,9 @@ struct KeyDetailInspector: View {
                         WorkspaceMenu("更多", icon: "ellipsis") {
                             Button("编辑密钥信息…") { showEditMetaSheet = true }
                             Button("部署公钥到服务器…") { showDeploySheet = true }
+                            Button(key.certificate == nil ? "关联 OpenSSH CA 证书…" : "更新 OpenSSH CA 证书…") {
+                                showCertSheet = true
+                            }
                             Button("导出加密 OpenSSH 私钥…") { showExportSheet = true }
                             if appState.activeRotationPlan(for: key.id) == nil, appState.payload.keys.count >= 2 {
                                 Button("关联密钥轮换进度…") { showLinkRotationSheet = true }
@@ -572,11 +658,11 @@ struct KeyDetailInspector: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                Divider()
+                if let cert = key.certificate {
+                    Divider()
 
-                WorkspaceSection(title: "OpenSSH CA 证书") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let cert = key.certificate {
+                    WorkspaceSection(title: "OpenSSH CA 证书") {
+                        VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text(cert.keyID.isEmpty ? cert.certType : cert.keyID)
                                     .font(.ksLabel)
@@ -594,17 +680,13 @@ struct KeyDetailInspector: View {
                             Text("CA 指纹：\(cert.caFingerprintSHA256)")
                                 .font(.ksMono)
                                 .foregroundStyle(Color.ksMuted)
-                        } else {
-                            Text("尚未关联证书。")
-                                .font(.ksDetail)
-                                .foregroundStyle(Color.ksMuted)
+                            Button("更新 CA 证书") {
+                                showCertSheet = true
+                            }
+                            .buttonStyle(WorkspaceButtonStyle())
                         }
-                        Button(key.certificate == nil ? "导入 CA 证书 (*-cert.pub)" : "更新 CA 证书") {
-                            showCertSheet = true
-                        }
-                        .buttonStyle(WorkspaceButtonStyle())
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .font(.ksBody)
@@ -640,9 +722,22 @@ struct KeyDetailInspector: View {
         }
     }
 
+    @ViewBuilder
     private var backgroundGitSetting: some View {
         let enabled = appState.backgroundGit.contains(key)
-        return HStack(alignment: .top, spacing: 12) {
+        if enabled {
+            backgroundGitRow(enabled: true)
+        } else {
+            DisclosureGroup("临时后台 Git 自动放行（默认关闭）", isExpanded: $showBackgroundGitOption) {
+                backgroundGitRow(enabled: false)
+                    .padding(.top, 8)
+            }
+            .font(.ksDetail)
+        }
+    }
+
+    private func backgroundGitRow(enabled: Bool) -> some View {
+        HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("自动放行 Git 推送和拉取（包括锁定期间）")
                     .font(.ksLabel)
@@ -857,33 +952,62 @@ struct GenerateKeySheet: View {
     @State private var category: KeyCategory = .vps
     @State private var comment = "keysentry-mac"
     @State private var policyTag = 0
+    @State private var showAdvanced = false
+    @FocusState private var nameFocused: Bool
+
+    private var algorithmLabel: String {
+        switch kind {
+        case "rsa4096": "RSA-4096"
+        case "ed25519": "Ed25519"
+        default: "ECDSA P-384"
+        }
+    }
+
+    private var policyLabel: String {
+        switch policyTag {
+        case 1: "免确认 5 分钟"
+        case 3: "免确认 30 分钟"
+        case 2: "解锁期间自动放行"
+        default: "每次确认"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             WorkspaceSheetHeader(title: "生成 SSH 密钥", icon: "key",
-                                 detail: "新密钥将加密存入本机保险库。")
+                                 detail: "新密钥将加密存入本机保险库，默认使用 ECDSA P-384 与每次签名确认。")
 
             WorkspaceFieldGroup(title: "密钥名称") {
-                TextField("例如 GitHub", text: $name).workspaceTextInput()
-            }
-            WorkspaceFieldGroup(title: "公钥注释") {
-                TextField("可选", text: $comment).workspaceTextInput()
-            }
-
-            Picker("算法", selection: $kind) {
-                Text("ECDSA P-384（应用默认）").tag("ecdsaP384")
-                Text("RSA-4096（传统兼容）").tag("rsa4096")
-                Text("Ed25519").tag("ed25519")
+                TextField("例如 GitHub 工作账号", text: $name)
+                    .workspaceTextInput()
+                    .focused($nameFocused)
             }
 
             KeyCategoryPicker(selection: $category)
 
-            Picker("默认审批策略", selection: $policyTag) {
-                Text("每次弹窗确认").tag(0)
-                Text("批准后免确认 5 分钟").tag(1)
-                Text("批准后免确认 30 分钟").tag(3)
-                Text("解锁期间自动放行").tag(2)
+            DisclosureGroup("高级选项（\(algorithmLabel) · \(policyLabel)）", isExpanded: $showAdvanced) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("算法", selection: $kind) {
+                        Text("ECDSA P-384（推荐默认）").tag("ecdsaP384")
+                        Text("Ed25519").tag("ed25519")
+                        Text("RSA-4096（传统兼容）").tag("rsa4096")
+                    }
+
+                    Picker("默认审批策略", selection: $policyTag) {
+                        Text("每次弹窗确认").tag(0)
+                        Text("批准后免确认 5 分钟").tag(1)
+                        Text("批准后免确认 30 分钟").tag(3)
+                        Text("解锁期间自动放行").tag(2)
+                    }
+
+                    WorkspaceFieldGroup(title: "公钥注释") {
+                        TextField("可选", text: $comment).workspaceTextInput()
+                    }
+                }
+                .padding(.top, 10)
             }
+            .font(.ksDetail)
+            .disclosureGroupStyle(WorkspaceDisclosureGroupStyle())
 
             WorkspaceSheetFooter {
                 Spacer()
@@ -909,6 +1033,7 @@ struct GenerateKeySheet: View {
         .padding(24)
         .frame(width: 450)
         .background(Color.ksSurface)
+        .onAppear { nameFocused = true }
     }
 }
 
@@ -981,7 +1106,7 @@ struct ImportKeySheet: View {
 
             KeyCategoryPicker(selection: $category)
 
-            Text("导入后可在「零明文迁移」中验证连接并删除原文件。")
+            Text("导入后可在「安全中心 › 零明文迁移」中验证连接并删除原文件。")
                 .font(.ksDetail)
 
             if let localError {
@@ -1201,7 +1326,7 @@ struct DeployKeySheet: View {
         VStack(alignment: .leading, spacing: 12) {
             WorkspaceSheetHeader(title: "部署公钥", icon: "server.rack", detail: key.name)
             if serverRejectedKey {
-                Label("服务器刚刚拒绝了这把密钥，通常说明还没有其他可免密登录的方式，直接推送多半会失败。请复制下方命令在终端执行，用服务器密码完成部署，再回到主机页点「验证绑定密钥」。",
+                Label("服务器刚刚拒绝了这把密钥，通常说明还没有其他可免密登录的方式，直接推送多半会失败。请复制下方命令在终端执行，用服务器密码完成部署，再到「连接」中点「测试连接」。",
                       systemImage: "info.circle")
                     .font(.ksDetail)
                     .foregroundStyle(Color.ksWarning)

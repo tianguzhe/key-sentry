@@ -58,7 +58,7 @@ public extension AppState {
                 await refreshScan()
                 statusBanner = "已将 \(URL(fileURLWithPath: path).lastPathComponent) 权限修复为 \(String(format: "%04o", mode))"
             case .migrateToVault:
-                selectedSection = .migration
+                openSecurity(.migration)
             case let .shredPlaintextFile(item):
                 await shredMigratedLocalFiles([item])
             case let .rotateWeakKey(keyID):
@@ -72,7 +72,7 @@ public extension AppState {
                     statusBanner = "已将「\(key.name)」收紧为「每次弹窗确认」"
                 }
             case .exportBackup:
-                selectedSection = .backup
+                openSecurity(.backup)
             case .none:
                 break
             }

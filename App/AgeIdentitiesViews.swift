@@ -9,14 +9,17 @@ struct AgeIdentitiesWorkspaceView: View {
     @Bindable var appState: AppState
     @State private var showGenerate = false
     @State private var showImport = false
+    @State private var showIntegrationGuide = false
 
     private var identities: [ManagedAgeIdentity] { appState.payload.ageIdentities }
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: "密钥与证书", subtitle: "\(identities.count) 把 age 后量子密钥") {
+            WorkspacePageHeader(title: "密钥", subtitle: "\(identities.count) 把 age 后量子密钥") {
                 HStack(spacing: 8) {
                     KeysTabPicker(appState: appState)
+                    Button { showIntegrationGuide = true } label: { Label("接入指南", systemImage: "book") }
+                        .buttonStyle(WorkspaceButtonStyle())
                     Button { showImport = true } label: { Label("导入私钥", systemImage: "square.and.arrow.down") }
                         .buttonStyle(WorkspaceButtonStyle())
                     Button { showGenerate = true } label: { Label("生成密钥", systemImage: "plus") }
@@ -44,6 +47,7 @@ struct AgeIdentitiesWorkspaceView: View {
                                         icon: "lock.doc")
                     {
                         HStack(spacing: 8) {
+                            Button("接入指南") { showIntegrationGuide = true }.buttonStyle(WorkspaceButtonStyle())
                             Button("导入私钥") { showImport = true }.buttonStyle(WorkspaceButtonStyle())
                             Button("生成密钥") { showGenerate = true }.buttonStyle(WorkspaceButtonStyle(kind: .primary))
                         }
@@ -60,9 +64,10 @@ struct AgeIdentitiesWorkspaceView: View {
 
                         Group {
                             if let identity = identities.first(where: { $0.id == appState.selectedAgeIdentityID }) {
-                                AgeIdentityDetail(appState: appState, identity: identity).id(identity.id)
+                                AgeIdentityDetail(appState: appState, identity: identity, onOpenGuide: { showIntegrationGuide = true })
+                                    .id(identity.id)
                             } else {
-                                WorkspaceEmptyState(title: "选择一把 age 密钥", detail: "查看公钥、使用记录和接入方法。", icon: "lock.doc") {}
+                                WorkspaceEmptyState(title: "选择一把 age 密钥", detail: "查看公钥、句柄文件和使用记录。", icon: "lock.doc") {}
                             }
                         }
                         .frame(minWidth: 510, maxWidth: .infinity, maxHeight: .infinity)
@@ -80,17 +85,19 @@ struct AgeIdentitiesWorkspaceView: View {
         }
         .sheet(isPresented: $showGenerate) { AgeIdentityNameSheet(appState: appState, existing: nil) }
         .sheet(isPresented: $showImport) { ImportAgeIdentitySheet(appState: appState) }
+        .sheet(isPresented: $showIntegrationGuide) { AgeIntegrationGuideSheet() }
     }
 }
 
 private struct AgeIdentityDetail: View {
     let appState: AppState
     let identity: ManagedAgeIdentity
+    let onOpenGuide: () -> Void
     @State private var showRename = false
     @State private var showExport = false
     @State private var confirmDelete = false
+    @State private var showEncryptCommand = false
 
-    private static let pluginDirectory = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers").path
     private static let recentUseLimit = 5
 
     private var recentUses: [SigningAuditEntry] {
@@ -125,6 +132,9 @@ private struct AgeIdentityDetail: View {
                         Label("复制公钥", systemImage: "document.on.document")
                     }
                     .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    Button("导出句柄文件…") { exportHandle() }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .help("供只支持选择私钥文件（age -d -i）的 App 使用，不含私钥")
                     WorkspaceMenu("更多", icon: "ellipsis") {
                         Button("重命名…") { showRename = true }
                         Button("导出公钥文件…") { exportRecipient() }
@@ -141,10 +151,16 @@ private struct AgeIdentityDetail: View {
                     CopyableKeyField(title: "SHA-256 指纹", value: identity.fingerprintSHA256, font: .ksMono)
                     Text(verbatim: identity.recipient).font(.ksMono).foregroundStyle(Color.ksMuted)
                         .lineLimit(1).truncationMode(.middle)
-                    Text("把公钥发给加密方，对方不需要安装 KeySentry。公钥很长，建议先导出为文件，再用下面的命令加密：")
-                        .font(.ksDetail).foregroundStyle(Color.ksMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                    CopyableKeyField(title: "加密命令", value: "age -R 公钥文件.txt -o 加密文件.age 原文件", font: .ksMono)
+                    DisclosureGroup("查看加密命令与说明", isExpanded: $showEncryptCommand) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("把公钥发给加密方，对方不需要安装 KeySentry。公钥较长，建议先导出为文件，再用下面的命令加密：")
+                                .font(.ksDetail).foregroundStyle(Color.ksMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            CopyableKeyField(title: "加密命令", value: "age -R 公钥文件.txt -o 加密文件.age 原文件", font: .ksMono)
+                        }
+                        .padding(.top, 8)
+                    }
+                    .font(.ksDetail)
                 }
 
                 Divider()
@@ -153,7 +169,14 @@ private struct AgeIdentityDetail: View {
 
                 Divider()
 
-                integrationSection
+                HStack {
+                    Text("其他 App 或终端如何通过 age 调用此密钥？")
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
+                    Spacer()
+                    Button("查看接入指南…", action: onOpenGuide)
+                        .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                }
             }
             .font(.ksBody)
             .padding(18)
@@ -185,35 +208,9 @@ private struct AgeIdentityDetail: View {
                             appState.selectedSection = .logs
                         } label: { AgeRecentUseRow(entry: entry) }
                             .buttonStyle(WorkspaceSelectionStyle(selected: false))
-                            .accessibilityHint("在签名记录中查看")
+                            .accessibilityHint("在「活动」中查看")
                     }
                 }
-            }
-        }
-    }
-
-    private var integrationSection: some View {
-        WorkspaceSection(title: "接入其他 App") {
-            Text("适用于调用 age 命令行的 App。App 启动 age 时，需要把下面的插件目录加入 age 子进程的 PATH；图形界面 App 不会读取 ~/.zshrc。每次解密都需要你在弹窗中手动批准。")
-                .font(.ksDetail).foregroundStyle(Color.ksMuted)
-                .fixedSize(horizontal: false, vertical: true)
-            CopyableKeyField(title: "插件目录", value: Self.pluginDirectory, font: .ksMono)
-            CopyableKeyField(title: "age 参数（自动匹配密钥）", value: "-d -j keysentry", font: .ksMono)
-            HStack(spacing: 12) {
-                Text("如果 App 只能选择私钥文件，或只想使用这把密钥，请改用句柄文件（age -d -i）。它不含私钥。")
-                    .font(.ksDetail).foregroundStyle(Color.ksMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("导出句柄文件…") { exportHandle() }.buttonStyle(WorkspaceButtonStyle())
-            }
-            DisclosureGroup("在终端中使用") {
-                VStack(alignment: .leading, spacing: 11) {
-                    Text("第一条命令只对当前终端窗口有效；写入 ~/.zshrc 后可长期生效。")
-                        .font(.ksDetail).foregroundStyle(Color.ksMuted)
-                    CopyableKeyField(title: "添加插件路径", value: "export PATH=\"\(Self.pluginDirectory):$PATH\"", font: .ksMono)
-                    CopyableKeyField(title: "解密命令", value: "age -d -j keysentry -o 输出文件 加密文件.age", font: .ksMono)
-                }
-                .padding(.top, 8)
             }
         }
     }
@@ -234,6 +231,55 @@ private struct AgeIdentityDetail: View {
         panel.nameFieldStringValue = "keysentry-\(identity.fileNameStem).txt"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         appState.exportAgeHandle(identity, to: url)
+    }
+}
+
+private struct AgeIntegrationGuideSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    private static let pluginDirectory = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers").path
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            WorkspaceSheetHeader(title: "age 接入指南", icon: "book",
+                                 detail: "配置一次即可让其他 App 或终端通过 KeySentry 解密，每次解密仍需你在弹窗中手动批准。")
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    WorkspaceSection(title: "接入图形界面 App") {
+                        Text("App 启动 age 时，需把下面的插件目录加入 age 子进程的 PATH（图形界面 App 不会读取 ~/.zshrc）。")
+                            .font(.ksDetail).foregroundStyle(Color.ksMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        CopyableKeyField(title: "插件目录", value: Self.pluginDirectory, font: .ksMono)
+                        CopyableKeyField(title: "age 参数（自动匹配密钥）", value: "-d -j keysentry", font: .ksMono)
+                        Text("如果 App 只能选择私钥文件，或只想指定单把密钥，请在密钥详情页点击「导出句柄文件…」配合 age -d -i 使用（句柄文件不含私钥）。")
+                            .font(.ksDetail).foregroundStyle(Color.ksMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Divider()
+
+                    WorkspaceSection(title: "在终端中使用") {
+                        Text("第一条命令只对当前终端窗口有效；写入 ~/.zshrc 后长期生效。")
+                            .font(.ksDetail).foregroundStyle(Color.ksMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        CopyableKeyField(title: "添加插件路径", value: "export PATH=\"\(Self.pluginDirectory):$PATH\"", font: .ksMono)
+                        CopyableKeyField(title: "解密命令", value: "age -d -j keysentry -o 输出文件 加密文件.age", font: .ksMono)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 380)
+
+            WorkspaceSheetFooter {
+                Spacer()
+                Button("完成") { dismiss() }
+                    .buttonStyle(WorkspaceButtonStyle(kind: .primary))
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 540)
+        .background(Color.ksSurface)
     }
 }
 

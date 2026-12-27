@@ -293,10 +293,23 @@ struct ApprovalDetails<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { expanded.toggle() } label: {
-                Label("请求详情", systemImage: expanded ? "chevron.down" : "chevron.right")
-                    .contentShape(Rectangle())
+                HStack(spacing: 6) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.ksMuted)
+                        .frame(width: 14, height: 14)
+                        .accessibilityHidden(true)
+                    Text("请求详情")
+                        .foregroundStyle(Color.ksInk)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceSelectionStyle(selected: false))
+            .padding(.horizontal, -8)
             .accessibilityValue(expanded ? "已展开" : "已收起")
             if expanded {
                 ScrollView { content }.frame(height: height)

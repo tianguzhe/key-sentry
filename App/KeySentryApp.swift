@@ -202,6 +202,7 @@ struct KeySentryApp: App {
         Window("KeySentry", id: "main") {
             RootContainerView(appState: appState)
                 .frame(minWidth: 980, minHeight: 640)
+                .disclosureGroupStyle(WorkspaceDisclosureGroupStyle())
                 .onAppear {
                     wireAppDelegate()
                 }
@@ -221,6 +222,7 @@ struct KeySentryApp: App {
 
         Settings {
             SettingsView(appState: appState)
+                .disclosureGroupStyle(WorkspaceDisclosureGroupStyle())
         }
 
         MenuBarExtra {
@@ -229,6 +231,7 @@ struct KeySentryApp: App {
                 onOpenMainWindow: { appDelegate.showInDockAndOpenMainWindow() },
                 onExplicitQuit: { appDelegate.quitFromMenuBar() }
             )
+            .disclosureGroupStyle(WorkspaceDisclosureGroupStyle())
             .onAppear {
                 wireAppDelegate()
             }
@@ -688,7 +691,7 @@ struct MenuBarContentView: View {
             if appState.isUnlocked, case let unbacked = appState.unbackedKeyIDsToRemind, !unbacked.isEmpty {
                 Divider()
                 Button {
-                    appState.selectedSection = .backup
+                    appState.openSecurity(.backup)
                     dismissMenuBarPopover()
                     onOpenMainWindow()
                 } label: {
@@ -701,7 +704,7 @@ struct MenuBarContentView: View {
                 }
                 .buttonStyle(WorkspaceSelectionStyle(selected: false))
                 .padding(.horizontal, -Self.rowHighlightOutset)
-                .help("打开「备份与导出」")
+                .help("打开「安全中心 › 备份与恢复」")
             }
 
             if appState.isUnlocked {

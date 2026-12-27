@@ -3,10 +3,10 @@ import KeySentryAudit
 import KeySentryCore
 
 @MainActor
-extension AppState {
+public extension AppState {
     // MARK: - Remote Deploy & Audit
 
-    public func deployPublicKey(
+    func deployPublicKey(
         key: ManagedSSHKey,
         user: String,
         host: String,
@@ -27,7 +27,7 @@ extension AppState {
                     await upsertHost(newHost)
                 }
                 if errorBanner == nil {
-                    statusBanner = "\(msg)（\(user)@\(host):\(port)）。可在主机页点「验证绑定密钥」确认生效。"
+                    statusBanner = "\(msg)（\(user)@\(host):\(port)）。可在「连接」中点「测试连接」确认生效。"
                 }
             } catch RemoteSSHError.connectionFailed(.publicKeyRejected, _, _) {
                 // Pushing rides on an existing key-based login; without one the password command is the only way in.
@@ -38,14 +38,14 @@ extension AppState {
         }
     }
 
-    func hostCheckLabel(_ check: HostCheck, kind: HostCheckKind) -> String {
+    internal func hostCheckLabel(_ check: HostCheck, kind: HostCheckKind) -> String {
         if let result = check.result { return result }
         if let pid = check.pid, approvalQueue.contains(where: { $0.request.callerPID == pid }) { return "等待签名批准…" }
         return kind == .audit ? "正在巡检 sshd…" : "正在连接…"
     }
 
-    func runHostCheck(_ host: ManagedHost, kind: HostCheckKind,
-                      work: (@escaping @Sendable (Int32) -> Void) async throws -> String) async
+    internal func runHostCheck(_ host: ManagedHost, kind: HostCheckKind,
+                               work: (@escaping @Sendable (Int32) -> Void) async throws -> String) async
     {
         guard acceptsWorkspaceResult, hostChecks[host.id]?[kind]?.running != true else { return }
         let check = HostCheck(host: host)
@@ -71,16 +71,36 @@ extension AppState {
 
     /// ssh reports a signature this app refused as `Permission denied`, which reads like the server rejecting the
     /// key. The agent records its decision before replying, so a refusal for this ssh process is already logged.
-    func signingRefusal(pid: Int32?, since start: Date) -> SigningDecision? {
+    internal func signingRefusal(pid: Int32?, since start: Date) -> SigningDecision? {
         guard let pid else { return nil }
         return auditEntries.first { $0.callerPID == pid && $0.timestamp >= start && !$0.decision.wasAllowed }?.decision
     }
 
-    static func signingRefusalMessage(_ decision: SigningDecision) -> String {
+    internal static func signingRefusalMessage(_ decision: SigningDecision) -> String {
         "KeySentry 未放行这次签名（\(decision.label)），并非服务器拒绝了密钥"
     }
 
-    public func verifyHost(_ host: ManagedHost) async {
+    /// Runs the recommended connectivity check for a host. Once SSH integration is active, this exercises the
+    /// live `~/.ssh/config` with public-key diagnostics so a passing check also unlocks zero-plaintext shredding.
+    func testHostConnection(_ host: ManagedHost) async {
+        guard acceptsWorkspaceResult else { return }
+        // One button, but the check behind it depends on SSH integration: drop finished results of the other checks
+        // so an old failure is not listed next to the new outcome. A migration verification stays, because deleting
+        // the original key file depends on it.
+        hostChecks[host.id] = hostChecks[host.id]?.filter { kind, check in
+            kind == .audit || check.running || check.migrationVerification != nil
+        }
+        switch HostTestStrategy.recommended(isSSHConnected: isTakeoverEnabled, hasBoundKey: host.keyID != nil) {
+        case .configuredWithMigrationCheck:
+            await testConfiguredLogin(host, diagnosePublicKey: true)
+        case .directKeyAuth:
+            await verifyHost(host)
+        case .configuredLoginOnly:
+            await testConfiguredLogin(host, diagnosePublicKey: false)
+        }
+    }
+
+    func verifyHost(_ host: ManagedHost) async {
         guard let keyID = host.keyID else { await testConfiguredLogin(host); return }
         await runHostCheck(host, kind: .key) { launched in
             guard let key = payload.keys.first(where: { $0.id == keyID }) else {
@@ -99,7 +119,7 @@ extension AppState {
         }
     }
 
-    public func testConfiguredLogin(_ host: ManagedHost, diagnosePublicKey: Bool = false) async {
+    func testConfiguredLogin(_ host: ManagedHost, diagnosePublicKey: Bool = false) async {
         await runHostCheck(host, kind: diagnosePublicKey ? .publicKeyDiagnostic : .login) { launched in
             let start = Date()
             let check = hostChecks[host.id]?[.publicKeyDiagnostic]
@@ -125,7 +145,7 @@ extension AppState {
         }
     }
 
-    public func testKeyConnectivity(
+    func testKeyConnectivity(
         key: ManagedSSHKey?,
         user: String,
         host: String,
@@ -183,7 +203,7 @@ extension AppState {
         }
     }
 
-    func recordVerifiedIdentity(_ result: SSHConnectivityResult, host: String, user: String, port: Int) async {
+    internal func recordVerifiedIdentity(_ result: SSHConnectivityResult, host: String, user: String, port: Int) async {
         guard acceptsWorkspaceResult, let keyID = result.matchedKeyID,
               let hostKey = result.verifiedHostKeyFingerprint else { return }
         let identity = VerifiedSSHIdentity(host: host, user: user, port: port, hostKeyFingerprint: hostKey, keyID: keyID)
@@ -196,7 +216,7 @@ extension AppState {
         }
     }
 
-    public func auditRemoteHost(_ host: ManagedHost) async {
+    func auditRemoteHost(_ host: ManagedHost) async {
         await runHostCheck(host, kind: .audit) { launched in
             let session = vaultSessionGeneration
             let check = hostChecks[host.id]?[.audit]

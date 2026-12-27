@@ -797,6 +797,50 @@ struct WorkspaceSelectionStyle: ButtonStyle {
     }
 }
 
+/// Full-row clickable DisclosureGroup style so users can toggle by clicking the title or anywhere on the row
+/// instead of aiming for macOS's tiny default disclosure triangle.
+struct WorkspaceDisclosureGroupStyle: DisclosureGroupStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if reduceMotion {
+                    configuration.isExpanded.toggle()
+                } else {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        configuration.isExpanded.toggle()
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.ksMuted)
+                        .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
+                        .frame(width: 14, height: 14)
+                        .accessibilityHidden(true)
+                    configuration.label
+                        .foregroundStyle(Color.ksInk)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(WorkspaceSelectionStyle(selected: false))
+            .padding(.horizontal, -8)
+            .accessibilityValue(configuration.isExpanded ? "已展开" : "已收起")
+
+            if configuration.isExpanded {
+                configuration.content
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
 struct WorkspaceRecordList<Record: Identifiable, Row: View>: View {
     var records: [Record]
     @Binding var selection: Record.ID?

@@ -103,7 +103,7 @@ struct VaultGateView: View {
                             }
 
                             // Private keys live only in the vault, so a forgotten master password loses every key.
-                            Label("主密码无法找回或重置。忘记后，保险库中的密钥将无法恢复。创建后请在「备份与导出」中导出一份备份。",
+                            Label("主密码无法找回或重置。忘记后，保险库中的密钥将无法恢复。创建后请在「安全中心 › 备份与恢复」中导出一份备份。",
                                   systemImage: "exclamationmark.triangle")
                                 .font(.ksDetail)
                                 .foregroundStyle(Color.ksWarning)

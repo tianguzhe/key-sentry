@@ -44,10 +44,10 @@ struct KeyBoundServicesSection: View {
         let otherHosts = otherHosts
         let externalServices = externalServices
 
-        WorkspaceSection(title: "已绑定的主机与 Git 路径路由") {
+        WorkspaceSection(title: "关联的连接") {
             VStack(alignment: .leading, spacing: 10) {
                 if boundHosts.isEmpty, boundGitRoutes.isEmpty {
-                    Text("尚未绑定任何受管主机或 Git 路径路由。")
+                    Text("尚未关联任何受管主机或 Git 路径路由。")
                         .font(.ksDetail)
                         .foregroundStyle(Color.ksMuted)
                 } else {
@@ -61,17 +61,12 @@ struct KeyBoundServicesSection: View {
                     }
                 }
 
-                HStack(spacing: 8) {
-                    Button {
-                        showAddGitRoute = true
-                    } label: {
-                        Label("添加 Git 路径路由…", systemImage: "point.3.connected.trianglepath.dotted")
-                    }
-                    .buttonStyle(WorkspaceButtonStyle())
-                    .controlSize(.small)
-
+                WorkspaceMenu("添加关联", icon: "plus") {
+                    Button("添加 Git 路径路由…") { showAddGitRoute = true }
+                    Button("新增受管主机…") { hostSheetRequest = HostSheetRequest(service: nil) }
                     if !otherHosts.isEmpty {
-                        WorkspaceMenu("绑定已有主机", icon: "link") {
+                        Divider()
+                        Menu("绑定已有主机") {
                             ForEach(otherHosts) { host in
                                 let portSuffix = host.port == 22 ? "" : ":\(host.port)"
                                 Button("\(host.alias)（\(host.user)@\(host.hostName)\(portSuffix)）") {
@@ -80,14 +75,6 @@ struct KeyBoundServicesSection: View {
                             }
                         }
                     }
-
-                    Button {
-                        hostSheetRequest = HostSheetRequest(service: nil)
-                    } label: {
-                        Label("新增绑定主机…", systemImage: "plus")
-                    }
-                    .buttonStyle(WorkspaceButtonStyle())
-                    .controlSize(.small)
                 }
 
                 if !externalServices.isEmpty {

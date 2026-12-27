@@ -904,7 +904,7 @@ public actor VaultStore {
                 $0.hostName.caseInsensitiveCompare(host.hostName) != .orderedSame || $0.user != host.user || $0.port != host.port
             }) {
                 conflictingAliases.insert(alias)
-                report.failedHosts.append("\(host.alias) · 备份 \(host.user)@\(host.hostName):\(host.port)，本机 \(local.user)@\(local.hostName):\(local.port)。已跳过此主机和密钥绑定，请在 SSH 主机页核对。")
+                report.failedHosts.append("\(host.alias) · 备份 \(host.user)@\(host.hostName):\(host.port)，本机 \(local.user)@\(local.hostName):\(local.port)。已跳过此主机和密钥绑定，请在「连接」中核对。")
                 continue
             }
             guard aliases.insert(host.alias.lowercased()).inserted else {

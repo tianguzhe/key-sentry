@@ -3,27 +3,34 @@ import KeySentryAudit
 import KeySentryCore
 import SwiftUI
 
-/// Opens the reviewed flow that connects ssh to KeySentry, or disconnects it. Every entry point uses this button, so
-/// `~/.ssh/config` is never written without the preview.
+/// Opens the reviewed flow that connects ssh to KeySentry, or disconnects it. Every entry point uses this button or
+/// presents `ConnectSSHSheet` itself, so `~/.ssh/config` is never written without the preview.
 struct ConnectSSHButton: View {
     let appState: AppState
     var title = "接入 SSH…"
     var kind = WorkspaceButtonStyle.Kind.secondary
     var disconnect = false
-    var onFinish: () -> Void = {}
+    /// Pass the connection state here instead of wrapping the button in `if`: finishing the flow flips that state,
+    /// and removing the whole view would close the sheet before it shows the backup file and any agent conflicts.
+    var isNeeded = true
     @State private var presented = false
 
     var body: some View {
-        Button(title) { presented = true }
-            .buttonStyle(WorkspaceButtonStyle(kind: kind))
-            .disabled(!appState.isUnlocked)
-            .sheet(isPresented: $presented, onDismiss: onFinish) {
-                ConnectSSHSheet(appState: appState, disconnect: disconnect)
+        // The stack stays in place to hold the sheet while the button itself comes and goes.
+        ZStack {
+            if isNeeded {
+                Button(title) { presented = true }
+                    .buttonStyle(WorkspaceButtonStyle(kind: kind))
+                    .disabled(!appState.isUnlocked)
             }
+        }
+        .sheet(isPresented: $presented) {
+            ConnectSSHSheet(appState: appState, disconnect: disconnect)
+        }
     }
 }
 
-private struct ConnectSSHSheet: View {
+struct ConnectSSHSheet: View {
     let appState: AppState
     let disconnect: Bool
     @Environment(\.dismiss) private var dismiss
@@ -141,7 +148,7 @@ private struct ConnectSSHSheet: View {
                 .font(.ksLabel)
                 .foregroundStyle(connected ? Color.ksSuccess : Color.ksWarning)
             if !disconnect, !appState.agentConflicts.isEmpty {
-                Text("检测到 \(appState.agentConflicts.count) 处其他 Agent 配置，部分主机可能仍使用它们。可在「设置 › SSH Agent 自检」中查看。")
+                Text("检测到 \(appState.agentConflicts.count) 处其他 Agent 配置，部分主机可能仍使用它们。可在「设置 › 自检」中查看。")
                     .font(.ksDetail).foregroundStyle(Color.ksWarning).fixedSize(horizontal: false, vertical: true)
             }
             if let backup {

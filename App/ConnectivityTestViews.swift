@@ -112,7 +112,7 @@ struct ConnectivityTestSheet: View {
             if let target = connectionTarget, lastResult?.succeeded == true,
                appState.payload.matchingHosts(for: target).count > 1, chosenHost?.alias == nil
             {
-                Picker("接管别名", selection: $selectedAlias) {
+                Picker("关联别名", selection: $selectedAlias) {
                     Text("请选择…").tag(String?.none)
                     ForEach(appState.payload.matchingHosts(for: target)) { host in
                         Text(host.alias).tag(Optional(host.alias))
@@ -127,7 +127,7 @@ struct ConnectivityTestSheet: View {
                 {
                     let alias = chosenHost?.alias ?? selectedAlias
                     let resolved = try? appState.payload.takeoverHost(for: target, selectedAlias: alias)
-                    Button(pendingConfigSync ? "重试同步" : (savedTakeover ? "已启用接管" : "为「\(resolved?.alias ?? alias ?? target.alias)」启用接管")) {
+                    Button(pendingConfigSync ? "重试同步" : (savedTakeover ? "已保存并接入" : "为「\(resolved?.alias ?? alias ?? target.alias)」启用 SSH 接入")) {
                         if pendingConfigSync {
                             appState.performWorkspaceTask {
                                 savedTakeover = await appState.retryConfigSync()

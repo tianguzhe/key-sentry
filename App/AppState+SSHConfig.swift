@@ -234,7 +234,7 @@ extension AppState {
                     : "已移除托管配置中的默认 SSH Agent"
             } catch {
                 guard session == vaultSessionGeneration else { return }
-                errorBanner = "切换全局接管失败：\(error.localizedDescription)"
+                errorBanner = "切换默认 SSH Agent 失败：\(error.localizedDescription)"
             }
         }
     }

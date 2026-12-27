@@ -66,7 +66,7 @@ xcodegen generate && xcodebuild -project KeySentry.xcodeproj -scheme KeySentry -
 - **KeySentryAudit**
   - `RiskScanner`：扫描 `~/.ssh` 的弱算法、宽权限、无口令私钥、证书过期等。
   - `SSHConfigManager`：托管配置只写 `~/.ssh/config.d/keysentry.conf`（公钥 + `IdentitiesOnly yes` + `IdentityAgent`），可还原；检测与其它 agent 的冲突及位置不当的 `Include`。
-  - `SSHIncludeInstaller.swift`：唯一会改动用户 `~/.ssh/config` 的代码，只增删 KeySentry 自己的 `Include` 块。必须先生成 `SSHIncludeChange` 供用户预览，再由 `applyIncludeChange` 执行：文件在预览后变化则拒绝，先备份再原子替换，写入符号链接指向的真实文件，未生效则回滚。界面入口统一用 `ConnectSSHButton`。
+  - `SSHIncludeInstaller.swift`：唯一会改动用户 `~/.ssh/config` 的代码，只增删 KeySentry 自己的 `Include` 块。必须先生成 `SSHIncludeChange` 供用户预览，再由 `applyIncludeChange` 执行：文件在预览后变化则拒绝，先备份再原子替换，写入符号链接指向的真实文件，未生效则回滚。界面入口统一用 `ConnectSSHButton`；所在视图会随接入状态消失时，把 `ConnectSSHSheet` 挂到视图根部。
   - `RemoteSSHTools`：远端 `sshd -T` 巡检、连通性测试；`KnownHostsFile`：known_hosts 解析与指纹管理。
 
 ### App 层
@@ -79,7 +79,7 @@ xcodegen generate && xcodebuild -project KeySentry.xcodeproj -scheme KeySentry -
   - `syncAgentIdentities()` 必须先更新 `ageServer` 再更新 `agentServer`：后者会放行所有等待解锁的客户端，其中包括 age 请求。
   - 解锁状态或密钥变化后需调用 `syncAgentState()` 同步到 agent 并重写托管 ssh config。
   - 签名审计先立即插入 `payload.auditLog`（UI 即时可见），再合并写盘；未写入保险库的条目保存在加密的 audit journal 中，下次解锁时恢复。
-  - 状态提示用 `statusBanner` / `errorBanner`；导出类操作用 `showStatus(_:revealing:)` 附带「在 Finder 中显示」。
+  - 状态提示用 `statusBanner`（底部浮层 `.statusToast`，自动消失、不占布局）/ `errorBanner`（页面顶部，手动关闭）；导出类操作用 `showStatus(_:revealing:)` 附带「在 Finder 中显示」。
 - `KeySentryApp.swift`：App 入口与 `KeySentryAppDelegate`（菜单栏常驻，关窗 / ⌘Q 只隐藏不退出；处理 Finder 打开的 `.keysentry` 文件）、菜单栏内容 `MenuBarContentView`、`SigningApprovalPanelController`（锚定状态栏的审批 / 解锁弹窗，内容视图在 `SigningApprovalViews.swift`）。
 - `SettingsView`：标准设置窗口（⌘,）。
 - 配色分工：墨蓝（`ksAccent` / `ksAction` / `ksSelection`）只用于可交互与选中，金色（`ksBrass` + `ksCabinet`）只用于品牌图标，状态色只表达状态。

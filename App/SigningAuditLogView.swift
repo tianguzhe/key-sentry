@@ -213,7 +213,7 @@ struct SigningAuditLogView: View {
         let existingKeyIDs = ageIdentityIDs.union(appState.payload.keys.map(\.id))
 
         VStack(spacing: 0) {
-            WorkspacePageHeader(title: "签名记录", subtitle: headerSubtitle) {
+            WorkspacePageHeader(title: "活动", subtitle: headerSubtitle) {
                 WorkspaceMenu("导出与验证", icon: "checkmark.seal") {
                     Button("导出筛选结果（CSV）…") { export(entries, as: .csv) }
                         .disabled(entries.isEmpty)
@@ -262,8 +262,14 @@ struct SigningAuditLogView: View {
                                             : (empty ? "SSH 或 Git 通过 KeySentry Agent 签名后，结果会显示在这里。" : "可以清除搜索词或切换结果筛选。"),
                                         icon: "list.bullet.rectangle")
                     {
-                        if notRouted {
-                            ConnectSSHButton(appState: appState, kind: .primary)
+                        if empty {
+                            ConnectSSHButton(appState: appState, kind: .primary, isNeeded: notRouted)
+                        } else {
+                            Button("清除筛选") {
+                                searchText = ""
+                                filter = .all
+                            }
+                            .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                         }
                     }
                 } else {

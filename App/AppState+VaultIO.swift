@@ -9,7 +9,7 @@ public extension AppState {
     func openBackupFile(_ url: URL) {
         pendingBackupFile = url
         if isUnlocked {
-            selectedSection = .backup
+            openSecurity(.backup)
         } else if isInitialized {
             // Merging needs the current vault, so the file waits for the unlock instead of being dropped.
             gateError = nil

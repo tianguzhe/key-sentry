@@ -79,7 +79,7 @@ struct OrderedHostList: NSViewRepresentable {
             let host = parent.hosts[row]
             if table.selectedRow != row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
             let menu = NSMenu()
-            menu.addItem(item(host.keyID == nil ? "测试 SSH 登录" : "验证绑定密钥") { [parent] in parent.actions.test(host) })
+            menu.addItem(item("测试连接") { [parent] in parent.actions.test(host) })
             menu.addItem(item("复制 ssh \(host.alias)") { [parent] in parent.actions.copyCommand(host) })
             menu.addItem(.separator())
             menu.addItem(item("编辑主机…") { [parent] in parent.actions.edit(host) })

@@ -9,6 +9,7 @@ struct AgentDiagnosticsView: View {
     @State private var hostID: UUID?
     @State private var status: LocalStatus?
     @State private var refreshCount = 0
+    @State private var showConnectSSH = false
 
     private struct LocalStatus: Sendable {
         let socket: String
@@ -93,6 +94,10 @@ struct AgentDiagnosticsView: View {
         .padding(24)
         .frame(width: 530)
         .background(Color.ksSurface)
+        // Attached to the root: finishing the flow changes the conditions that show the rows holding the button.
+        .sheet(isPresented: $showConnectSSH, onDismiss: { refreshCount += 1 }) {
+            ConnectSSHSheet(appState: appState, disconnect: false)
+        }
         .task(id: Probe(alias: selectedHost?.alias ?? "", refreshCount: refreshCount)) {
             let alias = selectedHost?.alias ?? ""
             status = nil
@@ -122,7 +127,7 @@ struct AgentDiagnosticsView: View {
                         .buttonStyle(WorkspaceButtonStyle())
                         .disabled(!appState.isUnlocked)
                 } else {
-                    ConnectSSHButton(appState: appState) { refreshCount += 1 }
+                    connectSSHButton
                 }
             }
             if config.managedConfigExists, !config.includesManagedConfig {
@@ -135,7 +140,7 @@ struct AgentDiagnosticsView: View {
                             .accessibilityHint(include.location)
                     }
                 }
-                ConnectSSHButton(appState: appState) { refreshCount += 1 }
+                connectSSHButton
             }
             if selectedHost != nil {
                 switch config.selection {
@@ -152,6 +157,12 @@ struct AgentDiagnosticsView: View {
         } else if let error = status.configurationError {
             row("SSH 配置", detail: error, passed: false)
         }
+    }
+
+    private var connectSSHButton: some View {
+        Button("接入 SSH…") { showConnectSSH = true }
+            .buttonStyle(WorkspaceButtonStyle())
+            .disabled(!appState.isUnlocked)
     }
 
     private func syncConfiguration() {

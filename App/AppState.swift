@@ -9,21 +9,17 @@ import ServiceManagement
 public enum SidebarSection: String, CaseIterable, Identifiable {
     case keys
     case hosts
-    case migration
-    case audit
     case logs
-    case backup
+    case security
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .keys: "密钥与证书"
-        case .hosts: "SSH 主机"
-        case .migration: "零明文迁移"
-        case .audit: "风险扫描"
-        case .logs: "签名记录"
-        case .backup: "备份与导出"
+        case .keys: "密钥"
+        case .hosts: "连接"
+        case .logs: "活动"
+        case .security: "安全中心"
         }
     }
 
@@ -31,10 +27,24 @@ public enum SidebarSection: String, CaseIterable, Identifiable {
         switch self {
         case .keys: "key"
         case .hosts: "server.rack"
-        case .migration: "arrow.right.doc.on.clipboard"
-        case .audit: "shield.lefthalf.filled"
         case .logs: "list.bullet.rectangle"
-        case .backup: "lock.doc"
+        case .security: "shield.lefthalf.filled"
+        }
+    }
+}
+
+public enum SecuritySubTab: String, CaseIterable, Identifiable {
+    case audit
+    case migration
+    case backup
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .audit: "风险扫描"
+        case .migration: "零明文迁移"
+        case .backup: "备份与恢复"
         }
     }
 }
@@ -221,6 +231,7 @@ public final class AppState {
     public var selectedHostID: UUID?
     public var selectedHostsTab: HostsSubTab = .hosts
     public var selectedKeysTab: KeysSubTab = .ssh
+    public var selectedSecurityTab: SecuritySubTab = .audit
     public var selectedAgeIdentityID: UUID?
     /// One-shot request from the menu bar to reveal a signing record; the log view clears it once scrolled.
     public var focusedSigningLogEntryID: UUID?
@@ -245,12 +256,19 @@ public final class AppState {
     /// File the current status banner reports on (an export), offered as "在 Finder 中显示". Any new status
     /// message clears it so the button never points at an older file.
     var statusBannerFileURL: URL?
+    /// Toasts under the pointer. Shared because the main and Settings windows both show the message and run its
+    /// timer: hovering one must keep the other from clearing it, and closing one must not end the other's hover.
+    var hoveredStatusToasts: Set<UUID> = []
+    /// Changes with every message, so repeating the same text restarts the timer.
+    private(set) var statusRevision: UInt64 = 0
     /// A `.keysentry` file opened from Finder or dropped on the window, waiting for the view that handles it:
     /// the restore sheet before a vault exists, otherwise the merge sheet on the backup page once unlocked.
     var pendingBackupFile: URL?
     /// Unbacked keys the user chose "稍后" for. Memory-only: the reminder returns after a relaunch, or as soon
     /// as another key is missing from the backup.
     var snoozedBackupReminderKeyIDs: Set<UUID> = []
+    /// Memory-only, like the backup reminder: "稍后" lasts until the next launch.
+    var connectSSHReminderSnoozed = false
 
     /// Mirrors the Touch ID wrap file next to the vault.
     public var isTouchIDUnlockEnabled = false
@@ -270,6 +288,20 @@ public final class AppState {
         return missing.isSubset(of: snoozedBackupReminderKeyIDs) ? [] : missing
     }
 
+    var securitySummary: SecurityCenterSummary {
+        SecurityCenterSummary(
+            criticalCount: scanReport.criticalCount,
+            warningCount: scanReport.warningCount,
+            pendingLocalKeyCount: scanReport.localPrivateKeys.count,
+            unbackedKeyCount: payload.keysMissingFromBackup.count + payload.ageIdentitiesMissingFromBackup.count
+        )
+    }
+
+    public func openSecurity(_ tab: SecuritySubTab) {
+        selectedSecurityTab = tab
+        selectedSection = .security
+    }
+
     var workspaceError: String?
     @TaskLocal static var actionSession: UInt64?
     var acceptsWorkspaceResult: Bool {
@@ -286,6 +318,7 @@ public final class AppState {
         set {
             guard acceptsWorkspaceResult else { return }
             workspaceStatus = newValue
+            statusRevision &+= 1
             statusBannerFileURL = nil
         }
     }
@@ -647,8 +680,6 @@ public final class AppState {
                 await repairLegacyRotationAccounts()
                 await syncAgentState()
                 await refreshScan()
-                guard isUnlocked, openedSession == vaultSessionGeneration else { return }
-                statusBanner = "已解锁保险库，共托管 \(payload.keys.count) 把密钥"
             } catch {
                 if started == vaultSessionGeneration { gateError = error.localizedDescription }
             }
@@ -824,9 +855,9 @@ public final class AppState {
         {
             statusBanner = summary
         } else {
-            errorBanner = summary + "。请在备份页核对明细。"
+            errorBanner = summary + "。请在「安全中心 › 备份与恢复」核对明细。"
         }
-        if !report.details.isEmpty { selectedSection = .backup }
+        if !report.details.isEmpty { openSecurity(.backup) }
     }
 
     public func clearBanners() {

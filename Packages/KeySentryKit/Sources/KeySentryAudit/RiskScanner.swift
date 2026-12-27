@@ -327,7 +327,7 @@ public enum RiskScanner {
                         detail: "文件 \(url.path) 未设口令且直接暴露在 ~/.ssh/，本机任意非沙盒软件或脚本均可直接读取上传。",
                         recommendation: inVault
                             ? "该密钥已在 KeySentry 保险库托管，验证连通后请立即安全销毁本地明文文件。"
-                            : "请使用「零明文迁移向导」将其迁入 KeySentry 加密保险库，验证后销毁原文件。",
+                            : "请在「安全中心 › 零明文迁移」中将其迁入 KeySentry 加密保险库，验证后销毁原文件。",
                         targetPath: url.path,
                         action: inVault ? .shredPlaintextFile(discovered) : .migrateToVault(path: url.path)
                     ))
@@ -446,7 +446,7 @@ public enum RiskScanner {
                     detail: never
                         ? "私钥只保存在本机保险库中。更换电脑、硬盘损坏或忘记主密码时，没有备份的密钥将无法恢复。"
                         : "上次导出备份后新增了：\(missing.joined(separator: "、"))。",
-                    recommendation: "在「备份与导出」中导出一份加密备份，并保存在这台 Mac 以外的地方。",
+                    recommendation: "在「安全中心 › 备份与恢复」中导出一份加密备份，并保存在这台 Mac 以外的地方。",
                     action: .exportBackup
                 ))
             }

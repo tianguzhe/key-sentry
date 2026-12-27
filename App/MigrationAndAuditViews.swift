@@ -5,9 +5,85 @@ import KeySentryCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Zero-Plaintext Migration Wizard
+// MARK: - Unified Security Center (Risk Audit + Zero-Plaintext Migration + Backup)
 
-struct MigrationWizardView: View {
+struct SecurityCenterView: View {
+    @Bindable var appState: AppState
+    @State private var showChangePassword = false
+
+    private var summary: SecurityCenterSummary { appState.securitySummary }
+
+    private var subtitle: String {
+        switch appState.selectedSecurityTab {
+        case .audit: "检查本机 SSH 文件、密钥强度、证书有效期和审批策略。"
+        case .migration: "迁入本机现有私钥、验证连接，再安全删除原文件。"
+        case .backup: "导出加密全库备份，或合并已有 .keysentry 文件。"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            WorkspacePageHeader(title: "安全中心", subtitle: subtitle) {
+                HStack(spacing: 10) {
+                    WorkspaceSegmentedControl(
+                        title: "安全中心视图",
+                        options: SecuritySubTab.allCases,
+                        selection: $appState.selectedSecurityTab
+                    ) { tabLabel($0) }
+
+                    if appState.selectedSecurityTab != .backup {
+                        Button {
+                            appState.performWorkspaceTask {
+                                await appState.refreshScan()
+                                appState.statusBanner = "已完成本地与保险库安全扫描。"
+                            }
+                        } label: {
+                            Label("重新扫描", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(kind: appState.selectedSecurityTab == .audit ? .primary : .secondary))
+                    } else {
+                        Button("修改主密码…") { showChangePassword = true }
+                            .buttonStyle(WorkspaceButtonStyle())
+                            .disabled(!appState.isUnlocked || appState.isBusy)
+                    }
+                }
+            }
+
+            Group {
+                switch appState.selectedSecurityTab {
+                case .audit:
+                    RiskAuditPane(appState: appState)
+                case .migration:
+                    MigrationWizardPane(appState: appState)
+                case .backup:
+                    BackupAndRestorePane(appState: appState)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .sheet(isPresented: $showChangePassword) { ChangeMasterPasswordSheet(appState: appState) }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard !appState.isBusy, let url = urls.first(where: \.isKeySentryBackup) else { return false }
+            appState.openBackupFile(url)
+            return true
+        }
+    }
+
+    private func tabLabel(_ tab: SecuritySubTab) -> String {
+        switch tab {
+        case .audit:
+            summary.riskIssueCount > 0 ? "风险扫描 (\(summary.riskIssueCount))" : "风险扫描"
+        case .migration:
+            summary.pendingLocalKeyCount > 0 ? "零明文迁移 (\(summary.pendingLocalKeyCount))" : "零明文迁移"
+        case .backup:
+            summary.unbackedKeyCount > 0 ? "备份与恢复 (\(summary.unbackedKeyCount))" : "备份与恢复"
+        }
+    }
+}
+
+// MARK: - Zero-Plaintext Migration Pane
+
+private struct MigrationWizardPane: View {
     @Bindable var appState: AppState
     @State private var selectedPaths: Set<String> = []
     @State private var customNames: [String: String] = [:]
@@ -38,20 +114,8 @@ struct MigrationWizardView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            WorkspacePageHeader(title: "零明文迁移", subtitle: "迁入现有私钥、验证连接，再删除原文件。") {
-                Button {
-                    appState.performWorkspaceTask {
-                        await appState.refreshScan()
-                        syncSelection()
-                    }
-                } label: {
-                    Label("重新扫描", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(WorkspaceButtonStyle())
-            }
-            scrollContent
-        }
+        scrollContent
+            .onChange(of: localKeys.map(\.id)) { _, _ in syncSelection() }
     }
 
     private var scrollContent: some View {
@@ -74,7 +138,7 @@ struct MigrationWizardView: View {
                             Toggle("同时导入 ~/.ssh/config 中已有 Host 并自动绑定对应密钥", isOn: $importExistingHosts)
                                 .font(.ksDetail)
 
-                            Button("迁入 \(selectedCount) 把密钥并启用接管") {
+                            Button("迁入 \(selectedCount) 把密钥并生成配置") {
                                 let keys = localKeys.filter { selectedPaths.contains($0.id) && !$0.alreadyInVault }
                                 if importExistingHosts { previewHosts(with: keys) }
                                 else { migrate(keys: keys, importHosts: false) }
@@ -118,20 +182,20 @@ struct MigrationWizardView: View {
                         HStack {
                             Image(systemName: appState.isTakeoverEnabled ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                                 .foregroundStyle(appState.isTakeoverEnabled ? Color.ksAccent : .ksWarning)
-                            Text(appState.isTakeoverEnabled ? "SSH 自动接管已启用" : "SSH 尚未接入，ssh 和 git 还不会使用保险库中的密钥")
-                            if !appState.isTakeoverEnabled { ConnectSSHButton(appState: appState) }
+                            Text(appState.isTakeoverEnabled ? "SSH 已接入" : "SSH 尚未接入，ssh 和 git 还不会使用保险库中的密钥")
+                            ConnectSSHButton(appState: appState, isNeeded: !appState.isTakeoverEnabled)
                         }
                         HStack(spacing: 10) {
-                            Button("导出加密备份") {
-                                appState.selectedSection = .backup
+                            Button("前往备份与恢复") {
+                                appState.selectedSecurityTab = .backup
                             }
                             .buttonStyle(WorkspaceButtonStyle())
-                            Button("测试 SSH 连通") {
+                            Button("测试 SSH 连接") {
                                 showConnectivityTestSheet = true
                             }
                             .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                             .disabled(appState.payload.keys.isEmpty)
-                            Button("查看 SSH 主机") {
+                            Button("前往连接验证主机") {
                                 appState.selectedSection = .hosts
                             }
                             .buttonStyle(WorkspaceButtonStyle())
@@ -152,7 +216,7 @@ struct MigrationWizardView: View {
                             VStack(alignment: .leading, spacing: 7) {
                                 Text("删除前请验证连接并备份")
                                     .font(.ksBody.weight(.semibold))
-                                Text("请在 SSH Agent 自检中验证每把密钥的绑定主机。删除前会再次核对 SSH 配置与原文件。")
+                                Text("请在「连接」中对每台绑定主机执行「测试连接」（或在设置 › 自检中验证）。删除前会再次核对 SSH 配置与原文件。")
                                 Text("在 APFS 或 SSD 上，覆写无法保证物理擦除旧数据。请确认已开启 FileVault 全盘加密。")
                             }
                             .font(.ksBody)
@@ -230,11 +294,16 @@ struct MigrationWizardView: View {
     }
 
     private func localKeyRow(_ item: DiscoveredLocalKey) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        let isSelected = selectedPaths.contains(item.id)
+        let toggleSelection = {
+            guard !item.alreadyInVault else { return }
+            if isSelected { selectedPaths.remove(item.id) } else { selectedPaths.insert(item.id) }
+        }
+        return HStack(alignment: .top, spacing: 12) {
             Toggle("选择 \(item.fileName)", isOn: Binding(
-                get: { selectedPaths.contains(item.id) },
-                set: { isSelected in
-                    if isSelected { selectedPaths.insert(item.id) } else { selectedPaths.remove(item.id) }
+                get: { isSelected },
+                set: { selected in
+                    if selected { selectedPaths.insert(item.id) } else { selectedPaths.remove(item.id) }
                 }
             ))
             .labelsHidden()
@@ -242,22 +311,31 @@ struct MigrationWizardView: View {
             .padding(.top, 3)
 
             VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 8) {
-                    Text(item.fileName)
-                        .font(.ksBody.weight(.semibold))
-                    RiskBadge(severity: item.metadata.algorithm.securityLevel)
-                    if item.alreadyInVault {
-                        WorkspacePill(title: "已迁入保险库")
+                Button(action: toggleSelection) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            Text(item.fileName)
+                                .font(.ksBody.weight(.semibold))
+                                .foregroundStyle(Color.ksInk)
+                            RiskBadge(severity: item.metadata.algorithm.securityLevel)
+                            if item.alreadyInVault {
+                                WorkspacePill(title: "已迁入保险库")
+                            }
+                        }
+                        Text("\(item.metadata.algorithm.displayName) · \(item.metadata.formatDescription) · 权限 \(String(format: "%04o", item.posixPermissions))")
+                            .font(.ksDetail)
+                            .foregroundStyle(Color.ksMuted)
+                        if !item.metadata.comment.isEmpty {
+                            Text("注释  \(item.metadata.comment)")
+                                .font(.ksDetail)
+                                .foregroundStyle(Color.ksMuted)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                Text("\(item.metadata.algorithm.displayName) · \(item.metadata.formatDescription) · 权限 \(String(format: "%04o", item.posixPermissions))")
-                    .font(.ksDetail)
-                    .foregroundStyle(Color.ksMuted)
-                if !item.metadata.comment.isEmpty {
-                    Text("注释  \(item.metadata.comment)")
-                        .font(.ksDetail)
-                        .foregroundStyle(Color.ksMuted)
-                }
+                .buttonStyle(.plain)
+                .disabled(item.alreadyInVault)
 
                 if !item.alreadyInVault {
                     HStack(alignment: .top, spacing: 12) {
@@ -368,9 +446,9 @@ private struct MigrationStep<Content: View>: View {
     }
 }
 
-// MARK: - Risk Audit View
+// MARK: - Risk Audit Pane
 
-struct RiskAuditView: View {
+private struct RiskAuditPane: View {
     @Bindable var appState: AppState
     @State private var findingPendingShred: RiskFinding?
     @State private var severityFilter: RiskSeverity?
@@ -381,66 +459,52 @@ struct RiskAuditView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            WorkspacePageHeader(title: "风险扫描", subtitle: "检查本机 SSH 文件、密钥强度、证书有效期和审批策略。") {
-                Button {
-                    appState.performWorkspaceTask {
-                        await appState.refreshScan()
-                        appState.statusBanner = "已完成本地与保险库风险扫描。"
-                    }
-                } label: {
-                    Label("重新扫描", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-            }
+        HStack(alignment: .top, spacing: 18) {
+            summary
+                .frame(width: 228)
 
-            HStack(alignment: .top, spacing: 18) {
-                summary
-                    .frame(width: 228)
-
-                VStack(spacing: 0) {
-                    HStack(spacing: 10) {
-                        Text("扫描结果").font(.ksSectionTitle)
-                            .foregroundStyle(Color.ksInk)
-                            .accessibilityAddTraits(.isHeader)
-                        Spacer()
-                        Picker("严重程度", selection: $severityFilter) {
-                            Text("全部级别").tag(RiskSeverity?.none)
-                            ForEach([RiskSeverity.critical, .warning, .info, .safe], id: \.self) { severity in
-                                Text(severity.label).tag(RiskSeverity?.some(severity))
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                        .controlSize(.large)
-                    }
-                    .padding(18)
-
-                    Rectangle().fill(Color.ksLine).frame(height: 1)
-
-                    if displayedFindings.isEmpty {
-                        WorkspaceEmptyState(title: severityFilter == nil ? "未发现风险" : "此级别暂无结果",
-                                            detail: severityFilter == nil ? "已检查本机 SSH 文件和保险库密钥。" : "可切换级别查看其他结果。",
-                                            icon: severityFilter == nil ? "checkmark.shield" : "line.3.horizontal.decrease") {}
-                    } else {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                ForEach(displayedFindings) { finding in
-                                    findingRow(finding)
-                                        .padding(.vertical, 14)
-                                    if finding.id != displayedFindings.last?.id { Divider() }
-                                }
-                            }
-                            .padding(.horizontal, 18)
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Text("扫描结果").font(.ksSectionTitle)
+                        .foregroundStyle(Color.ksInk)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Picker("严重程度", selection: $severityFilter) {
+                        Text("全部级别").tag(RiskSeverity?.none)
+                        ForEach([RiskSeverity.critical, .warning, .info, .safe], id: \.self) { severity in
+                            Text(severity.label).tag(RiskSeverity?.some(severity))
                         }
                     }
+                    .labelsHidden()
+                    .fixedSize()
+                    .controlSize(.large)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .workspaceSurface(cornerRadius: 10)
+                .padding(18)
+
+                Rectangle().fill(Color.ksLine).frame(height: 1)
+
+                if displayedFindings.isEmpty {
+                    WorkspaceEmptyState(title: severityFilter == nil ? "未发现风险" : "此级别暂无结果",
+                                        detail: severityFilter == nil ? "已检查本机 SSH 文件和保险库密钥。" : "可切换级别查看其他结果。",
+                                        icon: severityFilter == nil ? "checkmark.shield" : "line.3.horizontal.decrease") {}
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(displayedFindings) { finding in
+                                findingRow(finding)
+                                    .padding(.vertical, 14)
+                                if finding.id != displayedFindings.last?.id { Divider() }
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                    }
+                }
             }
-            .padding(.horizontal, WorkspaceMetrics.pageInset)
-            .padding(.bottom, WorkspaceMetrics.pageBottomInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .workspaceSurface(cornerRadius: 10)
         }
+        .padding(.horizontal, WorkspaceMetrics.pageInset)
+        .padding(.bottom, WorkspaceMetrics.pageBottomInset)
         .task { await appState.refreshScan() }
         .confirmationDialog(
             "确认永久删除本地明文私钥文件？",
@@ -544,7 +608,7 @@ struct RiskAuditView: View {
                 Button("销毁磁盘明文", role: .destructive) { findingPendingShred = finding }
                     .buttonStyle(WorkspaceButtonStyle(kind: .destructive))
             } else {
-                Button("前往迁移验证") { appState.selectedSection = .migration }
+                Button("前往迁移验证") { appState.selectedSecurityTab = .migration }
                     .buttonStyle(WorkspaceButtonStyle())
             }
         case .rotateWeakKey:
@@ -554,7 +618,7 @@ struct RiskAuditView: View {
             Button("改为每次确认") { appState.performWorkspaceTask { await appState.remediate(finding) } }
                 .buttonStyle(WorkspaceButtonStyle())
         case .exportBackup:
-            Button("去导出备份") { appState.selectedSection = .backup }
+            Button("去导出备份") { appState.selectedSecurityTab = .backup }
                 .buttonStyle(WorkspaceButtonStyle())
         case .none:
             EmptyView()
@@ -562,99 +626,52 @@ struct RiskAuditView: View {
     }
 }
 
-// MARK: - Dual-Mode High-Strength Export & Backup View
+// MARK: - Backup & Restore Pane
 
-struct BackupAndExportView: View {
+private struct BackupAndRestorePane: View {
     @Bindable var appState: AppState
     @State private var exportError: String?
     @State private var exportPassword = ""
     @State private var exportConfirm = ""
     @State private var importFile: BackupFile?
-    @State private var currentMasterPassword = ""
-    @State private var newMasterPassword = ""
-    @State private var confirmNewMasterPassword = ""
-
-    private enum MaintenanceTask: String, CaseIterable, Identifiable {
-        case backup = "保险库备份"
-        case openSSH = "单密钥导出"
-        case password = "主密码"
-
-        var id: Self { self }
-
-        var icon: String {
-            switch self {
-            case .backup: "externaldrive"
-            case .openSSH: "key"
-            case .password: "lock.rotation"
-            }
-        }
-    }
-
-    @State private var task = MaintenanceTask.backup
 
     var body: some View {
-        VStack(spacing: 0) {
-            WorkspacePageHeader(title: "备份与导出", subtitle: "备份保险库、导出密钥或更新主密码。") {}
-
-            HStack(alignment: .top, spacing: 0) {
-                VStack(spacing: 5) {
-                    ForEach(MaintenanceTask.allCases) { item in
-                        Button {
-                            task = item
-                        } label: {
-                            HStack(spacing: 8) {
-                                Label(item.rawValue, systemImage: item.icon)
-                                Spacer()
-                            }
-                            .font(.ksLabel)
-                            .foregroundStyle(task == item ? Color.ksAccent : Color.ksInk)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 41)
-                        }
-                        .buttonStyle(WorkspaceSelectionStyle(selected: task == item))
-                        .accessibilityAddTraits(task == item ? [.isSelected] : [])
-                    }
-                }
-                .padding(14)
-                .frame(width: 208)
-
-                Rectangle().fill(Color.ksLine).frame(width: 1)
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        if let report = appState.lastBackupReport {
-                            WorkspaceSection(title: "最近一次恢复或合并") {
-                                Text(report.summary)
-                                ForEach(Array(report.details.enumerated()), id: \.offset) { _, line in
-                                    Text(line).font(.ksDetail).textSelection(.enabled)
-                                }
-                            }
-                        }
-                        switch task {
-                        case .backup: backupForm
-                        case .openSSH: openSSHForm
-                        case .password: passwordForm
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                if let report = appState.lastBackupReport {
+                    WorkspaceSection(title: "最近一次恢复或合并") {
+                        Text(report.summary)
+                        ForEach(Array(report.details.enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.ksDetail).textSelection(.enabled)
                         }
                     }
-                    .frame(maxWidth: 520, alignment: .leading)
-                    .padding(26)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Divider()
                 }
-                .frame(maxHeight: .infinity)
+
+                backupForm
+
+                Divider()
+
+                WorkspaceSection(title: "合并现有备份") {
+                    Button("选择备份文件…", systemImage: "folder", action: chooseBackup)
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .disabled(appState.isBusy)
+                    Text("也可以把 .keysentry 文件拖到此页，或在 Finder 中双击打开。需要导出单把 OpenSSH 私钥时，请在「密钥」详情的「更多」菜单中操作。")
+                        .font(.ksDetail)
+                        .foregroundStyle(Color.ksMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .workspaceSurface(cornerRadius: 10)
-            .padding(.horizontal, WorkspaceMetrics.pageInset)
-            .padding(.bottom, WorkspaceMetrics.pageBottomInset)
+            .frame(maxWidth: 560, alignment: .leading)
+            .padding(26)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard !appState.isBusy, importFile == nil, let url = urls.first(where: \.isKeySentryBackup) else { return false }
-            appState.openBackupFile(url)
-            return true
-        }
+        .workspaceSurface(cornerRadius: 10)
+        .padding(.horizontal, WorkspaceMetrics.pageInset)
+        .padding(.bottom, WorkspaceMetrics.pageBottomInset)
         .onChange(of: appState.pendingBackupFile, initial: true) { _, url in
             guard let url, importFile == nil else { return }
             appState.pendingBackupFile = nil
-            task = .backup
             importFile = BackupFile(url: url)
         }
         .sheet(item: $importFile) { file in
@@ -704,60 +721,6 @@ struct BackupAndExportView: View {
             Button("导出 .keysentry…", systemImage: "square.and.arrow.up", action: exportBackup)
                 .buttonStyle(WorkspaceButtonStyle(kind: .primary))
                 .disabled(exportPassword.count < 8 || exportPassword != exportConfirm || appState.isBusy)
-
-            Divider().padding(.vertical, 6)
-
-            WorkspaceSection(title: "合并现有备份") {
-                Button("选择备份文件…", systemImage: "folder", action: chooseBackup)
-                    .buttonStyle(WorkspaceButtonStyle())
-                    .disabled(appState.isBusy)
-                Text("也可以把 .keysentry 文件拖到此页，或在 Finder 中双击打开。")
-                    .font(.ksDetail)
-                    .foregroundStyle(Color.ksMuted)
-            }
-        }
-    }
-
-    private var openSSHForm: some View {
-        WorkspaceSection(title: "导出 OpenSSH 私钥") {
-            Text("选中密钥后，从「更多」导出加密私钥。导出的文件可用于 Linux 或其他 OpenSSH 客户端。")
-                .foregroundStyle(Color.ksMuted)
-            Button("前往密钥与证书", systemImage: "arrow.right") {
-                appState.selectedSection = .keys
-            }
-            .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-        }
-    }
-
-    private var passwordForm: some View {
-        WorkspaceSection(title: "修改保险库主密码") {
-            WorkspaceFieldGroup(title: "当前主密码") {
-                SecureField("输入当前主密码", text: $currentMasterPassword).workspaceTextInput()
-                    .accessibilityLabel("当前主密码")
-            }
-            WorkspaceFieldGroup(title: "新主密码") {
-                SecureField("至少 8 位", text: $newMasterPassword).workspaceTextInput()
-                    .accessibilityLabel("新主密码")
-            }
-            PasswordStrengthLabel(password: newMasterPassword)
-            WorkspaceFieldGroup(title: "确认新主密码") {
-                SecureField("再次输入新主密码", text: $confirmNewMasterPassword).workspaceTextInput()
-                    .accessibilityLabel("确认新主密码")
-            }
-            if !confirmNewMasterPassword.isEmpty, newMasterPassword != confirmNewMasterPassword {
-                WorkspaceErrorLabel(message: "两次输入的密码不一致")
-            }
-            Button("更新主密码") {
-                let current = currentMasterPassword
-                let next = newMasterPassword
-                currentMasterPassword = ""
-                newMasterPassword = ""
-                confirmNewMasterPassword = ""
-                appState.performWorkspaceTask { _ = await appState.changeMasterPassword(currentPassword: current, newPassword: next) }
-            }
-            .buttonStyle(WorkspaceButtonStyle(kind: .primary))
-            .disabled(currentMasterPassword.isEmpty || newMasterPassword.count < 8
-                || newMasterPassword != confirmNewMasterPassword || appState.isBusy)
         }
     }
 
