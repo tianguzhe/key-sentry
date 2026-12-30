@@ -685,12 +685,15 @@ private struct BackupAndRestorePane: View {
     @ViewBuilder private var backupStatus: some View {
         let missing = appState.payload.namesMissingFromBackup
         if let last = appState.payload.lastBackupAt {
+            let staleness = appState.payload.backupStaleness()
+            let isCurrent = missing.isEmpty && staleness == nil
             Label(missing.isEmpty
                 ? "上次导出：\(WorkspaceFormat.relative(last))，全部密钥都已包含在备份中。"
+                + (staleness == .configurationChanged ? "之后修改过密钥、主机或 Git 路由，建议重新导出。" : staleness == .old ? "建议重新导出。" : "")
                 : "上次导出：\(WorkspaceFormat.relative(last))。之后新增的 \(missing.count) 把密钥尚未备份：\(missing.joined(separator: "、"))",
-                systemImage: missing.isEmpty ? "checkmark.circle" : "exclamationmark.circle")
+                systemImage: isCurrent ? "checkmark.circle" : "exclamationmark.circle")
                 .font(.ksDetail)
-                .foregroundStyle(missing.isEmpty ? Color.ksSuccess : Color.ksWarning)
+                .foregroundStyle(isCurrent ? Color.ksSuccess : Color.ksWarning)
         } else if !missing.isEmpty {
             Label("这个保险库还没有导出过备份。", systemImage: "exclamationmark.circle")
                 .font(.ksDetail)

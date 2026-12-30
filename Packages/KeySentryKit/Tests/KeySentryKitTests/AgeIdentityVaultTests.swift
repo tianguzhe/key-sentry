@@ -60,7 +60,7 @@ final class AgeIdentityVaultTests: XCTestCase {
         let identity = try ManagedAgeIdentity.generate(name: "a")
         var payload = VaultPayload(ageIdentities: [identity])
         XCTAssertEqual(payload.ageIdentitiesMissingFromBackup.map(\.id), [identity.id])
-        payload.recordBackup(at: Date())
+        payload.recordBackup(of: payload.allKeyIDs, at: Date())
         XCTAssertTrue(payload.ageIdentitiesMissingFromBackup.isEmpty)
     }
 
@@ -135,7 +135,8 @@ final class AgeIdentityVaultTests: XCTestCase {
         _ = try await store.update { [kept, other] in $0.ageIdentities = [kept, other] }
 
         let bundle = dir.appendingPathComponent("partial.keysentry")
-        try await store.exportEncryptedBundle(to: bundle, exportPassword: exportPassword, selectedKeyIDs: [kept.id])
+        let exportedIDs = try await store.exportEncryptedBundle(to: bundle, exportPassword: exportPassword, selectedKeyIDs: [kept.id])
+        XCTAssertEqual(exportedIDs, [kept.id])
         let newMac = VaultStore(vaultURL: dir.appendingPathComponent("new.ks"), kdfParameters: .fastForTests)
         let restored = try await newMac.restoreNewVaultWithReport(from: bundle, exportPassword: exportPassword,
                                                                   newMasterPassword: "NewMac#MasterPass")

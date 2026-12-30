@@ -2625,7 +2625,7 @@ final class KeySentryKitTests: XCTestCase {
         XCTAssertEqual(reminder(payload)?.severity, .info)
         XCTAssertEqual(reminder(payload)?.action, .exportBackup)
 
-        payload.recordBackup(at: Date(timeIntervalSince1970: 1_800_000_000))
+        payload.recordBackup(of: payload.allKeyIDs, at: Date(timeIntervalSince1970: 1_800_000_000))
         XCTAssertNil(reminder(payload))
         let third = try approvalTestKey(policy: .alwaysAsk)
         payload.keys.append(third)

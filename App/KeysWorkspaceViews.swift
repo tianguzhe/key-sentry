@@ -92,7 +92,7 @@ struct KeysWorkspaceView: View {
             if !appState.payload.keys.isEmpty, !appState.isTakeoverEnabled, !appState.connectSSHReminderSnoozed {
                 connectSSHReminder
             } else {
-                UnbackedKeysBanner(appState: appState)
+                BackupReminderBanner(appState: appState)
             }
 
             if appState.payload.keys.isEmpty {
@@ -297,33 +297,49 @@ struct KeysTabPicker: View {
     }
 }
 
-struct UnbackedKeysBanner: View {
+struct BackupReminderBanner: View {
     let appState: AppState
 
     var body: some View {
         let unbacked = appState.unbackedKeyIDsToRemind
         if !unbacked.isEmpty {
-            HStack(spacing: 10) {
-                Image(systemName: "externaldrive.badge.exclamationmark")
-                    .foregroundStyle(Color.ksWarning)
-                    .accessibilityHidden(true)
-                // Private keys live only in the vault: without a backup, a lost Mac or master password loses them.
-                Text("\(unbacked.count) 把密钥还没有备份。更换 Mac 或忘记主密码时，它们将无法找回。")
-                    .foregroundStyle(Color.ksInk)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("稍后") { appState.snoozedBackupReminderKeyIDs.formUnion(unbacked) }
-                    .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
-                    .help("新增未备份的密钥或重新打开 KeySentry 后会再次提醒")
-                Button("去备份") { appState.openSecurity(.backup) }
-                    .buttonStyle(WorkspaceButtonStyle())
+            // Private keys live only in the vault: without a backup, a lost Mac or master password loses them.
+            banner("\(unbacked.count) 把密钥还没有备份。更换 Mac 或忘记主密码时，它们将无法找回。",
+                   snoozeHelp: "新增未备份的密钥或重新打开 KeySentry 后会再次提醒")
+            {
+                appState.snoozedBackupReminderKeyIDs.formUnion(unbacked)
             }
-            .font(.ksBody)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color.ksWarningFill, in: RoundedRectangle(cornerRadius: 8))
-            .padding(.horizontal, WorkspaceMetrics.pageInset)
-            .padding(.bottom, 12)
+        } else if let staleness = appState.backupStalenessToRemind {
+            banner(staleness == .configurationChanged
+                ? "上次备份后修改过密钥、主机或 Git 路由，建议重新备份。"
+                : "上次备份已超过 30 天，建议重新备份。",
+                snoozeHelp: "重新打开 KeySentry 后会再次提醒")
+            {
+                appState.outdatedBackupReminderSnoozed = true
+            }
         }
+    }
+
+    private func banner(_ text: String, snoozeHelp: String, snooze: @escaping () -> Void) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "externaldrive.badge.exclamationmark")
+                .foregroundStyle(Color.ksWarning)
+                .accessibilityHidden(true)
+            Text(text)
+                .foregroundStyle(Color.ksInk)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("稍后", action: snooze)
+                .buttonStyle(WorkspaceButtonStyle(kind: .quiet))
+                .help(snoozeHelp)
+            Button("去备份") { appState.openSecurity(.backup) }
+                .buttonStyle(WorkspaceButtonStyle())
+        }
+        .font(.ksBody)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.ksWarningFill, in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, WorkspaceMetrics.pageInset)
+        .padding(.bottom, 12)
     }
 }
 

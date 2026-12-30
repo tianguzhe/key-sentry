@@ -688,14 +688,14 @@ struct MenuBarContentView: View {
                 }
             }
 
-            if appState.isUnlocked, case let unbacked = appState.unbackedKeyIDsToRemind, !unbacked.isEmpty {
+            if appState.isUnlocked, let backupReminder {
                 Divider()
                 Button {
                     appState.openSecurity(.backup)
                     dismissMenuBarPopover()
                     onOpenMainWindow()
                 } label: {
-                    Label("\(unbacked.count) 把密钥尚未备份", systemImage: "externaldrive.badge.exclamationmark")
+                    Label(backupReminder, systemImage: "externaldrive.badge.exclamationmark")
                         .font(.ksLabel)
                         .foregroundStyle(Color.ksWarning)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -793,6 +793,12 @@ struct MenuBarContentView: View {
                 .buttonStyle(WorkspaceTextActionStyle(color: .ksAccent))
             }
         }
+    }
+
+    private var backupReminder: String? {
+        let unbacked = appState.unbackedKeyIDsToRemind
+        if !unbacked.isEmpty { return "\(unbacked.count) 把密钥尚未备份" }
+        return appState.backupStalenessToRemind == nil ? nil : "备份已过期，建议重新导出"
     }
 
     private var menuBarFooter: some View {

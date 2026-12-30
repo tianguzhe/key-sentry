@@ -28,7 +28,7 @@ struct AgeIdentitiesWorkspaceView: View {
                 }
             }
 
-            UnbackedKeysBanner(appState: appState)
+            BackupReminderBanner(appState: appState)
 
             if let error = appState.ageServerError {
                 HStack {

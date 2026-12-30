@@ -8,6 +8,12 @@ import UserNotifications
 extension AppState {
     /// Minimum interval between persisting `key.lastUsedAt` updates to `vault.ks` during active sessions.
     private static let keyLastUsedPersistInterval: TimeInterval = 300
+    /// Flushes early during a burst: the journal is rewritten per entry, so it must stay small.
+    static let auditFlushBatchLimit = 100
+    /// The same for a few entries with very long command lines. Ordinary ones reach the limit above first.
+    static let auditFlushJournalBytes = 1 << 20
+    /// Failures in a row before retrying stops until the next entry, lock or quit.
+    static let auditFlushAttemptLimit = 5
 
     // MARK: - Unified Approval Queue & Audit
 
@@ -82,11 +88,11 @@ extension AppState {
                entry.context?.actionKind == .gitPush || entry.context?.actionKind == .gitFetch
             {
                 lockedGitAudit.append(entry)
-                if lockedGitAudit.count > VaultStore.maxAuditLogEntries { lockedGitAudit.removeFirst() }
+                if lockedGitAudit.count > VaultStore.maxLockedAuditEntries { lockedGitAudit.removeFirst() }
             }
             return
         }
-        // Update UI immediately and coalesce disk writes into the dedicated rolling audit file (`vault.ks.audit-log`)
+        // Update UI immediately and coalesce disk writes into the daily file in `vault.ks.audit-logs/`
         // so high-frequency signing/broker events do not re-encrypt `vault.ks` on every call.
         auditEntries.insert(entry, at: 0)
         if auditEntries.count > VaultStore.maxAuditLogEntries {
@@ -101,14 +107,29 @@ extension AppState {
         }
         if entry.decision == .timedOut { notifyApprovalTimedOut(entry) }
         pendingAuditEntries.append(entry)
+        var journalBytes = 0
         do {
-            try await store.writeAuditJournal(pendingAuditEntries)
+            journalBytes = try await store.writeAuditJournal(savingAuditEntries + pendingAuditEntries)
         } catch {
             errorBanner = "签名审计 journal 保存失败：\(error.localizedDescription)"
         }
-        guard auditFlushTask == nil, !isShuttingDown else { return }
-        auditFlushTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1500))
+        guard !isShuttingDown else { return }
+        scheduleAuditFlush(journalBytes: journalBytes)
+    }
+
+    private func scheduleAuditFlush(journalBytes: Int = 0) {
+        // Concurrent requests all append before any of them gets here, so the count can jump past the limit.
+        // After a failure only the timer retries; otherwise every signature would rewrite the log on a broken disk.
+        let isLarge = pendingAuditEntries.count >= Self.auditFlushBatchLimit || journalBytes >= Self.auditFlushJournalBytes
+        let isImmediate = isLarge && auditFlushFailures == 0
+        if let auditFlushTask {
+            guard isImmediate, !isAuditFlushImmediate else { return }
+            auditFlushTask.cancel()
+        }
+        isAuditFlushImmediate = isImmediate
+        auditFlushTask = Task { [weak self, auditFlushDelay] in
+            // Never flush inline: the client is still waiting for its signature.
+            if !isImmediate { try? await Task.sleep(for: auditFlushDelay) }
             guard !Task.isCancelled else { return }
             await self?.flushPendingAuditNow()
         }
@@ -166,21 +187,31 @@ extension AppState {
         recoveredForReconciliation: [SigningAuditEntry] = []
     ) async -> Bool {
         let batch = pendingAuditEntries
+        savingAuditEntries = batch
         pendingAuditEntries.removeAll()
         let gen = vaultSessionGeneration
 
         if !batch.isEmpty {
             do {
                 let updatedLog = try await store.appendAuditEntries(batch)
+                savingAuditEntries.removeAll()
+                auditFlushFailures = 0
                 if isUnlocked, gen == vaultSessionGeneration {
-                    auditEntries = updatedLog
+                    // Entries recorded while the append was running are not in `updatedLog` yet.
+                    auditEntries = Array((pendingAuditEntries.reversed() + updatedLog).prefix(VaultStore.maxAuditLogEntries))
                 }
-                try? await store.clearAuditJournal()
+                // Keeps those entries in the journal, which is their only copy on disk; removes it when there are none.
+                try? await store.writeAuditJournal(pendingAuditEntries)
             } catch {
+                pendingAuditEntries.insert(contentsOf: batch, at: 0)
+                savingAuditEntries.removeAll()
+                auditFlushFailures += 1
                 if isUnlocked, gen == vaultSessionGeneration {
-                    pendingAuditEntries.insert(contentsOf: batch, at: 0)
                     errorBanner = "签名审计保存失败：\(error.localizedDescription)"
+                    if auditFlushFailures < Self.auditFlushAttemptLimit { scheduleAuditFlush() }
                 }
+                // Background Git entries recorded while locked are not in the journal yet.
+                try? await store.writeAuditJournal(pendingAuditEntries)
                 return false
             }
         }
@@ -245,6 +276,17 @@ extension AppState {
             }
             return false
         }
+    }
+
+    /// Drops entries that expired while the vault stayed unlocked.
+    func refreshAuditEntries() async {
+        guard isUnlocked, !isLocking else { return }
+        let session = vaultSessionGeneration
+        // Unreadable logs are already reported by unlocking and saving; the entries on screen stay as they are.
+        guard let log = try? await store.readAuditLog(), isUnlocked, session == vaultSessionGeneration else { return }
+        let saved = Set(log.map(\.id))
+        let unsaved = (savingAuditEntries + pendingAuditEntries).filter { !saved.contains($0.id) }
+        auditEntries = Array((unsaved.reversed() + log).prefix(VaultStore.maxAuditLogEntries))
     }
 
     // MARK: - Audit Chain Integrity & Redacted Attestation Receipts

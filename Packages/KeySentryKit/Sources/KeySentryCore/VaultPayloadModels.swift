@@ -20,6 +20,13 @@ public struct VerifiedSSHIdentity: Codable, Sendable, Equatable {
     }
 }
 
+/// Why an existing backup is worth replacing although it contains every private key.
+public enum BackupStaleness: Sendable, Equatable {
+    /// Hosts, Git routes or key settings changed since the export.
+    case configurationChanged
+    case old
+}
+
 public struct VaultPayload: Codable, Sendable, Equatable {
     /// Highest payload version this build can read. Version 2 adds `ageIdentities`.
     ///
@@ -42,6 +49,9 @@ public struct VaultPayload: Codable, Sendable, Equatable {
     /// Every key that has been in an exported backup. Private keys exist only in the vault, so a key missing here
     /// is lost for good if this Mac or the master password is lost.
     public var backedUpKeyIDs: Set<UUID>
+    /// When something a backup restores (see `hasSameBackupContent`) last changed; nil in vaults that have not
+    /// changed since this was introduced. Optional metadata: older builds ignore and drop it.
+    public var configurationChangedAt: Date?
     /// age post-quantum identities. Their IDs share `backedUpKeyIDs` with SSH keys (UUIDs never collide).
     public var ageIdentities: [ManagedAgeIdentity]
 
@@ -55,14 +65,52 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         keysMissingFromBackup.map(\.name) + ageIdentitiesMissingFromBackup.map(\.name)
     }
 
+    /// Edits tend to come in bursts, so a recent backup is not reported right after the next edit.
+    static let changedBackupGracePeriod: TimeInterval = 7 * 86400
+    static let maxBackupAge: TimeInterval = 30 * 86400
+
+    /// Nil also when there is no backup or a key is missing from it: those have their own, more urgent reminder.
+    public func backupStaleness(at now: Date = Date()) -> BackupStaleness? {
+        guard let lastBackupAt, namesMissingFromBackup.isEmpty else { return nil }
+        let age = now.timeIntervalSince(lastBackupAt)
+        if let configurationChangedAt, configurationChangedAt > lastBackupAt, age >= Self.changedBackupGracePeriod {
+            return .configurationChanged
+        }
+        return age >= Self.maxBackupAge ? .old : nil
+    }
+
+    /// Whether a backup of `other` would restore the same keys, hosts and routes. Ignores what changes through mere
+    /// use (last use, observed services, rotation progress) and the display order.
+    func hasSameBackupContent(as other: VaultPayload) -> Bool {
+        func keyContent(_ keys: [ManagedSSHKey]) -> [UUID: ManagedSSHKey] {
+            Dictionary(keys.map { key in
+                var copy = key
+                copy.lastUsedAt = nil
+                copy.updatedAt = .distantPast
+                copy.dismissedObservedServices = []
+                return (key.id, copy)
+            }, uniquingKeysWith: { first, _ in first })
+        }
+        func byID<T: Identifiable>(_ items: [T]) -> [T.ID: T] {
+            Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        return keyContent(keys) == keyContent(other.keys)
+            && byID(hosts) == byID(other.hosts)
+            && byID(gitRoutes) == byID(other.gitRoutes)
+            && byID(ageIdentities) == byID(other.ageIdentities)
+    }
+
     /// The version written to disk: 2 only when the payload holds data older builds cannot represent.
     var requiredVersion: Int { ageIdentities.isEmpty ? 1 : 2 }
 
-    /// Marks the current keys as contained in a backup exported at `date`.
-    public mutating func recordBackup(at date: Date) {
+    /// IDs of every SSH key and age identity.
+    public var allKeyIDs: Set<UUID> { Set(keys.map(\.id)).union(ageIdentities.map(\.id)) }
+
+    /// - Parameter keyIDs: what the exported file holds, as returned by `VaultStore.exportEncryptedBundle`. Not
+    ///   necessarily the current keys: one may have been added since the export read the vault.
+    public mutating func recordBackup(of keyIDs: Set<UUID>, at date: Date) {
         lastBackupAt = date
-        backedUpKeyIDs.formUnion(keys.map(\.id))
-        backedUpKeyIDs.formUnion(ageIdentities.map(\.id))
+        backedUpKeyIDs.formUnion(keyIDs)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -76,6 +124,7 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         case updatedAt
         case lastBackupAt
         case backedUpKeyIDs
+        case configurationChangedAt
         case ageIdentities
     }
 
@@ -125,6 +174,7 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         lastBackupAt = try c.decodeIfPresent(Date.self, forKey: .lastBackupAt)
         backedUpKeyIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .backedUpKeyIDs) ?? []
+        configurationChangedAt = try c.decodeIfPresent(Date.self, forKey: .configurationChangedAt)
         ageIdentities = try c.decodeIfPresent([ManagedAgeIdentity].self, forKey: .ageIdentities) ?? []
     }
 
@@ -140,6 +190,7 @@ public struct VaultPayload: Codable, Sendable, Equatable {
         try c.encode(updatedAt, forKey: .updatedAt)
         try c.encodeIfPresent(lastBackupAt, forKey: .lastBackupAt)
         try c.encode(backedUpKeyIDs, forKey: .backedUpKeyIDs)
+        try c.encodeIfPresent(configurationChangedAt, forKey: .configurationChangedAt)
         // Omitted when empty so version-1 payloads stay byte-compatible with what older builds wrote.
         if !ageIdentities.isEmpty { try c.encode(ageIdentities, forKey: .ageIdentities) }
     }

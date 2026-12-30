@@ -184,11 +184,11 @@ struct SigningAuditLogView: View {
 
     private var headerSubtitle: String {
         let total = derived.allRows.count
-        guard total > 0 else { return "查看最近 \(VaultStore.maxAuditLogEntries) 条加密审计记录。" }
+        guard total > 0 else { return "查看最近 \(VaultStore.auditLogRetentionDays) 天的加密审计记录。" }
         if derived.todayCount > 0 {
             return "共 \(total) 条记录 · 今日 \(derived.todayCount) 次"
         }
-        return "共 \(total) 条记录 · 最多保留最近 \(VaultStore.maxAuditLogEntries) 条"
+        return "共 \(total) 条记录 · 保留最近 \(VaultStore.auditLogRetentionDays) 天"
     }
 
     private static func daySectionTitle(for day: Date, now: Date, calendar: Calendar) -> String {

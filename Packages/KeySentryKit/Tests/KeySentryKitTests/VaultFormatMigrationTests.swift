@@ -75,7 +75,11 @@ final class VaultFormatMigrationTests: XCTestCase {
     }
 
     private func sidecarURLs(of vaultURL: URL) -> [URL] {
-        ["audit-log", "attestation-key", "audit-journal"].map { vaultURL.appendingPathExtension($0) }
+        ["attestation-key", "audit-journal"].map { vaultURL.appendingPathExtension($0) } + [auditLogURL(of: vaultURL)]
+    }
+
+    private func auditLogURL(of vaultURL: URL) -> URL {
+        vaultURL.appendingPathExtension("audit-logs").appendingPathComponent("\(DailyAuditLog.dayName(Date())).log")
     }
 
     private func isV3(_ url: URL) throws -> Bool {
@@ -183,12 +187,12 @@ final class VaultFormatMigrationTests: XCTestCase {
         encoder.outputFormatting = [.sortedKeys]
         try VaultEnvelopeV3.seal(encoder.encode(payload), masterKey: legacy.key, salt: legacy.salt, kdf: .fastForTests,
                                  vaultID: vaultID, purpose: "vault").write(to: legacy.vaultURL)
-        XCTAssertFalse(try isV3(legacy.vaultURL.appendingPathExtension("audit-log")))
+        XCTAssertFalse(try isV3(auditLogURL(of: legacy.vaultURL)))
 
         // A v3 vault.ks means the session writes v3; sidecars are still read in v2 and rewritten on the next write.
         try await assertContentsSurvived(legacy, password: asciiPassword)
         _ = try await legacy.store.appendAuditEntries([makeEntry("after")])
-        XCTAssertTrue(try isV3(legacy.vaultURL.appendingPathExtension("audit-log")))
+        XCTAssertTrue(try isV3(auditLogURL(of: legacy.vaultURL)))
     }
 
     // MARK: - New vaults, password changes and backups

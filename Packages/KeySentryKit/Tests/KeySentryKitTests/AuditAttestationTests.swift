@@ -108,7 +108,7 @@ final class AuditAttestationTests: XCTestCase {
 
     func testAuditChainAllowsLegacyUnchainedPrefixOnMigration() async throws {
         let dir = try makeTempDir("audit-chain-legacy")
-        let store = VaultStore(vaultURL: dir.appendingPathComponent("vault.ks"), kdfParameters: .fastForTests)
+        let store = VaultStore(vaultURL: dir.appendingPathComponent("vault.ks"), kdfParameters: .fastForTests, now: { Date(timeIntervalSince1970: 1_750_000_000) })
         _ = try await store.createNew(masterPassword: "Master#Password2026")
 
         let base = Date(timeIntervalSince1970: 1_750_000_000)

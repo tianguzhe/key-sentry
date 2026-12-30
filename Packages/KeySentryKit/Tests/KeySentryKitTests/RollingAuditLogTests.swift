@@ -52,7 +52,7 @@ final class RollingAuditLogTests: XCTestCase {
         // Writing audit events must not touch or re-encrypt `vault.ks`.
         let vaultBytesAfter = try Data(contentsOf: vaultURL)
         XCTAssertEqual(vaultBytesAfter, vaultBytesBefore)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: store.auditLogURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.auditLogDirectoryURL.path))
 
         await store.lock()
         _ = try await store.unlock(masterPassword: "Master#Password2026")
@@ -84,7 +84,7 @@ final class RollingAuditLogTests: XCTestCase {
 
     func testLoadAndMigrateMovesLegacyVaultAndJournalEntriesIntoRollingLog() async throws {
         let dir = try makeTempDir("rolling-migrate")
-        let store = VaultStore(vaultURL: dir.appendingPathComponent("vault.ks"), kdfParameters: .fastForTests)
+        let store = VaultStore(vaultURL: dir.appendingPathComponent("vault.ks"), kdfParameters: .fastForTests, now: { Date(timeIntervalSince1970: 1_750_000_000) })
         _ = try await store.createNew(masterPassword: "Master#Password2026")
 
         let base = Date(timeIntervalSince1970: 1_750_000_000)
@@ -107,12 +107,31 @@ final class RollingAuditLogTests: XCTestCase {
         let remainingJournal = try await store.readAuditJournal()
         XCTAssertTrue(remainingJournal.isEmpty)
 
-        // Subsequent unlock sees the migrated entries from `vault.ks.audit-log` with no recovery needed.
+        // Subsequent unlock sees the migrated entries from the daily log with no recovery needed.
         await store.lock()
         _ = try await store.unlock(masterPassword: "Master#Password2026")
         let secondLoad = try await store.loadAndMigrateAuditLog()
         XCTAssertEqual(secondLoad.entries.map(\.id), [journalEntry.id, legacyEntry.id])
         XCTAssertTrue(secondLoad.recoveredEntries.isEmpty)
+    }
+
+    /// When the log cannot be written for long, the journal must cover everything the log would keep.
+    func testJournalRecoversAsManyEntriesAsTheLogKeeps() async throws {
+        let dir = try makeTempDir("rolling-journal-cap")
+        let store = VaultStore(vaultURL: dir.appendingPathComponent("vault.ks"), kdfParameters: .fastForTests)
+        _ = try await store.createNew(masterPassword: "Master#Password2026")
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let entries = (0 ..< VaultStore.maxAuditLogEntries + 35).map { i in
+            makeEntry(index: i, timestamp: base.addingTimeInterval(TimeInterval(i)))
+        }
+        try await store.writeAuditJournal(entries)
+
+        await store.lock()
+        _ = try await store.unlock(masterPassword: "Master#Password2026")
+        let recovered = try await store.loadAndMigrateAuditLog()
+        XCTAssertEqual(recovered.entries.map(\.id), entries.suffix(VaultStore.maxAuditLogEntries).reversed().map(\.id))
+        let report = try await store.verifyAuditChain()
+        XCTAssertTrue(report.isValid)
     }
 
     func testChangeMasterPasswordReencryptsRollingAuditLog() async throws {
@@ -143,7 +162,7 @@ final class RollingAuditLogTests: XCTestCase {
         let backupURL = dir.appendingPathComponent("backup.keysentry")
         try await sourceStore.exportEncryptedBundle(to: backupURL, exportPassword: "Export#Password2026")
 
-        let restoredStore = VaultStore(vaultURL: dir.appendingPathComponent("restored.ks"), kdfParameters: .fastForTests)
+        let restoredStore = VaultStore(vaultURL: dir.appendingPathComponent("restored.ks"), kdfParameters: .fastForTests, now: { Date(timeIntervalSince1970: 1_750_000_000) })
         let (restoredPayload, _) = try await restoredStore.restoreNewVaultWithReport(
             from: backupURL,
             exportPassword: "Export#Password2026",
@@ -156,7 +175,7 @@ final class RollingAuditLogTests: XCTestCase {
         XCTAssertEqual(restoredAudit.first?.eventKind, .remotePasskey)
 
         // Export must refuse overwriting internal audit files.
-        XCTAssertThrowsError(try sourceStore.validateExportDestination(sourceStore.auditLogURL)) { error in
+        XCTAssertThrowsError(try sourceStore.validateExportDestination(sourceStore.auditLogDirectoryURL)) { error in
             XCTAssertEqual(error as? VaultError, .protectedDestination)
         }
     }

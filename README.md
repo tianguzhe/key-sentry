@@ -17,7 +17,7 @@
 - **进程溯源**：通过 `LOCAL_PEERPID` 追溯发起签名的进程链（如 `ssh ← git ← zsh ← login ← Ghostty`），识别来源应用、Git 推送 / 拉取、SSH 登录、远端命令、文件传输与 SSH 签名用途。
 - **按密钥设置审批策略**：每次确认 / 批准后免确认 5 或 30 分钟 / 保险库解锁期间自动放行。弹窗中选择「放行 5 分钟」或「放行 30 分钟」才会记住授权，「批准本次」仅对当前请求有效。临时放行按密钥、已验证的调用程序、登录账号、目标主机及指定端口区分，会话绑定时还会核对主机密钥，可在菜单栏随时撤销。
 - **审批弹窗**：锚定在菜单栏图标下方，显示操作、目标、调用进程与代码签名验证结果；60 秒未处理自动拒绝并发送通知。支持 `session-bind@openssh.com`，经 Agent 转发的请求以红色警示且不走缓存。
-- **签名记录**：「活动」中保存最近 300 次签名请求，可搜索、按结果筛选、导出 CSV / JSON；菜单栏显示最近 5 次。
+- **签名记录**：「活动」中保存最近 15 天的签名请求（最多 10000 次），可搜索、按结果筛选、导出 CSV / JSON；菜单栏显示最近 5 次。
 
 ### age 文件解密（后量子）
 - **age 后量子密钥**：在「密钥 › age 密钥」中生成或导入 `age1pq1…` 密钥（ML-KEM-768 + X25519）。私钥加密存放在保险库中，可导出为受口令保护的 age 私钥文件。不支持经典 X25519 密钥（`AGE-SECRET-KEY-1…`）。
@@ -33,7 +33,7 @@
 ### 迁移、风险扫描与备份
 - **零明文迁移**：扫描 `~/.ssh` 并把私钥加密迁入保险库，验证连通后可删除原文件。
 - **风险扫描**：检测弱算法（RSA < 2048、DSA、SHA-1）、过宽文件权限、无口令私钥、过期或临期证书，部分问题可一键修复。
-- **加密备份**：整个保险库导出为 `.keysentry` 文件（Argon2id + AES-256-GCM），可在另一台 Mac 恢复或合并；Finder 中双击即可打开。未备份的密钥会在密钥页与菜单栏提醒。
+- **加密备份**：整个保险库导出为 `.keysentry` 文件（Argon2id + AES-256-GCM），可在另一台 Mac 恢复或合并；Finder 中双击即可打开。未备份的密钥会在密钥页与菜单栏提醒；备份满 7 天且之后改过密钥、主机或 Git 路由，或备份超过 30 天时，也会提醒重新导出。
 - **单密钥导出**：导出标准 OpenSSH 加密私钥（bcrypt 100 轮 + `aes256-gcm@openssh.com`），供其他机器使用。
 
 ## 快速上手
@@ -76,9 +76,11 @@ KeySentry 的配置都写在 `~/.ssh/config.d/keysentry.conf`。对你自己的 
 
 | 路径 | 内容 |
 | --- | --- |
-| `~/.keysentry/vault.ks` | 加密保险库（SSH 与 age 私钥、主机、审批策略、签名记录） |
+| `~/.keysentry/vault.ks` | 加密保险库（SSH 与 age 私钥、主机、审批策略） |
+| `~/.keysentry/vault.ks.audit-logs/` | 最近 15 天的签名记录，每天一个文件（加密，带防篡改哈希链） |
+| `~/.keysentry/vault.ks.attestation-key` | 签名记录验证回执所用的密钥（加密，首次复制回执或验签公钥时生成） |
 | `~/.keysentry/vault.ks.touchid` | Touch ID 解锁用的封装密钥（仅开启时存在，离开本机安全隔区无法使用） |
-| `~/.keysentry/vault.ks.audit-journal` | 尚未写入保险库的签名记录（加密） |
+| `~/.keysentry/vault.ks.audit-journal` | 尚未写入 `audit-logs` 的签名记录（加密，异常退出后用于恢复） |
 | `~/.keysentry/agent.sock` | SSH Agent socket（权限 `0600`） |
 | `~/.keysentry/age.sock` | age 解密服务 socket（权限 `0600`） |
 | `~/.keysentry/pub/` | 公钥文件，供托管配置引用 |
@@ -100,6 +102,7 @@ KeySentry 的配置都写在 `~/.ssh/config.d/keysentry.conf`。对你自己的 
 make          # 列出所有命令
 make lint     # 检查 Swift 格式
 make test     # 核心包单元测试（会调用真实的 ssh-add / ssh-keygen 交叉验证）
+make test-app # AppState 测试（在临时主目录中运行，不启动 App）
 make package  # 生成 Xcode 工程 → 构建双架构 Release → 校验并打包，不含测试
 make clean    # 删除构建产物，包括 dist/ 中的发布包
 ```

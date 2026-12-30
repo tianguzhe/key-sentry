@@ -79,6 +79,30 @@ targets:
         PRODUCT_NAME: age-plugin-keysentry
         PRODUCT_BUNDLE_IDENTIFIER: app.keysentry.mac.age-plugin
         SKIP_INSTALL: YES
+  # Compiles the AppState sources directly instead of using KeySentry.app as test host: launching the app would
+  # take over the real vault lease and agent sockets.
+  KeySentryAppTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: AppTests
+      - path: App
+        includes:
+          - AppState*.swift
+          - ApprovalRequest.swift
+          - WorkspaceDesign.swift
+    dependencies:
+      - package: KeySentryKit
+        product: KeySentryCore
+      - package: KeySentryKit
+        product: KeySentryAgent
+      - package: KeySentryKit
+        product: KeySentryAudit
+    settings:
+      base:
+        PRODUCT_NAME: KeySentryAppTests
+        PRODUCT_BUNDLE_IDENTIFIER: app.keysentry.mac.tests
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   KeySentry:
     build:
@@ -88,3 +112,11 @@ schemes:
       config: Debug
     archive:
       config: Release
+  KeySentryAppTests:
+    build:
+      targets:
+        KeySentryAppTests: [test]
+    test:
+      config: Debug
+      targets:
+        - KeySentryAppTests

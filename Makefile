@@ -1,14 +1,18 @@
 .DEFAULT_GOAL := help
-.PHONY: help lint test build package clean
+.PHONY: help lint test test-app build package clean
 
 help: ## 列出可用命令
-	@awk -F ':.*## ' '/^[a-z]+:.*## / { printf "make %-9s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "make %-9s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 lint: ## 检查 Swift 格式，不改文件
 	swiftformat . --lint
 
 test: ## 运行核心包单元测试
-	swift test --package-path Packages/KeySentryKit
+	swift test --package-path Packages/KeySentryKit --parallel
+
+test-app: ## 运行 AppState 测试（不启动 App）
+	xcodegen generate
+	xcodebuild -quiet -project KeySentry.xcodeproj -scheme KeySentryAppTests -destination "platform=macOS,arch=$$(uname -m)" -derivedDataPath .build/DerivedData test
 
 build: ## 只验证 App 能否编译（Debug）
 	xcodegen generate

@@ -273,7 +273,7 @@ public struct SigningAuditEntry: Codable, Sendable, Identifiable, Equatable {
     public var sourceApplication: String?
     /// Structured request facts; nil on entries recorded before it was introduced.
     public var context: SigningAuditContext?
-    /// Tamper-evident sequential hash chain metadata assigned when persisted to `vault.ks.audit-log`.
+    /// Tamper-evident sequential hash chain metadata assigned when persisted to `vault.ks.audit-logs/`.
     public var chainLink: AuditChainLink?
 
     private enum CodingKeys: String, CodingKey {

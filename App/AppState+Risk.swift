@@ -32,13 +32,17 @@ public extension AppState {
         let request = scanGeneration
         let session = vaultSessionGeneration
         // Background scans need only public metadata; a worker may still be unwinding after lock.
-        let metadata = isUnlocked ? VaultPayload(keys: agentKeys.map { key in
-            var copy = key
-            copy.privateKeyOpenSSH = Data()
-            return copy
-        }, hosts: payload.hosts) : nil
+        var metadata: VaultPayload?
+        if isUnlocked {
+            var copy = VaultPayload(keys: agentKeys, hosts: payload.hosts, lastBackupAt: payload.lastBackupAt,
+                                    backedUpKeyIDs: payload.backedUpKeyIDs, ageIdentities: payload.ageIdentities)
+            copy.configurationChangedAt = payload.configurationChangedAt
+            for index in copy.keys.indices { copy.keys[index].privateKeyOpenSSH = Data() }
+            for index in copy.ageIdentities.indices { copy.ageIdentities[index].seed = Data() }
+            metadata = copy
+        }
         let configRevision = managedConfigStatusRevision
-        let task = Task.detached(priority: .utility) {
+        let task = Task.detached(priority: .utility) { [metadata] in
             (RiskScanner.scan(vaultPayload: metadata), SSHConfigManager.managedConfigStatus())
         }
         scanTask = task

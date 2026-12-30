@@ -14,8 +14,11 @@ swiftformat .
 # 只检查格式，不改文件
 make lint
 
-# 核心包全部单元测试（XCTest）
+# 核心包全部单元测试（XCTest，多进程并行）
 make test
+
+# AppState 测试：锁定竞态、审批队列、审计落盘
+make test-app
 
 # 运行单个测试类或用例
 swift test --package-path Packages/KeySentryKit --filter BiometricUnlockTests
@@ -33,7 +36,7 @@ make build
 
 1. 改完 Swift 代码后执行 `swiftformat .`，再跑测试与构建；`make lint` 应报告 0 个文件需要格式化。
 2. `KeySentry.xcodeproj` 与 `Config/Info.plist` 都由 XcodeGen 根据 `project.yml` 生成，不要手改；改 target、构建设置或 Info.plist 键（如 `.keysentry` 文件类型声明）请改 `project.yml` 后执行 `xcodegen generate`。
-3. 测试会调用真实的 `/usr/bin/ssh-add`、`/usr/bin/ssh-keygen`（及可选的 `openssl`，缺失时 `XCTSkip`）做交叉验证，需在 macOS 上运行。测试用临时目录隔离文件，Vault 用 `Argon2Parameters.fastForTests` 加速 KDF。
+3. 测试会调用真实的 `/usr/bin/ssh-add`、`/usr/bin/ssh-keygen`（及可选的 `openssl`，缺失时 `XCTSkip`）做交叉验证，需在 macOS 上运行。测试用临时目录隔离文件，Vault 用 `Argon2Parameters.fastForTests` 加速 KDF。`AppTests/` 直接编译 `AppState*.swift`，不以 App 为宿主；`setUp` 用 `CFFIXED_USER_HOME` 把主目录换成临时目录，未生效就终止。不要去掉这个检查，否则测试会改写真实的 `~/.ssh` 与 `~/.keysentry`。
 4. 编译开启 `SWIFT_STRICT_CONCURRENCY: complete` 与 Swift 6 语言模式：新增类型需正确满足 `Sendable` / actor 隔离。
 5. 不要在验证时直接运行 App：它会占用真实的 `~/.keysentry/vault.ks`（`ExclusiveFileLease`）和 agent socket，与用户正在运行的实例冲突。界面改动交由用户验收。
 6. 提交信息用 Conventional Commits 前缀 + 简体中文摘要（如 `feat: …`、`fix: …`、`style: …`），正文按主题分组列出改动。
@@ -47,7 +50,7 @@ make build
 `CArgon2`、`CBcryptPBKDF`、`CMLKEM`（vendored C 代码）与 `KeySentryAgeWire` → `KeySentryCore` → `KeySentryAgent` → `KeySentryAudit`；`AgePluginKeySentry`（可执行文件）只依赖 `KeySentryAgeWire`
 
 - **KeySentryCore**
-  - `CryptoVault.swift`：`VaultStore`（actor）负责保险库创建 / 解锁 / 锁定 / `update`，以及审计 journal 和 Touch ID 封装文件的读写；`VaultCrypto` 实现 Argon2id + AES-256-GCM 信封（`VaultEnvelope`），同一套信封也用于全库迁移包 `.keysentry` 与审计 journal（以 `purpose` 区分）。`KeySentryPaths` 集中定义所有磁盘路径。
+  - `CryptoVault.swift`：`VaultStore`（actor）负责保险库创建 / 解锁 / 锁定 / `update`，以及审计日志、审计 journal 和 Touch ID 封装文件的读写；`VaultCrypto.swift` 实现 Argon2id + AES-256-GCM 信封（`VaultEnvelope`），同一套信封也用于全库迁移包 `.keysentry` 与审计 journal（以 `purpose` 区分）。`KeySentryPaths` 集中定义所有磁盘路径。
   - `BiometricUnlock.swift`：Touch ID 解锁。保险库密钥经 ECDH + HKDF + AES-GCM 封装到安全隔区密钥（`.biometryCurrentSet`），存于 `vault.ks.touchid`；按 vaultID + salt 绑定，改主密码 / 恢复 / 新建时删除，绑定失配或指纹变化时作废。`BiometricKeySealer` 是测试替身的注入点（测试用软件 P-256 密钥，生物识别本身无法自动化）。
   - `Models.swift`：持久化模型，根对象 `VaultPayload`（keys / hosts / Git 路由 / 签名审计 / 轮换计划 / 备份状态等），全部 `Codable`；修改字段必须兼容旧 vault 的解码。
   - `OpenSSHKeyCodec.swift` + `PrivateKeyFormats.swift`：进程内完成密钥生成、多格式导入（OpenSSH / PKCS#1 / SEC1 / PKCS#8，含加密格式）与 bcrypt 加密导出。**设计约束：不调用 `ssh-keygen`、不写任何明文临时文件**；`chacha20-poly1305@openssh.com` 加密私钥刻意不支持。
@@ -78,7 +81,7 @@ make build
   - 系统休眠、屏幕休眠、锁屏（`com.apple.screenIsLocked`）、快速切换用户及空闲超时都会自动锁定；锁定时同时清空 coordinator 中的密钥与审批缓存。
   - `syncAgentIdentities()` 必须先更新 `ageServer` 再更新 `agentServer`：后者会放行所有等待解锁的客户端，其中包括 age 请求。
   - 解锁状态或密钥变化后需调用 `syncAgentState()` 同步到 agent 并重写托管 ssh config。
-  - 签名审计先立即插入 `payload.auditLog`（UI 即时可见），再合并写盘；未写入保险库的条目保存在加密的 audit journal 中，下次解锁时恢复。
+  - 签名审计先立即插入 `auditEntries`（UI 即时可见）并写入加密的 audit journal，再合并写入 `vault.ks.audit-logs/` 中当天的文件（每 30 秒、满 100 条、journal 满 1 MB 或锁定 / 退出时；每次只重写当天的文件）。每天一个文件，保留 15 天，共最多 10000 条、32 MB（加密文件超过 64 MB 就无法读回，`writeSealed` 会拒绝写入）；裁剪必须从最旧的一天整天删除，否则哈希链会断（`DailyAuditLog.swift`）。旧版的单文件 `vault.ks.audit-log` 在首次读取时按天拆分；有 journal 时要等 journal 恢复完才能删除它，否则中断后无法判断哪些条目早已保存。改主密码时，附属文件先用新密钥写入 `vault.ks.key-change/`，替换 `vault.ks` 即为提交，再搬到位；读写任何附属文件前必须先调用 `finishKeyChange()`，它会续完或丢弃中断的修改。journal 必须始终覆盖所有尚未确认落盘的条目（`savingAuditEntries` + `pendingAuditEntries`；条数和大小上限与日志相同，只会略去日志本身也不会保留的条目），异常退出后靠它在下次解锁时恢复；落盘失败按同样间隔重试，连续失败 5 次后等下一条记录、锁定或退出再试。
   - 状态提示用 `statusBanner`（底部浮层 `.statusToast`，自动消失、不占布局）/ `errorBanner`（页面顶部，手动关闭）；导出类操作用 `showStatus(_:revealing:)` 附带「在 Finder 中显示」。
 - `KeySentryApp.swift`：App 入口与 `KeySentryAppDelegate`（菜单栏常驻，关窗 / ⌘Q 只隐藏不退出；处理 Finder 打开的 `.keysentry` 文件）、菜单栏内容 `MenuBarContentView`、`SigningApprovalPanelController`（锚定状态栏的审批 / 解锁弹窗，内容视图在 `SigningApprovalViews.swift`）。
 - `SettingsView`：标准设置窗口（⌘,）。

@@ -128,13 +128,13 @@ final class DateCodingTests: XCTestCase {
     /// Worst case for a real user: a full rolling log (2,000 entries) written entirely before the fix.
     func testRecoveringAFullLegacyLogIsFastEnough() throws {
         let vaultID = UUID()
-        let times = (0 ..< VaultStore.maxAuditLogEntries).map { 1_767_225_600 + Double($0) + 0.999 }
+        let times = (0 ..< 2000).map { 1_767_225_600 + Double($0) + 0.999 }
         let entries = try legacyChain(originalTimes: times, vaultID: vaultID)
         let start = Date()
         let report = AuditChainHasher.verify(entries: entries, vaultID: vaultID)
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertTrue(report.isValid)
-        XCTAssertEqual(report.recoveredPrecisionEntries, VaultStore.maxAuditLogEntries)
+        XCTAssertEqual(report.recoveredPrecisionEntries, 2000)
         print("full legacy log recovery: \(String(format: "%.2f", elapsed)) s")
         XCTAssertLessThan(elapsed, 30, "verification runs on demand; keep the worst case bounded")
     }

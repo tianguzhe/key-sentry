@@ -206,8 +206,8 @@ v1 / v2 的读取能力**永久保留**。
 3. **两者不同**：按“修改主密码”的流程处理。生成新 salt，用 NFC 后的口令重新派生 `K_master`，重写 `vault.ks` 与所有附属文件，并删除 `vault.ks.touchid`（与现有改密码逻辑一致），然后提示用户需要重新启用 Touch ID。用户之后仍然输入同一个口令：无论输入法给出 NFC 还是 NFD 形式，都会被规范化成同样的字节。
 4. 每个文件各自通过 `AtomicFileWriter` 原子替换，但多个文件之间不是原子的，中途失败会留下 v2 与 v3 混合的状态。读取端按每个文件自己的版本分流，所以：
    - 第 2 种情况下，混合状态可以正常读取：`K_master` 没变，v2 文件直接用它，v3 文件用它派生的 `K_aead`。下次主密码解锁时，补迁剩下的 v2 文件即可。
-   - 第 3 种情况会更换 salt，混合状态的风险与改主密码中途失败相同。实现时沿用 `VaultStore.changeMasterPassword` 的写入顺序和错误处理：先替换 `vault.ks`，立即在内存中切换到新凭据，再重写附属文件。需要配套测试，覆盖附属文件写入失败的情况。
-- 附属文件：`vault.ks.audit-journal`、`vault.ks.audit-log`、`vault.ks.attestation-key` 跟随 `vault.ks` 一起迁移，读取端同时接受 v2 和 v3。
+   - 第 3 种情况会更换 salt，混合状态无法读取，因此与改主密码共用两步提交（`VaultStore.resealSession`）：先用新密钥把全部附属文件写入 `vault.ks.key-change/`，再替换 `vault.ks`（提交点），最后把附属文件搬到位。中断后，下次访问附属文件时比较 salt：与 `vault.ks` 一致就继续完成，不一致就丢弃。
+- 附属文件：`vault.ks.audit-journal`、`vault.ks.audit-logs/` 中的每日文件、`vault.ks.attestation-key` 跟随 `vault.ks` 一起迁移，读取端同时接受 v2 和 v3。
 
 ## 8. purpose 注册表
 
@@ -218,7 +218,7 @@ purpose 同时参与 AAD 和 HKDF info，是域分离的唯一依据。新增值
 | `vault` | KeySentry `vault.ks` | 保险库 ID | `0` |
 | `export` | KeySentry `.keysentry` 迁移备份 | 源保险库 ID | 导出时间（必填） |
 | `audit-journal` | KeySentry 未落盘的签名审计 | 保险库 ID | `0` |
-| `audit-log` | KeySentry 滚动审计 | 保险库 ID | `0` |
+| `audit-log` | KeySentry 每日审计日志 | 保险库 ID | `0` |
 | `attestation-key` | KeySentry 审计回执签名密钥 | 保险库 ID | `0` |
 | `cookie-sync`（拟定） | Cookie Editor 同步数据 | 同步集合 ID（随机 UUID，与 KeySentry 保险库无关） | 加密时间 |
 

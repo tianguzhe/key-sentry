@@ -1,6 +1,6 @@
 # 设计草案：AI 凭据代发与远程签名授权
 
-> **状态**：设计草案，Phase 0 前置底座（通用进程溯源 `LocalProcessInspector`、统一审批队列 `ApprovalRequest`、独立加密滚动审计 `vault.ks.audit-log` 及其防篡改哈希链与脱敏签名回执）已在代码中落地；业务能力（凭据代发、远程 SSH 证书、远程 Passkey）尚未实现，现有能力以 [AGENTS.md](../../AGENTS.md) 与源码为准。
+> **状态**：设计草案，Phase 0 前置底座（通用进程溯源 `LocalProcessInspector`、统一审批队列 `ApprovalRequest`、独立加密滚动审计 `vault.ks.audit-logs/` 及其防篡改哈希链与脱敏签名回执）已在代码中落地；业务能力（凭据代发、远程 SSH 证书、远程 Passkey）尚未实现，现有能力以 [AGENTS.md](../../AGENTS.md) 与源码为准。
 >
 > **目标**：把 KeySentry 在 SSH Agent 上已经验证的模型——**调用方只提交请求，保险库进程完成审批与密码学操作，只返回结果**——
 > 推广到 AI Agent 与远程主机（如 AI 产品自带的云端 VPS）需要使用本机凭据的场景。
@@ -265,13 +265,13 @@ sequenceDiagram
 | --- | --- | --- | --- |
 | Agent 核验凭据有效性 / 权限 | `verify_secret_profile` 进程内只读探针 + 裁剪摘要 | API Key / Token、原始响应头 | 低（Phase 1A） |
 | 远程设备配对 | SPAKE2（PAKE）零知识配对 | 一次性配对码 | 低（Phase 1B） |
-| 审计日志防删改 | `vault.ks.audit-log` 顺序哈希链（`sequence` + `previousHash` + `entryHash`） | 保险库主密钥 | 低（**Phase 0 已落地**） |
+| 审计日志防删改 | `vault.ks.audit-logs/` 顺序哈希链（`sequence` + `previousHash` + `entryHash`） | 保险库主密钥 | 低（**Phase 0 已落地**） |
 | 向第三方证明审批合规 | ECDSA P-256 脱敏签名回执（`AuditAttestationReceipt`，优先 Secure Enclave 硬件签名） | 私钥、Token、完整命令行、请求/响应明文 | 低（**Phase 0 已落地**） |
 | 向不信任本机 KeySentry 的第三方证明远端 HTTPS 响应 | zkTLS（如 TLSNotary / MPC-TLS） | 请求 Header（如 `Authorization`） | 极高（**当前不引入**） |
 
 ### 5.2 防篡改哈希链与脱敏回执约束
 
-- **哈希链（`AuditChainLink`）**：每条写入 `vault.ks.audit-log` 的记录带有单调递增 `sequence`、`previousHash` 与域分离 `SHA-256` 摘要 `entryHash`（时间戳按整型毫秒参与摘要，避免跨 JSON 编解码浮点漂移）。滚动裁剪旧窗口时保留最旧记录的 `previousHash` 作为窗口锚点，验证器可检测中间删减、篡改、重排与非法的未链接新条目。
+- **哈希链（`AuditChainLink`）**：每条写入 `vault.ks.audit-logs/` 的记录带有单调递增 `sequence`、`previousHash` 与域分离 `SHA-256` 摘要 `entryHash`（时间戳按整型毫秒参与摘要，避免跨 JSON 编解码浮点漂移）。滚动裁剪旧窗口时保留最旧记录的 `previousHash` 作为窗口锚点，验证器可检测中间删减、篡改、重排与非法的未链接新条目。
 - **脱敏签名回执（`AuditAttestationReceipt`）**：
   - 仅包含脱敏声明（`eventKind`、`decision`、凭据别名与公钥指纹、脱敏目标、已验证代码签名标识、可选的策略摘要 `policyDigest` / 请求体摘要 `requestDigest` 与哈希链锚点），**绝不包含明文密钥、完整命令行或原始请求正文**；
   - 对规范化后的 `claimsJSON` 原始字节做域分离 `ES256` 签名，外部验证方（含跨语言脚本）持设备公开的 P-256 公钥即可独立验签，无需重新序列化；
@@ -311,7 +311,7 @@ Tools/
 
 ### 7.2 复用与约束
 
-- 复用：`VaultStore` 与 `VaultEnvelope`、`AtomicFileWriter`、`LocalProcessInspector`（含基于审计令牌的代码签名校验与 `startTimeSeconds`）、统一 FIFO `approvalQueue`（`ApprovalRequest`）与 `ApprovalPopoverContainer`、`vaultSessionGeneration`、独立加密滚动审计日志 `vault.ks.audit-log`（含哈希链与脱敏签名回执）、`awaitUnlock`。
+- 复用：`VaultStore` 与 `VaultEnvelope`、`AtomicFileWriter`、`LocalProcessInspector`（含基于审计令牌的代码签名校验与 `startTimeSeconds`）、统一 FIFO `approvalQueue`（`ApprovalRequest`）与 `ApprovalPopoverContainer`、`vaultSessionGeneration`、独立加密滚动审计日志 `vault.ks.audit-logs/`（含哈希链与脱敏签名回执）、`awaitUnlock`。
 - 每次启动后首次解锁仍必须使用主密码，Touch ID 只用于之后的解锁。
 - 全部新增能力都属于敏感改动（加密、凭据外发、审批策略、远程信任边界），需配套测试并经审阅。
 
@@ -321,7 +321,7 @@ Tools/
 
 | 阶段 | 范围 | 状态 / 验收标准 |
 | --- | --- | --- |
-| **Phase 0** | 通用 `LocalProcessInspector`、统一 `ApprovalRequest` 队列与弹窗外壳、独立滚动审计 `vault.ks.audit-log`（多事件类型 + 防篡改哈希链 + 脱敏签名回执） | **已完成**：常规签名不重写 `vault.ks`；旧库与 journal 自动迁移；哈希链可检测篡改/删减；脱敏回执可由外部公钥独立验签且不含明文密钥/命令 |
+| **Phase 0** | 通用 `LocalProcessInspector`、统一 `ApprovalRequest` 队列与弹窗外壳、独立滚动审计 `vault.ks.audit-logs/`（多事件类型 + 防篡改哈希链 + 脱敏签名回执） | **已完成**：常规签名不重写 `vault.ks`；旧库与 journal 自动迁移；哈希链可检测篡改/删减；脱敏回执可由外部公钥独立验签且不含明文密钥/命令 |
 | **Phase 1A** | `KeySentrySecrets` + `secrets.sock` + 内嵌 `ks-mcp`（含 `verify_secret_profile`）+ 策略与审批 UI | Agent 经 MCP 调通 GitHub API 与零暴露自检且拿不到 Token；写操作每次审批；路径遍历 / 危险 Header / 跨域重定向 / SSRF 与 DNS rebinding 被拒 |
 | **Phase 1B** | `KeySentryCore` SSH CA 短期证书签发（§3.2）+ `KeySentryRemote`（`ssh -R` / Tailscale + SPAKE2 配对 + 应用层设备签名） | 签发的证书经 `ssh-keygen -L` 校验约束（`valid-after`/`valid-before`/`serial`/`principals`/`source-address`）正确，过期后无法登录；未配对或签名无效的远程请求被拒 |
 | **Phase 2** | 本地 HTTP 代理（含 §2.3 全部加固与 SSE 滑动窗口脱敏）、`ks run`、远程签名代理（§3.3） | 固定占位符与浏览器发起的请求被拒；DNS rebinding 被拒；`ks run` 弹窗完整展示 `argv`；经 `ssh -R` 的请求走远程策略而非本机策略 |

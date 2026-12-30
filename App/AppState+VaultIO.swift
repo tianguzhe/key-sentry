@@ -36,16 +36,18 @@ public extension AppState {
                 errorBanner = "签名审计保存失败，暂不能导出保险库。"
                 return
             }
+            // Taken before the export, so a change made while it runs counts as newer than the backup.
+            let exportedAt = Date()
+            let exportedKeyIDs: Set<UUID>
             do {
-                try await store.exportEncryptedBundle(to: url, exportPassword: password)
+                exportedKeyIDs = try await store.exportEncryptedBundle(to: url, exportPassword: password)
             } catch {
                 errorBanner = error.localizedDescription
                 return
             }
             // The bundle is already written; failing to note that must not read as a failed export.
-            let exportedAt = Date()
             do {
-                try await updateVault { $0.recordBackup(at: exportedAt) }
+                try await updateVault { $0.recordBackup(of: exportedKeyIDs, at: exportedAt) }
                 showStatus("已导出高强度全库加密迁移包：\(url.lastPathComponent)", revealing: url)
             } catch {
                 errorBanner = "备份已导出到 \(url.lastPathComponent)，但未能记录备份时间：\(error.localizedDescription)"

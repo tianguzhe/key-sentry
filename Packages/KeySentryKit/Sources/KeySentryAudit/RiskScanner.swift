@@ -449,6 +449,17 @@ public enum RiskScanner {
                     recommendation: "在「安全中心 › 备份与恢复」中导出一份加密备份，并保存在这台 Mac 以外的地方。",
                     action: .exportBackup
                 ))
+            } else if let staleness = vaultPayload.backupStaleness(at: now) {
+                findings.append(RiskFinding(
+                    severity: .info,
+                    category: .backup,
+                    title: "备份已过期",
+                    detail: staleness == .configurationChanged
+                        ? "上次导出备份后修改过密钥、主机或 Git 路由，从旧备份恢复会丢失这些改动。"
+                        : "上次导出备份已超过 30 天。",
+                    recommendation: "在「安全中心 › 备份与恢复」中重新导出一份加密备份，并保存在这台 Mac 以外的地方。",
+                    action: .exportBackup
+                ))
             }
         }
 

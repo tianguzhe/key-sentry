@@ -215,7 +215,7 @@ public final class AppState {
     public var payload = VaultPayload()
     var backgroundGit = BackgroundGitSession()
     var agentKeys: [ManagedSSHKey] { payload.keys.map(backgroundGit.applying) }
-    /// Decoupled rolling audit history persisted in `vault.ks.audit-log` (not inside `vault.ks`).
+    /// Decoupled audit history persisted in `vault.ks.audit-logs/` (not inside `vault.ks`).
     public var auditEntries: [SigningAuditEntry] = []
     public var scanReport: SecurityScanReport = .init(findings: [], localPrivateKeys: [], hasScanned: false)
     public var lastBackupReport: BackupImportReport?
@@ -267,6 +267,8 @@ public final class AppState {
     /// Unbacked keys the user chose "稍后" for. Memory-only: the reminder returns after a relaunch, or as soon
     /// as another key is missing from the backup.
     var snoozedBackupReminderKeyIDs: Set<UUID> = []
+    /// Memory-only, like the reminder for unbacked keys.
+    var outdatedBackupReminderSnoozed = false
     /// Memory-only, like the backup reminder: "稍后" lasts until the next launch.
     var connectSSHReminderSnoozed = false
 
@@ -286,6 +288,11 @@ public final class AppState {
     var unbackedKeyIDsToRemind: Set<UUID> {
         let missing = Set(payload.keysMissingFromBackup.map(\.id) + payload.ageIdentitiesMissingFromBackup.map(\.id))
         return missing.isSubset(of: snoozedBackupReminderKeyIDs) ? [] : missing
+    }
+
+    /// Set when every key is backed up but the backup itself should be replaced, unless snoozed.
+    var backupStalenessToRemind: BackupStaleness? {
+        outdatedBackupReminderSnoozed ? nil : payload.backupStaleness()
     }
 
     var securitySummary: SecurityCenterSummary {
@@ -354,7 +361,7 @@ public final class AppState {
     var vaultSessionGeneration: UInt64 = 0
     var pendingAuditEntries: [SigningAuditEntry] = []
     var lockedGitAudit: [SigningAuditEntry] = []
-    /// Coalesced key `lastUsedAt` updates kept in memory so routine signing writes only to `vault.ks.audit-log`
+    /// Coalesced key `lastUsedAt` updates kept in memory so routine signing writes only to `vault.ks.audit-logs/`
     /// instead of re-encrypting `vault.ks` on every call.
     var pendingKeyLastUsedAt: [UUID: Date] = [:]
     var lastPersistedKeyUsedAt: [UUID: Date] = [:]
@@ -364,6 +371,15 @@ public final class AppState {
     var isShuttingDown = false
     var auditWrite: Task<Bool, Never>?
     var auditFlushTask: Task<Void, Never>?
+    /// Taken from `pendingAuditEntries` by a flush that has not finished. The journal must keep covering them.
+    var savingAuditEntries: [SigningAuditEntry] = []
+    /// Every flush rewrites the whole signing log of the day, so entries are collected first. They
+    /// survive a crash meanwhile: each one is in the encrypted journal before `recordAudit` returns.
+    var auditFlushDelay = Duration.seconds(30)
+    /// Whether `auditFlushTask` runs without the delay. Only meaningful while that task exists.
+    var isAuditFlushImmediate = false
+    /// Consecutive failures to save the signing log.
+    var auditFlushFailures = 0
 
     var sleepObservers: [NSObjectProtocol] = []
 
@@ -403,7 +419,13 @@ public final class AppState {
                 await self?.lockVault(reason: "切换用户已自动锁定保险库")
             }
         }
-        sleepObservers = [obs1, obs2, obs3, obs4]
+        // Not about locking: the signing log keeps a number of days, so it changes at midnight (or on the next wake).
+        let obs5 = NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                await self?.refreshAuditEntries()
+            }
+        }
+        sleepObservers = [obs1, obs2, obs3, obs4, obs5]
     }
 
     func setIdleLockMinutes(_ minutes: Int) {
@@ -648,8 +670,8 @@ public final class AppState {
                         guard isUnlocked, openedSession == vaultSessionGeneration else { return }
                         payload = migrated
                     }
-                    let knownIDs = Set(loaded.entries.map(\.id))
-                    pendingAuditEntries = pendingAuditEntries.filter { !knownIDs.contains($0.id) }
+                    // Left over when saving failed at the last lock; the journal has just brought back most of them.
+                    pendingAuditEntries = VaultStore.entriesNotYetSaved(pendingAuditEntries, savedIDs: Set(loaded.entries.map(\.id)))
                     // Reconcile any allowed audit events newer than persisted `lastUsedAt` (e.g. after a crash
                     // before the 5-minute metadata coalesce flushed to `vault.ks`).
                     var latestByKey: [UUID: Date] = [:]
