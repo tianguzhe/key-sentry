@@ -45,6 +45,7 @@ xcodebuild \
   ONLY_ACTIVE_ARCH=NO \
   CODE_SIGN_IDENTITY="-" \
   CODE_SIGNING_ALLOWED=YES \
+  CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
   build
 
 APP_PATH="$ROOT/.build/DerivedData/Build/Products/Release/KeySentry.app"
@@ -63,6 +64,14 @@ for BINARY in "$EXECUTABLE" "$PLUGIN"; do
   esac
 done
 codesign --verify --deep --strict "$APP_PATH"
+# Xcode adds get-task-allow by default. It lets other processes of the same user attach and read
+# unlocked keys from memory, so it must never ship.
+for BINARY in "$EXECUTABLE" "$PLUGIN"; do
+  ENTITLEMENTS="$(codesign -d --entitlements - --xml "$BINARY" 2>/dev/null)"
+  if [[ "$ENTITLEMENTS" == *com.apple.security.get-task-allow* ]]; then
+    echo "Debug entitlement get-task-allow found in $BINARY" >&2; exit 1
+  fi
+done
 
 mkdir -p "$(dirname "$ZIP_PATH")"
 PACKAGE_DIR="$(mktemp -d "$ROOT/dist/.keysentry-package.XXXXXX")"
